@@ -453,6 +453,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     resolve_litellm_call_id,
     should_return_raw_model_name,
     ttft_keepalive_interval,
+    withheld_provider_output,
 )
 from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (
     AuthCacheInvalidationSubscriber,
@@ -10318,6 +10319,7 @@ async def async_data_generator(
         else response
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
+    provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10370,6 +10372,7 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = cast(Any, item)  # cast-ok: sentinel already handled above, item is a real chunk here
+            provider_answered = True
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
@@ -10545,6 +10548,9 @@ async def async_data_generator(
             client_disconnected=client_disconnected,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
+            left_before_provider_output=client_disconnected
+            and not provider_answered
+            and not withheld_provider_output(cast(object, response)),  # cast-ok: the untyped streamed response
         )
 
 

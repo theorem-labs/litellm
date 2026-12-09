@@ -124,6 +124,7 @@ from litellm.proxy.native_compaction import with_proxy_compaction_executor
 from litellm.proxy.route_llm_request import (
     route_request,
 )
+from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     ProxyLogging,
     _check_and_merge_model_level_guardrails,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -286,8 +287,15 @@ _CLIENT_DISCONNECTED_ERROR_INFORMATION: Final[StandardLoggingPayloadErrorInforma
 }
 
 
-def _withheld_provider_output(response: object) -> bool:
+def withheld_provider_output(response: object) -> bool:
     return getattr(response, "has_buffered_provider_output", False) is True
+
+
+def _recorded_no_provider_chunk(response: object) -> bool:
+    """A stream translated to another API opens with frames litellm writes itself, so a frame reaching the
+    caller does not show the provider answered. The translated stream's own record of provider output does."""
+    chunks: Final[object] = getattr(response, "chunks", None)
+    return (isinstance(chunks, list) and not chunks) or getattr(response, "relayed_no_provider_output", False) is True
 
 
 async def close_guarded_stream(stream: object) -> None:
@@ -495,6 +503,28 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
     if isinstance(partial_usage, Usage):
         backfill_missing_cache_usage_fields(partial_usage)
     return await _dispatch_disconnect_billing_event(logging_obj, partial_response)
+
+
+async def _log_disconnect_before_provider_output(
+    logging_obj: LiteLLMLoggingObj,
+    request_data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    """The provider bills the prompt of a stream the caller left before its first chunk, so the request gets a
+    failure spend row with the estimated prompt tokens instead of no row at all."""
+    if not logging_obj.claim_stream_failure_report():
+        return
+    try:
+        await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+            user_api_key_dict=user_api_key_dict,
+            original_exception=HTTPException(
+                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+            ),
+            request_data={**request_data},
+        )
+    except Exception as e:  # noqa: BLE001  # the failure row is best-effort; never break stream teardown
+        verbose_proxy_logger.debug("Failed to log the disconnect before the first streamed chunk: %s", e)
 
 
 async def _dispatch_disconnect_billing_event(logging_obj: LiteLLMLoggingObj, partial_response: object) -> bool:
@@ -4029,8 +4059,12 @@ class ProxyBaseLLMRequestProcessing:
         client_disconnected: bool = False,
         user_api_key_dict: UserAPIKeyAuth | None = None,
         proxy_logging_obj: ProxyLogging | None = None,
+        *,
+        release_reservation_if_unbilled: bool = False,
+        left_before_provider_output: bool = False,
     ) -> None:
         with anyio.CancelScope(shield=True):
+            logging_obj: Final = request_data.get("litellm_logging_obj")
             should_record_client_disconnect: Final = client_disconnected or (not stream_completed)
             recorded_client_disconnect = False
             if should_record_client_disconnect:
@@ -4059,7 +4093,20 @@ class ProxyBaseLLMRequestProcessing:
                     and proxy_logging_obj is not None
                     and user_api_key_dict is not None
                 ):
+                    if left_before_provider_output and isinstance(logging_obj, LiteLLMLoggingObj):
+                        await _log_disconnect_before_provider_output(
+                            logging_obj,
+                            cast(Mapping[str, object], request_data),  # cast-ok: the untyped request dict, read only
+                            user_api_key_dict,
+                            proxy_logging_obj,
+                        )
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
+                if (
+                    release_reservation_if_unbilled
+                    and not success_event_owns_slot_release
+                    and user_api_key_dict is not None
+                ):
+                    await release_budget_reservation_on_cancel(getattr(user_api_key_dict, "budget_reservation", None))
 
             if hasattr(response, "aclose"):
                 try:
@@ -4069,7 +4116,6 @@ class ProxyBaseLLMRequestProcessing:
                         "async_streaming_data_generator: error closing response stream: %s",
                         e,
                     )
-            logging_obj: Final = request_data.get("litellm_logging_obj")
             if (
                 not stream_completed
                 and isinstance(logging_obj, LiteLLMLoggingObj)
@@ -4189,12 +4235,6 @@ class ProxyBaseLLMRequestProcessing:
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
             await close_guarded_stream(guarded_stream)
-            if not delivered_chunk and not _withheld_provider_output(response):
-                from litellm.proxy.spend_tracking.budget_reservation import (
-                    release_budget_reservation_on_cancel,
-                )
-
-                await release_budget_reservation_on_cancel(getattr(user_api_key_dict, "budget_reservation", None))
             raise
         except Exception as e:
             verbose_proxy_logger.exception(
@@ -4234,6 +4274,11 @@ class ProxyBaseLLMRequestProcessing:
             seal: Final = "" if seal_open_frame is None else seal_open_frame(recent_tail)
             yield seal + error_frame if seal else error_frame
         finally:
+            left_before_provider_output: Final = (
+                client_disconnected
+                and (not delivered_chunk or _recorded_no_provider_chunk(response))
+                and not withheld_provider_output(response)
+            )
             await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                 request=request,
                 request_data=request_data,
@@ -4242,6 +4287,8 @@ class ProxyBaseLLMRequestProcessing:
                 client_disconnected=client_disconnected,
                 user_api_key_dict=user_api_key_dict,
                 proxy_logging_obj=proxy_logging_obj,
+                release_reservation_if_unbilled=left_before_provider_output,
+                left_before_provider_output=left_before_provider_output,
             )
 
     @staticmethod

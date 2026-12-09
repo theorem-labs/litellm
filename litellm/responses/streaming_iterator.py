@@ -1155,6 +1155,17 @@ class BaseResponsesAPIStreamingIterator:
         stamp_responses_usage_cost(stamped, self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
+    @property
+    def relayed_no_billable_output(self) -> bool:
+        """Whether a consumer leaving now leaves nothing to bill: no text or tool arguments were relayed, and no
+        terminal event or failure log billed the stream."""
+        return not (
+            self.completed_response is not None
+            or self._failure_handled
+            or self._generated_content
+            or self._generated_tool_arguments
+        )
+
     def _record_relayed_usage_for_failure(self) -> None:
         """
         Every failure after a 200 bills each side an event reported, the prompt and what the stream relayed (text,

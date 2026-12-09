@@ -182,6 +182,12 @@ class AnthropicResponsesStreamWrapper:
             },
         }
 
+    @property
+    def relayed_no_provider_output(self) -> bool:
+        return getattr(self.responses_stream, "relayed_no_billable_output", False) is True and not (
+            self._sent_message_stop or self._stream_failed
+        )
+
     def _next_block_index(self) -> int:
         self._current_block_index += 1
         return self._current_block_index
@@ -574,6 +580,10 @@ class AnthropicResponsesSSEByteStream:
 
     async def aclose(self) -> None:
         await self._frames.aclose()
+
+    @property
+    def relayed_no_provider_output(self) -> bool:
+        return self._wrapper.relayed_no_provider_output
 
     def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
         return self._wrapper.partial_response_on_disconnect()

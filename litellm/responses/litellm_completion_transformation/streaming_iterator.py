@@ -1350,6 +1350,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return False
         return not any(getattr(part, "text", None) for part in getattr(item, "content", None) or ())
 
+    @property
+    def relayed_no_billable_output(self) -> bool:
+        wrapper_chunks: Final[object] = getattr(self.litellm_custom_stream_wrapper, "chunks", None)
+        return self.completed_response is None and not (self.collected_chat_completion_chunks or wrapper_chunks)
+
     def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
         """
         The response.incomplete event to bill when the client went away mid-stream: the usage the provider already
