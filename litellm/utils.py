@@ -29,6 +29,7 @@ import textwrap
 import threading
 import time
 import traceback
+from _thread import LockType
 from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 from importlib import resources
@@ -37,6 +38,7 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
+from weakref import WeakValueDictionary
 
 import dotenv
 import httpx
@@ -432,6 +434,7 @@ if TYPE_CHECKING:
     )
     from litellm.llms.cohere.common_utils import CohereModelInfo
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.custom_llm import CustomLLM
     from litellm.router_utils.get_retry_from_policy import (
         get_num_retries_from_retry_policy,
         reset_retry_policy,
@@ -1385,15 +1388,19 @@ def _schedule_async_success_logging(
         return
 
     def _enqueue_async_logging() -> None:
+        from litellm.responses.streaming_iterator import spawn_logging_task
+
         logging_obj.mark_async_success_log_enqueued()
-        asyncio.create_task(
+        spawn_logging_task(
+            asyncio.get_running_loop(),
             _client_async_logging_helper(
                 logging_obj=logging_obj,
                 result=result,
                 start_time=start_time,
                 end_time=end_time,
                 is_completion_with_fallbacks=is_completion_with_fallbacks,
-            )
+            ),
+            task_name="success callback enqueue",
         )
 
     if not logging_obj.defer_async_logging:
@@ -2692,12 +2699,14 @@ def supports_native_streaming(model: str, custom_llm_provider: str | None) -> bo
     Raises:
     Exception: If the given model is not found in model_prices_and_context_window.json.
     """
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
             model=model, custom_llm_provider=custom_llm_provider
         )
 
-        model_info: Final = get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)
+        model_info: Final = get_model_info_helper(model=resolved_model, custom_llm_provider=resolved_provider)
         supports_native_streaming = model_info.get("supports_native_streaming", True)
         if supports_native_streaming is None:
             supports_native_streaming = True
@@ -3284,6 +3293,8 @@ def _get_builtin_model_info_for_registration(model: str, custom_llm_provider: st
 
 
 _runtime_registered_model_cost: Final[dict[str, dict[str, object]]] = {}  # mutable-ok: replayed on reload
+
+
 class _RegisteredPricingFields:
     """Explicitly registered rates per cost-map key, tied to the ``litellm.model_cost`` object they were
     registered on so a replaced catalog starts without them, as the entries they describe do."""
@@ -7941,9 +7952,13 @@ from litellm.caching.in_memory_cache import InMemoryCache
 
 
 class AvailableModelsCache(InMemoryCache):
+    """Cache model lists with ``max_size`` limiting the number of lists, not their byte size."""
+
     def __init__(self, ttl_seconds: int = 300, max_size: int = 1000):
-        super().__init__(ttl_seconds, max_size)
+        super().__init__(max_size_in_memory=max_size, default_ttl=ttl_seconds)
         self._env_hash: str | None = None
+        self._mutex: Final = threading.Lock()
+        self._discovery_locks: Final[WeakValueDictionary[str, LockType]] = WeakValueDictionary()
 
     def _get_env_hash(self) -> str:
         """Create a hash of relevant environment variables"""
@@ -7951,12 +7966,12 @@ class AvailableModelsCache(InMemoryCache):
         return str(hash(frozenset(env_vars.items())))
 
     def _check_env_changed(self) -> bool:
-        """Check if environment variables have changed"""
+        """Check for changes since the previous read; the first read counts as changed"""
         current_hash: Final = self._get_env_hash()
-        if self._env_hash is None:
+        if current_hash != self._env_hash:
             self._env_hash = current_hash
             return True
-        return current_hash != self._env_hash
+        return False
 
     def _get_cache_key(
         self,
@@ -7977,14 +7992,13 @@ class AvailableModelsCache(InMemoryCache):
         litellm_params: LiteLLM_Params | None = None,
     ) -> list[str] | None:
         """Get cached model info"""
-        # Check if environment has changed
-        if litellm_params is None and self._check_env_changed():
-            self.cache_dict.clear()
-            return None
-
         cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
-
-        result: Final = cast(list[str] | None, self.get_cache(cache_key))
+        with self._mutex:
+            # Check if environment has changed
+            if litellm_params is None and self._check_env_changed():
+                self.cache_dict.clear()
+                return None
+            result: Final = cast(list[str] | None, self.get_cache(cache_key))
 
         if result is not None:
             return copy.deepcopy(result)
@@ -7998,7 +8012,23 @@ class AvailableModelsCache(InMemoryCache):
     ):
         """Set cached model info"""
         cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
-        self.set_cache(cache_key, copy.deepcopy(available_models))
+        models: Final = copy.deepcopy(available_models)
+        with self._mutex:
+            self.set_cache(cache_key, models)
+
+    def discovery_lock(self, custom_llm_provider: str, litellm_params: LiteLLM_Params | None) -> LockType:
+        """Return the lock that serializes discovery for this provider and litellm_params entry.
+
+        Concurrent callers for the same entry share one lock object; it is dropped once no caller references it.
+        """
+        cache_key: Final = self._get_cache_key(custom_llm_provider, litellm_params)
+        with self._mutex:
+            existing: Final = self._discovery_locks.get(cache_key)
+            if existing is not None:
+                return existing
+            lock: Final = threading.Lock()
+            self._discovery_locks[cache_key] = lock
+            return lock
 
 
 # Global cache instance
@@ -8029,25 +8059,34 @@ def _infer_valid_provider_from_env_vars(
     return valid_providers
 
 
+def _discover_provider_models(
+    provider_config: BaseLLMModelInfo,
+    litellm_params: LiteLLM_Params | None,
+) -> list[str]:
+    try:
+        return provider_config.discover_models(
+            litellm_params=litellm_params.model_dump(exclude_none=True) if litellm_params is not None else None
+        )
+    except Exception as e:
+        verbose_logger.warning("Error getting valid models: %s", e)
+        return []
+
+
 def _get_valid_models_from_provider_api(
     provider_config: BaseLLMModelInfo,
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
 ) -> list[str]:
-    try:
-        cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
-
-        if cached_result is not None:
-            return cached_result
-        models: Final = provider_config.discover_models(
-            litellm_params=litellm_params.model_dump(exclude_none=True) if litellm_params is not None else None
-        )
-
+    cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
+    if cached_result is not None:
+        return cached_result
+    with _model_cache.discovery_lock(custom_llm_provider, litellm_params):
+        cached_while_waiting: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
+        if cached_while_waiting is not None:
+            return cached_while_waiting
+        models: Final = _discover_provider_models(provider_config, litellm_params)
         _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
         return models
-    except Exception as e:
-        verbose_logger.warning("Error getting valid models: %s", e)
-        return []
 
 
 def get_valid_models(
@@ -8061,7 +8100,9 @@ def get_valid_models(
     Returns a list of valid LLMs based on the set environment variables
 
     Args:
-        check_provider_endpoint: If True, will check the provider's endpoint for valid models.
+        check_provider_endpoint: If True, will check the provider's endpoint for valid models. Concurrent checks
+            for the same provider and litellm_params share one fetch. Each answer, a failed check as an empty
+            list, is cached for the cache TTL.
         custom_llm_provider: If provided, will only check the provider's endpoint for valid models.
         api_key: If provided, will use the API key to get valid models.
         api_base: If provided, will use the API base to get valid models.
@@ -9923,8 +9964,13 @@ class ProviderConfigManager:
     @staticmethod
     def get_provider_video_config(
         model: str | None,
-        provider: LlmProviders,
+        provider: LlmProviders | str,
     ) -> BaseVideoConfig | None:
+        if not isinstance(provider, LlmProviders):
+            custom_video_config: Final = ProviderConfigManager.get_custom_provider_video_config(provider)
+            if custom_video_config is not None or provider not in LlmProvidersSet:
+                return custom_video_config
+            return ProviderConfigManager.get_provider_video_config(model=model, provider=LlmProviders(provider))
         if LlmProviders.OPENAI == provider:
             from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 
@@ -9956,6 +10002,34 @@ class ProviderConfigManager:
         elif LlmProviders.EDENAI == provider:
             return litellm.EdenAIVideoConfig()
         return None
+
+    @staticmethod
+    def get_custom_llm_handler(provider: str | None) -> CustomLLM | None:
+        """The `CustomLLM` registered for `provider` in `litellm.custom_provider_map`, if its handler is one."""
+        from litellm.llms.custom_llm import CustomLLM
+
+        return next(
+            (
+                item["custom_handler"]
+                for item in litellm.custom_provider_map
+                if item["provider"] == provider and isinstance(item["custom_handler"], CustomLLM)
+            ),
+            None,
+        )
+
+    @staticmethod
+    def get_custom_provider_video_config(provider: str) -> BaseVideoConfig | None:
+        """The `BaseVideoConfig` registered for `provider` in `litellm.custom_provider_map`, if its handler is one."""
+        from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
+
+        return next(
+            (
+                item["custom_handler"]
+                for item in litellm.custom_provider_map
+                if item["provider"] == provider and isinstance(item["custom_handler"], BaseVideoConfig)
+            ),
+            None,
+        )
 
     @staticmethod
     def get_provider_container_config(

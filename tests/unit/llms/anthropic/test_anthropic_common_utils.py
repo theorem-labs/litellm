@@ -1560,6 +1560,52 @@ class TestAnthropicThinkingSignatureSelfHeal:
         assert "thinking" not in data
         assert data["messages"] == []
 
+    def test_strip_thinking_request_dict_drops_clear_thinking_edits(self):
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        data = {
+            "messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "unsigned"}]}],
+            "thinking": {"type": "adaptive"},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert "context_management" not in data
+
+    @pytest.mark.parametrize(
+        ("context_management", "expected"),
+        [
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20990101"}, {"type": "clear_tool_uses_20250919"}]},
+                {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                id="any-clear-thinking-version-dropped-others-kept",
+            ),
+            pytest.param({"edits": [{"type": "clear_thinking_20251015"}]}, None, id="emptied-removed"),
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20251015"}], "extra": 1},
+                {"edits": [], "extra": 1},
+                id="other-keys-kept",
+            ),
+            pytest.param({"edits": []}, {"edits": []}, id="empty-edits-untouched"),
+            pytest.param("clear_thinking_20251015", "clear_thinking_20251015", id="non-dict-untouched"),
+            pytest.param({"edits": "clear_thinking"}, {"edits": "clear_thinking"}, id="non-list-edits-untouched"),
+            pytest.param(
+                {"edits": ["clear_thinking_20251015", {"type": "clear_thinking_20251015"}]},
+                {"edits": ["clear_thinking_20251015"]},
+                id="non-dict-edit-kept",
+            ),
+        ],
+    )
+    def test_pop_thinking_and_clear_thinking_edits(self, context_management, expected):
+        from litellm.llms.anthropic.common_utils import (
+            pop_thinking_and_clear_thinking_edits,
+        )
+
+        params = {"thinking": {"type": "adaptive"}, "context_management": context_management}
+        pop_thinking_and_clear_thinking_edits(params)
+        assert params == ({} if expected is None else {"context_management": expected})
+
     def test_strip_empty_content_blocks_from_anthropic_messages(self):
         """Covers #22930.  The core regression scenario: an assistant message
         with an empty text block alongside ``tool_use`` loses the empty block
@@ -4405,3 +4451,38 @@ def test_anthropic_error_frame_exception_classes_an_overloaded_frame_as_internal
     error: Final = anthropic_error_frame_exception("overloaded_error", "Overloaded", 503, "claude-sonnet-4-5")
 
     assert type(error) is litellm.InternalServerError
+
+
+def test_a_reload_derives_a_registered_rows_parameters_from_the_new_catalogs_capability_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A registered Anthropic row is rebuilt on reload, and the parameters it lists come from the capability flags of
+    the catalog it is rebuilt into, as a lookup against that catalog reports them"""
+    import litellm
+    from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded, adopt_model_cost_map
+    from litellm.utils import get_supported_openai_params
+
+    monkeypatch.setattr(litellm, "anthropic_models", set(litellm.anthropic_models))
+
+    model: Final = "zz-reload-model-20990101"
+    alias: Final = "zz-reload-model"
+
+    def catalog(adaptive_thinking: bool) -> dict[str, dict[str, object]]:
+        return {
+            model: {
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            },
+            alias: {"litellm_provider": "anthropic", "mode": "chat", "supports_adaptive_thinking": adaptive_thinking},
+        }
+
+    adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=catalog(True)))
+    litellm.register_model({model: {"input_cost_per_token": 5e-06}}, custom_llm_provider="anthropic")
+    assert "thinking" in litellm.model_cost[model]["supported_openai_params"]
+    adopt_model_cost_map(ModelCostMapReloaded(model_cost_map=catalog(False)))
+    assert litellm.model_cost[model]["supported_openai_params"] == get_supported_openai_params(
+        model=model, custom_llm_provider="anthropic"
+    )
+    assert "thinking" not in litellm.model_cost[model]["supported_openai_params"]
