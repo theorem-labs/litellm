@@ -2,6 +2,7 @@ import json
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -2920,6 +2921,9 @@ class AdapterCompletionStreamWrapper:
             raise StopAsyncIteration
 
 
+AuthEntriesSource: TypeAlias = Literal["fresh", "last_good"]
+
+
 class StandardLoggingUserAPIKeyMetadata(TypedDict):
     user_api_key_hash: str | None  # hash of the litellm virtual key used
     user_api_key_alias: str | None
@@ -2941,6 +2945,7 @@ class StandardLoggingUserAPIKeyMetadata(TypedDict):
     user_api_key_end_user_id: str | None
     user_api_key_request_route: str | None
     user_api_key_auth_metadata: dict[str, str] | None
+    user_api_key_auth_entries: NotRequired[ReadOnly[AuthEntriesSource | None]]
 
 
 class StandardLoggingMCPToolCall(TypedDict, total=False):
@@ -3359,6 +3364,22 @@ class StandardLoggingZeroCostDiagnostic(TypedDict):
     missing_pricing_keys: ReadOnly[tuple[str, ...]]
 
 
+class StandardLoggingRecoveredProviderError(TypedDict):
+    attempt: ReadOnly[int]
+    status_code: ReadOnly[int]
+    trigger: ReadOnly[str]
+    error_type: ReadOnly[str | None]
+    error_message: ReadOnly[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ThinkingStripLedger:
+    """One logging object's strips so far. ``number`` is unique within the process and only grows."""
+
+    number: int
+    strips: int
+
+
 class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_code: str | None
     error_class: str | None
@@ -3707,6 +3728,7 @@ class StandardLoggingPayload(ClassifierAudit):
     response: str | list | dict | None
     error_str: str | None
     error_information: StandardLoggingPayloadErrorInformation | None
+    recovered_provider_errors: NotRequired[ReadOnly[Sequence[StandardLoggingRecoveredProviderError] | None]]
     model_parameters: dict
     hidden_params: StandardLoggingHiddenParams
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
@@ -4080,7 +4102,9 @@ ADDRESSED_RESPONSE_ID_FIELD: Final = _litellm_params.ADDRESSED_RESPONSE_ID_FIELD
 
 anthropic_wif_litellm_params: Final = tuple(sorted(ANTHROPIC_WIF_KWARGS_KEYS))
 openai_wif_litellm_params: Final = tuple(sorted(OPENAI_WIF_KWARGS_KEYS))
-server_owned_wif_litellm_params: Final = anthropic_wif_litellm_params + openai_wif_litellm_params
+server_owned_wif_litellm_params: Final = (
+    anthropic_wif_litellm_params + openai_wif_litellm_params + ("chatgpt_auth_file",)
+)
 secret_bearing_wif_litellm_params: Final = tuple(sorted(WIF_SECRET_BEARING_KEYS))
 
 all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-bind it
@@ -4666,13 +4690,13 @@ class PriorityReservationSettings(LiteLLMBaseModel):
     """
     Settings for priority-based rate limiting reservation.
 
-    Defines what priority to assign to keys without explicit priority metadata.
+    Defines the share given to teams without a priority in ``metadata.priority``.
     The priority_reservation mapping is configured separately via litellm.priority_reservation.
     """
 
     default_priority: float = Field(
         default=0.25,
-        description="Priority level to assign to API keys without explicit priority metadata. Should match a key in litellm.priority_reservation.",
+        description="Priority weight for teams without a priority in metadata.priority. They share one default pool.",
     )
 
     saturation_threshold: float = Field(
