@@ -170,7 +170,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header, strip_callback_config
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_param_change
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.create_views import (
@@ -188,6 +188,7 @@ from litellm.proxy.db.db_url_settings import (
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
+    db_write_never_sent,
 )
 from litellm.proxy.db.health_check_latest import (
     LatestHealthCheckRow,
@@ -1324,6 +1325,19 @@ def _call_type_for_route(route: str | None) -> str | None:
         return None
     operations: Final = frozenset(call_type.value.removeprefix("a") for call_type in call_types)
     return call_types[0].value if len(operations) == 1 else None
+
+
+def _without_caller_identity_fields(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in metadata.items() if not key.startswith("user_api_key")}
+
+
+def _proxy_stamped_request_metadata(request_data: Mapping[str, object]) -> bool:
+    """True when add_litellm_data_to_request already wrote the authenticated identity into a metadata
+    bucket. A request body can forge the ``user_api_key_*`` names but never the UserAPIKeyAuth instance."""
+    buckets: Final = (request_data.get("metadata"), request_data.get("litellm_metadata"))
+    return any(
+        isinstance(bucket, dict) and isinstance(bucket.get("user_api_key_auth"), UserAPIKeyAuth) for bucket in buckets
+    )
 
 
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
@@ -3709,6 +3723,24 @@ class ProxyLogging:
             user_api_key_logged_metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
                 user_api_key_dict=user_api_key_dict
             )
+            if _proxy_stamped_request_metadata(request_data):
+                request_data["metadata"] = {  # rebind-ok: the proxy already wrote this request's identity
+                    **(request_data.get("metadata") or {}),
+                    **user_api_key_logged_metadata,
+                }
+            else:
+                # An auth-gate rejection never reaches add_litellm_data_to_request, so the body still holds
+                # whatever user_api_key fields the caller sent in either metadata bucket.
+                caller_litellm_metadata: Final = request_data.get("litellm_metadata")
+                if isinstance(caller_litellm_metadata, dict):
+                    request_data["litellm_metadata"] = _without_caller_identity_fields(  # rebind-ok: drops forgeries
+                        caller_litellm_metadata
+                    )
+                request_data["metadata"] = {  # rebind-ok: replaces forged identity with the authenticated one
+                    **_without_caller_identity_fields(request_data.get("metadata") or {}),
+                    **user_api_key_logged_metadata,
+                    "user_api_key_team_metadata": strip_callback_config(user_api_key_dict.team_metadata),
+                }
 
             litellm_logging_obj, data = litellm.utils.function_setup(
                 original_function=route or "IGNORE_THIS",
@@ -3717,9 +3749,6 @@ class ProxyLogging:
                 **request_data,
             )
             request_data["litellm_logging_obj"] = litellm_logging_obj  # rebind-ok: lifted then popped by the caller
-            if "metadata" not in request_data:
-                request_data["metadata"] = {}
-            request_data["metadata"].update(user_api_key_logged_metadata)
 
         if litellm_logging_obj is not None:
             ## UPDATE LOGGING INPUT
@@ -7985,9 +8014,24 @@ async def update_daily_tag_spend(
 
 def _rollup_batch_never_applied(e: Exception) -> bool:
     """True when a drained rollup batch provably never reached its rows: Postgres had no
-    connection for it (53300) or cancelled it under ``lock_timeout`` before it took the row
-    lock (55P03). Either way re-sending the batch cannot double-count, so it is requeued."""
-    return PrismaDBExceptionHandler.is_database_capacity_error(e) or PrismaDBExceptionHandler.is_lock_timeout_error(e)
+    connection for it (53300), was unreachable or refusing connections (P1001, 57P03),
+    cancelled it under ``lock_timeout`` before it took the row lock (55P03), or the
+    ledger confirmed the COMMIT did not apply (RollupBatchNotCommitted). In each case
+    re-sending the batch cannot double-count, so it is requeued."""
+    from litellm.proxy.db.rollup_commit import RollupBatchNotCommitted
+
+    return (
+        isinstance(e, RollupBatchNotCommitted)
+        or PrismaDBExceptionHandler.is_database_capacity_error(e)
+        or db_write_never_sent(e)
+        or PrismaDBExceptionHandler.is_lock_timeout_error(e)
+    )
+
+
+def _rollup_failure_stops_job(e: Exception) -> bool:
+    """True when the database cannot take any write, so the job stops instead of draining
+    the queues after this one into the same failure."""
+    return PrismaDBExceptionHandler.is_database_capacity_error(e) or db_write_never_sent(e)
 
 
 async def update_spend_logs_job(
@@ -8078,12 +8122,12 @@ async def _run_spend_logs_job(
                     *prisma_client.tool_usage_transactions,
                 ]
             verbose_proxy_logger.warning(
-                "Spend tracking - database out of connections or rollup row lock timed out during tool usage "
+                "Spend tracking - database unavailable or rollup row lock timed out during tool usage "
                 "flush, requeued %s tool usage transactions for the next flush: %s",
                 len(tool_usage_to_process),
                 tool_tracking_err,
             )
-            if PrismaDBExceptionHandler.is_database_capacity_error(tool_tracking_err):
+            if _rollup_failure_stops_job(tool_tracking_err):
                 raise
         else:
             verbose_proxy_logger.error(
@@ -8110,12 +8154,12 @@ async def _run_spend_logs_job(
                     *prisma_client.model_usage_transactions,
                 ]
             verbose_proxy_logger.warning(
-                "Spend tracking - database out of connections or rollup row lock timed out during model usage "
+                "Spend tracking - database unavailable or rollup row lock timed out during model usage "
                 "flush, requeued %s model usage transactions for the next flush: %s",
                 len(model_usage_to_process),
                 model_usage_err,
             )
-            if PrismaDBExceptionHandler.is_database_capacity_error(model_usage_err):
+            if _rollup_failure_stops_job(model_usage_err):
                 raise
         else:
             verbose_proxy_logger.error(
@@ -8125,6 +8169,15 @@ async def _run_spend_logs_job(
             )
 
     await flush_baseline_accounting(prisma_client)
+
+    try:
+        from litellm.proxy.db.rollup_commit import prune_ledger
+
+        pruned: Final = await prune_ledger(prisma_client)
+        if pruned > 0:
+            verbose_proxy_logger.debug("Spend tracking - pruned %s old rollup ledger rows", pruned)
+    except Exception as prune_err:  # noqa: BLE001  # pruning is best-effort
+        verbose_proxy_logger.debug("Spend tracking - rollup ledger pruning failed (non-fatal): %s", prune_err)
 
     async with prisma_client._autorouter_turn_transactions_lock:
         autorouter_turns_to_process: Final = prisma_client.autorouter_turn_transactions[:MAX_LOGS_PER_INTERVAL]
@@ -8292,6 +8345,7 @@ def _is_transient_spend_log_write_error(e: Exception) -> bool:
     return (
         PrismaDBExceptionHandler.is_database_transport_error(e)
         or PrismaDBExceptionHandler.is_prisma_engine_internal_error(e)
+        or PrismaDBExceptionHandler.is_database_lifecycle_error(e)
         or PrismaDBExceptionHandler.is_deadlock_error(e)
     )
 
