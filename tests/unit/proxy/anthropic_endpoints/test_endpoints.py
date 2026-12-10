@@ -5,13 +5,92 @@ Test for anthropic_endpoints/endpoints.py, focusing on handling dictionary objec
 import json
 import logging
 import unittest
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from litellm import Router
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy import proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from tests.integration._support.wire import Reply, wire_server
+
+
+@pytest.mark.parametrize(
+    ("path", "local_estimate", "anthropic"),
+    [
+        ("/v1/messages", False, True),
+        ("/v1/messages/count_tokens", False, True),
+        ("/v1/messages/count_tokens", True, True),
+        ("/v1/messages", False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("delay", "expected", "tag_refusal"),
+    [("0027", "27", False), ("3601", None, False), ("2, 3", None, False), (None, None, False), ("27", None, True)],
+)
+def test_messages_preserves_a_bounded_retry_delay(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    local_estimate: bool,
+    anthropic: bool,
+    delay: str | None,
+    expected: str | None,
+    tag_refusal: bool,
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_token_counter", not local_estimate)
+    message: Final = "Not allowed to access model due to tags configuration" if tag_refusal else "Try again later"
+    model: Final = "anthropic/claude-sonnet-4-5" if anthropic else "openai/gpt-4o"
+    upstream_path: Final = path if anthropic else "/responses"
+    reply: Final = Reply(
+        status=429,
+        headers={"Retry-After": delay} if delay is not None else {},
+        body=json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": message}}).encode(),
+    )
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    with wire_server(lambda _: reply) as provider, TestClient(app) as client:
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "test-messages",
+                        "litellm_params": {
+                            "model": model,
+                            "api_key": "<API_KEY>",
+                            "api_base": provider.url,
+                        },
+                    }
+                ],
+                num_retries=0,
+            ),
+        )
+        response: Final = client.post(
+            path,
+            json={"model": "test-messages", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 8},
+        )
+        received: Final = provider.drain()
+
+    assert [(request.method, request.target) for request in received] == [("POST", upstream_path)]
+    if local_estimate:
+        assert (response.status_code, response.headers.get("retry-after")) == (200, None)
+        assert response.json()["input_tokens"] > 0
+    elif tag_refusal:
+        assert (response.status_code, response.headers.get("retry-after")) == (401, None)
+    else:
+        assert (response.status_code, response.headers.get("retry-after")) == (429, expected if anthropic else None)
+        assert response.json()["error"]["type"] == "rate_limit_error"
 
 
 class TestAnthropicEndpoints(unittest.TestCase):
@@ -278,7 +357,9 @@ class TestHttpExceptionDictDetail:
         request.headers = {}
 
         with (
-            patch.object(ep, "read_request_body", new=AsyncMock(return_value={})),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+            patch.object(
+                ep, "read_request_body", new=AsyncMock(return_value={})
+            ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
             patch.object(  # test-quality-ok: the guardrail raise happens deep inside this call; the test targets the endpoint's except block
                 ep.ProxyBaseLLMRequestProcessing,
                 "base_process_llm_request",
@@ -303,6 +384,52 @@ class TestHttpExceptionDictDetail:
         assert "{'error'" not in body["error"]["message"]
         assert body["error"]["provider_specific_fields"] == detail
         mock_logging.post_call_failure_hook.assert_awaited_once()
+
+
+class TestRateLimitErrorHeaders:
+    @pytest.mark.asyncio
+    async def test_messages_rate_limit_refusal_keeps_its_retry_after_and_limit_headers(self):
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        refusal = ProxyRateLimitError(
+            detail={"error": "Priority-based rate limit exceeded"},
+            headers={
+                "retry-after": 60,
+                "rate_limit_type": "requests",
+                "x-litellm-priority": "default_pool",
+                "x-litellm-saturation": "0.9",
+            },
+        )
+        request = MagicMock()
+        request.headers = {}
+
+        with (
+            patch.object(ep, "read_request_body", new=AsyncMock(return_value={})),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+            patch.object(  # test-quality-ok: the limiter raise happens deep inside this call; the test targets the endpoint's except block
+                ep.ProxyBaseLLMRequestProcessing,
+                "base_process_llm_request",
+                new=AsyncMock(side_effect=refusal),
+            ),
+            patch.object(
+                proxy_server, "proxy_logging_obj"
+            ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = await ep.anthropic_response(
+                fastapi_response=MagicMock(),
+                request=request,
+                user_api_key_dict=UserAPIKeyAuth(),
+            )
+
+        assert response.status_code == 429
+        assert json.loads(response.body)["error"]["type"] == "rate_limit_error"
+        assert response.headers["retry-after"] == "60"
+        assert response.headers["rate_limit_type"] == "requests"
+        assert response.headers["x-litellm-priority"] == "default_pool"
+        assert response.headers["x-litellm-saturation"] == "0.9"
 
 
 class TestFailureHookRequestData:
@@ -377,9 +504,15 @@ class TestErrorLogCarriesCallId:
         request.headers = {}
 
         with (
-            patch.object(ep, "read_request_body", new=AsyncMock(return_value={"model": "claude-sonnet"})),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-            patch.object(ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process),  # test-quality-ok: the provider failure happens inside this call; the test targets the endpoint's except block
-            patch.object(proxy_server, "proxy_logging_obj") as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
+            patch.object(
+                ep, "read_request_body", new=AsyncMock(return_value={"model": "claude-sonnet"})
+            ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+            patch.object(
+                ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process
+            ),  # test-quality-ok: the provider failure happens inside this call; the test targets the endpoint's except block
+            patch.object(
+                proxy_server, "proxy_logging_obj"
+            ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
             caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
         ):
             mock_logging.post_call_failure_hook = AsyncMock()
@@ -410,9 +543,15 @@ class TestErrorLogCarriesCallId:
         request.headers = {}
 
         with (
-            patch.object(ep, "read_request_body", new=AsyncMock(return_value={"model": "claude-sonnet"})),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-            patch.object(ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process),  # test-quality-ok: the proxy shaped failure happens inside this call; the test targets the endpoint's except block
-            patch.object(proxy_server, "proxy_logging_obj") as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
+            patch.object(
+                ep, "read_request_body", new=AsyncMock(return_value={"model": "claude-sonnet"})
+            ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+            patch.object(
+                ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process
+            ),  # test-quality-ok: the proxy shaped failure happens inside this call; the test targets the endpoint's except block
+            patch.object(
+                proxy_server, "proxy_logging_obj"
+            ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
         ):
             mock_logging.post_call_failure_hook = AsyncMock()
             response = await ep.anthropic_response(
@@ -429,6 +568,7 @@ class TestErrorLogCarriesCallId:
         import litellm.proxy.anthropic_endpoints.endpoints as ep
         import litellm.proxy.proxy_server as proxy_server
         from litellm.proxy._types import UserAPIKeyAuth
+        from tests.unit.proxy.auth.signed_in import signed_in
 
         call_id = "count-tokens-call-7836"
         request = MagicMock()
@@ -445,7 +585,10 @@ class TestErrorLogCarriesCallId:
             ),  # test-quality-ok: module global imported at call time; the test targets the endpoint's except block
             caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
         ):
-            response = await ep.count_tokens(request=request, user_api_key_dict=UserAPIKeyAuth())
+            response = await ep.count_tokens(
+                request=request,
+                user_api_key_dict=await signed_in(UserAPIKeyAuth(), route="/v1/messages/count_tokens"),
+            )
 
         assert response.status_code == 500
         record = self._error_record(caplog)
@@ -561,3 +704,107 @@ class TestStripTotalTokensFeatureFlag(unittest.TestCase):
         import litellm
 
         assert litellm.strip_anthropic_total_tokens is False
+
+
+class TestAuthEntriesHeaderOnResponsesBuiltOutsideTheMainPath:
+    """A guardrail-blocked or context-management response of /v1/messages carries the call headers, the
+    x-litellm-auth-entries mark included, like the responses base_process_llm_request builds."""
+
+    @staticmethod
+    def _served_from_last_good():
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        user_api_key_dict = UserAPIKeyAuth(token="hashed-token")
+        user_api_key_dict.auth_entries = "last_good"
+        return user_api_key_dict
+
+    @staticmethod
+    def _blocked():
+        from litellm.integrations.custom_guardrail import ModifyResponseException
+
+        return ModifyResponseException(
+            message="blocked by guardrail",
+            model="claude-sonnet-5",
+            request_data={"messages": [{"role": "user", "content": "hi"}]},
+            guardrail_name="content-filter",
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_response_carries_the_mark(self):
+        from fastapi import Response
+
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        import litellm.proxy.proxy_server as proxy_server
+
+        fastapi_response = Response()
+        with (
+            patch.object(ep, "read_request_body", new=AsyncMock(return_value={})),
+            patch.object(
+                ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=AsyncMock(side_effect=self._blocked())
+            ),
+            patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = await ep.anthropic_response(
+                fastapi_response=fastapi_response,
+                request=MagicMock(),
+                user_api_key_dict=self._served_from_last_good(),
+            )
+
+        assert response["content"][0]["text"] == "blocked by guardrail"
+        assert fastapi_response.headers["x-litellm-auth-entries"] == "last_good"
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_streaming_response_carries_the_mark(self):
+        from fastapi import Response
+
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        import litellm.proxy.proxy_server as proxy_server
+
+        async def blocked_stream(**_kwargs):
+            yield "data: blocked\n\n"
+
+        with (
+            patch.object(ep, "read_request_body", new=AsyncMock(return_value={"stream": True})),
+            patch.object(
+                ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=AsyncMock(side_effect=self._blocked())
+            ),
+            patch.object(ep.ProxyBaseLLMRequestProcessing, "async_sse_data_generator", new=blocked_stream),
+            patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = await ep.anthropic_response(
+                fastapi_response=Response(),
+                request=MagicMock(),
+                user_api_key_dict=self._served_from_last_good(),
+            )
+
+        assert response.headers["x-litellm-auth-entries"] == "last_good"
+
+    @pytest.mark.asyncio
+    async def test_a_context_management_error_response_carries_the_mark(self):
+        from fastapi import Response
+
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.llms.anthropic.pass_through.context_management import AnthropicContextManagementError
+
+        request = MagicMock()
+        request.headers = {}
+        with (
+            patch.object(ep, "read_request_body", new=AsyncMock(return_value={})),
+            patch.object(
+                ep.ProxyBaseLLMRequestProcessing,
+                "base_process_llm_request",
+                new=AsyncMock(side_effect=AnthropicContextManagementError(status_code=400, message="bad edit")),
+            ),
+            patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = await ep.anthropic_response(
+                fastapi_response=Response(),
+                request=request,
+                user_api_key_dict=self._served_from_last_good(),
+            )
+
+        assert (response.status_code, response.headers["x-litellm-auth-entries"]) == (400, "last_good")

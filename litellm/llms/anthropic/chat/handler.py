@@ -14,17 +14,20 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._internal_context import in_single_attempt
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
+from litellm.llms import _single_attempt_clients
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
     get_async_httpx_client,
     get_httpx_client,
+    refuse_supplied_client_under_single_attempt,
 )
 from litellm.types.llms.anthropic import (
     ContentBlockDelta,
@@ -45,6 +48,7 @@ from litellm.types.responses.main import (
     build_web_search_call,
 )
 from litellm.types.utils import (
+    USAGE_COUNTS,
     Delta,
     GenericStreamingChunk,
     LlmProviders,
@@ -52,7 +56,9 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
     Usage,
+    UsageCount,
     generate_id,
+    reports_a_usage_count,
 )
 
 from ...base import BaseLLM
@@ -82,8 +88,13 @@ async def make_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
+    refuse_supplied_client_under_single_attempt(client)
     if client is None:
-        client = litellm.module_level_aclient
+        client = (
+            _single_attempt_clients.single_attempt_async_handler(LlmProviders.ANTHROPIC)
+            if in_single_attempt()
+            else litellm.module_level_aclient
+        )
 
     try:
         response: Final = await client.post(
@@ -142,8 +153,13 @@ def make_sync_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
+    refuse_supplied_client_under_single_attempt(client)
     if client is None:
-        client = litellm.module_level_client  # re-use a module level client
+        client = (  # re-use a module level client
+            _single_attempt_clients.single_attempt_sync_handler()
+            if in_single_attempt()
+            else litellm.module_level_client
+        )
 
     try:
         response: Final = client.post(
@@ -274,7 +290,12 @@ class AnthropicChatCompletion(BaseLLM):
         headers={},
         client: AsyncHTTPHandler | None = None,
     ) -> Union[ModelResponse, "CustomStreamWrapper"]:
-        async_handler: Final = client or get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
+        refuse_supplied_client_under_single_attempt(client)
+        async_handler: Final = client or (
+            _single_attempt_clients.single_attempt_async_handler(litellm.LlmProviders.ANTHROPIC)
+            if in_single_attempt()
+            else get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
+        )
 
         try:
             response: Final = await async_handler.post(
@@ -342,6 +363,8 @@ class AnthropicChatCompletion(BaseLLM):
     ):
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.utils import ProviderConfigManager
+
+        refuse_supplied_client_under_single_attempt(client)
 
         optional_params = copy.deepcopy(optional_params)
         stream: Final = optional_params.pop("stream", None)
@@ -496,7 +519,11 @@ class AnthropicChatCompletion(BaseLLM):
 
             else:
                 if client is None or not isinstance(client, HTTPHandler):
-                    client = get_httpx_client(params={"timeout": timeout})
+                    client = (
+                        _single_attempt_clients.single_attempt_sync_handler(timeout=timeout)
+                        if in_single_attempt()
+                        else get_httpx_client(params={"timeout": timeout})
+                    )
                 else:
                     client = client
 
@@ -558,6 +585,8 @@ class ModelResponseIterator:
         self.json_mode = json_mode
         self.speed = speed
         self._cumulative_usage: Mapping[str, object] = MappingProxyType({})
+        self._message_delta_arrived = False
+        self._a_count_reported = False
         # rewritten-name -> caller's original. Built per-request from the
         # forward map in AnthropicConfig._build_request_tool_name_maps; only
         # contains entries we actually rewrote, so a tool legitimately named
@@ -635,15 +664,46 @@ class ModelResponseIterator:
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
         # message_delta usage is cumulative but may omit fields reported at message_start.
         self._cumulative_usage = MappingProxyType({**self._cumulative_usage, **anthropic_usage_chunk})
+        reported_fields: Final = (
+            anthropic_usage_chunk
+            if self._message_delta_arrived
+            else {field: value for field, value in anthropic_usage_chunk.items() if field != "output_tokens"}
+        )
+        self._a_count_reported = self._a_count_reported or reports_a_usage_count(reported_fields)
         reasoning_content: Final = "".join(self.reasoning_content_chunks) if self.reasoning_content_chunks else None
         usage: Final = AnthropicConfig().calculate_usage(
             usage_object=self._cumulative_usage,
             reasoning_content=reasoning_content,
             speed=self.speed,
         )
-        if usage.speed is not None:
-            self.speed = usage.speed
-        return usage
+        reported_speed: Final = self._cumulative_usage.get("speed")
+        if isinstance(reported_speed, str):
+            self.speed = reported_speed
+        unreported: Final = self._unreported_counts()
+        if unreported == frozenset(USAGE_COUNTS):
+            return Usage(speed=self.speed).with_reading(usage.with_unreported(unreported).as_reporting_no_count())
+        return usage.with_unreported(unreported) if unreported else usage
+
+    def _unreported_counts(self) -> frozenset[UsageCount]:
+        """
+        The counts no event reported: every count of a stream whose events reported none, message_start's output
+        placeholder aside, and, until message_delta arrives, the output, whose message_start value is a placeholder, and
+        an input message_start left out. v1.106.3's prompt is input_tokens plus the two flat cache counts, so any of
+        them states the input; a cache count of 0 adds nothing to it, as an absent one does, and the nested
+        cache_creation breakdown is no part of it. A stream cut there counts what no event reported; message_delta's
+        usage is the stream's own.
+        """
+        if not self._a_count_reported:
+            return frozenset(USAGE_COUNTS)
+        if self._message_delta_arrived:
+            return frozenset()
+        reported: Final = self._cumulative_usage
+        input_reported: Final = (
+            reported.get("input_tokens") is not None
+            or bool(reported.get("cache_read_input_tokens"))
+            or bool(reported.get("cache_creation_input_tokens"))
+        )
+        return frozenset(("completion_tokens",) if input_reported else ("completion_tokens", "prompt_tokens"))
 
     def _content_block_delta_helper(
         self, chunk: dict
@@ -998,8 +1058,9 @@ class ModelResponseIterator:
                 start_message: Final = message_start_block["message"]
                 if "model" in start_message:
                     self.served_model = start_message["model"]
-                if "usage" in message_start_block["message"]:
-                    usage = self._handle_usage(anthropic_usage_chunk=message_start_block["message"]["usage"])
+                start_usage: Final = start_message.get("usage")
+                if start_usage is not None:
+                    usage = self._handle_usage(anthropic_usage_chunk=start_usage)
             elif type_chunk == "error":
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
@@ -1099,9 +1160,9 @@ class ModelResponseIterator:
         # (matches OpenAI behavior and non-streaming Anthropic implementation)
         if self.converted_response_format_tool:
             finish_reason = "stop"
-        usage: Final = (
-            self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
-        )
+        delta_usage: Final = message_delta.get("usage")
+        self._message_delta_arrived = True
+        usage: Final = None if delta_usage is None else self._handle_usage(anthropic_usage_chunk=delta_usage)
         container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container
 

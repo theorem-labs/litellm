@@ -3394,6 +3394,39 @@ def test_stream_chunk_builder_text_completion_combines_text_and_usage():
     assert response.usage.total_tokens == response.usage.prompt_tokens + response.usage.completion_tokens
 
 
+def test_text_completion_stream_keeps_the_usage_it_reported():
+    """A streamed /v1/completions answer whose usage reports both sides keeps them, never LiteLLM's own count"""
+    from litellm.main import stream_chunk_builder_text_completion
+    from litellm.types.utils import TextCompletionResponse
+
+    reported = Usage(prompt_tokens=1234, completion_tokens=56, total_tokens=1290)
+    chunks = [
+        TextCompletionResponse(
+            id="cmpl-1",
+            object="text_completion",
+            created=1,
+            model="gpt-3.5-turbo-instruct",
+            choices=[{"text": "Hello", "index": 0, "logprobs": None, "finish_reason": None}],
+        ),
+        TextCompletionResponse(
+            id="cmpl-1",
+            object="text_completion",
+            created=1,
+            model="gpt-3.5-turbo-instruct",
+            choices=[{"text": " world", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+            usage=reported,
+        ),
+    ]
+
+    response = stream_chunk_builder_text_completion(chunks=chunks, messages=[{"role": "user", "content": "say hello"}])
+
+    counted = litellm.token_counter(model="gpt-3.5-turbo-instruct", text="Hello world", count_response_tokens=True)
+    assert counted != reported.completion_tokens
+    usage = response.usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (1234, 56, 1290)
+    assert usage.usage_source == "provider"
+
+
 def test_completion_forwards_store_and_prompt_cache_key_to_openai():
     """
     Regression test for https://github.com/BerriAI/litellm/issues/33184
@@ -6240,3 +6273,29 @@ async def test_converse_fallback_prices_the_current_attempt(
     else:
         client.close()
     configuration.reset_rust_configuration()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, expected_sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_sdk_fallbacks_honour_single_attempt(
+    litellm_http_upstream: respx.MockRouter, enabled: bool, expected_sends: int
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    sends: Final[list[httpx.Request]] = []  # mutable-ok: the mock upstream records every send
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request)
+        return httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
+
+    litellm_http_upstream.route().mock(side_effect=respond)
+    with single_attempt(enabled), pytest.raises(Exception, match="upstream overloaded"):
+        await litellm.acompletion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+            fallbacks=["azure_ai/Kimi-K2.5"],
+        )
+
+    assert len(sends) == expected_sends

@@ -13,9 +13,11 @@ from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
 from pydantic import ConfigDict, TypeAdapter, ValidationError
+from starlette.types import Message
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._internal_context import single_attempt
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import EMPTY_MAPPING
 from litellm.integrations.custom_guardrail import ModifyResponseException
@@ -37,6 +39,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_set_request_parsed_body,
 )
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.litellm_pre_call_utils import requests_single_attempt
 from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -298,6 +301,8 @@ async def responses_api(
         # Run pre-call checks (rate limits, guardrails, budget) BEFORE creating
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
+        # The background task gets a body the setup has already written over, so the caller's opt-in is read here
+        single_attempt_requested: Final = requests_single_attempt(request.headers, data)  # pyright: ignore[reportUnknownArgumentType]  # untyped request body
         processor = ProxyBaseLLMRequestProcessing(data=data)
         try:
             data, _logging_obj = await processor.common_processing_pre_call_logic(
@@ -343,27 +348,28 @@ async def responses_api(
         # Start background task to stream and update cache.
         # Pass pre-processed data so the background task skips pre-call logic
         # (rate limits, guardrails already checked above).
-        asyncio.create_task(
-            background_streaming_task(
-                polling_id=polling_id,
-                data=data.copy(),
-                polling_handler=polling_handler,
-                request=request,
-                fastapi_response=fastapi_response,
-                user_api_key_dict=user_api_key_dict,
-                general_settings=general_settings,
-                llm_router=llm_router,
-                proxy_config=proxy_config,
-                proxy_logging_obj=proxy_logging_obj,
-                select_data_generator=native_data_generator,
-                user_model=user_model,
-                user_temperature=user_temperature,
-                user_request_timeout=user_request_timeout,
-                user_max_tokens=user_max_tokens,
-                user_api_base=user_api_base,
-                version=version,
+        with single_attempt(single_attempt_requested):
+            asyncio.create_task(
+                background_streaming_task(
+                    polling_id=polling_id,
+                    data=data.copy(),
+                    polling_handler=polling_handler,
+                    request=request,
+                    fastapi_response=fastapi_response,
+                    user_api_key_dict=user_api_key_dict,
+                    general_settings=general_settings,
+                    llm_router=llm_router,
+                    proxy_config=proxy_config,
+                    proxy_logging_obj=proxy_logging_obj,
+                    select_data_generator=native_data_generator,
+                    user_model=user_model,
+                    user_temperature=user_temperature,
+                    user_request_timeout=user_request_timeout,
+                    user_max_tokens=user_max_tokens,
+                    user_api_base=user_api_base,
+                    version=version,
+                )
             )
-        )
 
         # Return OpenAI Response object format (initial state)
         # https://platform.openai.com/docs/api-reference/responses/object
@@ -1416,6 +1422,19 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
 
 
+def _responses_ws_frame_model(message: str) -> str | None:
+    try:
+        event: Final = json.loads(message)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(event, dict) or event.get("type") != "response.create":
+        return None
+    nested: Final = event.get("response")
+    source: Final = nested if isinstance(nested, dict) and nested else event
+    model: Final = source.get("model")
+    return model if isinstance(model, str) and model else None
+
+
 class _ResponseCreateRoutingHints(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -1453,8 +1472,14 @@ async def _enforce_responses_ws_first_frame_model_auth(
     model: str,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
+    *,
+    reserve_budget: bool = True,
 ) -> None:
+    from litellm.proxy.auth.auth_utils import get_request_route
+    from litellm.proxy.auth.request_routing import preflight_request, require_routing_context
     from litellm.proxy.auth.user_api_key_auth import (
+        _normalize_claude_model,  # pyright: ignore[reportPrivateUsage]  # shared sign-in alias normaliser, reused for the first-frame model check
+        _resolve_router_settings_model_group_alias,  # pyright: ignore[reportPrivateUsage]  # shared sign-in alias resolver, reused for the first-frame model check
         enforce_key_and_fallback_model_access,
         run_centralized_common_checks,
     )
@@ -1464,30 +1489,56 @@ async def _enforce_responses_ws_first_frame_model_auth(
         master_key,
         user_custom_auth,
     )
+    from litellm.router_utils.pattern_match_deployments import provider_hint_scope
 
-    request_data: Final = {"model": model}
-    route: Final = request.scope.get("path") or "/v1/responses"
-    if master_key is None and not (
-        general_settings.get("enable_jwt_auth", False)
-        or general_settings.get("enable_oauth2_auth", False)
-        or general_settings.get("enable_oauth2_proxy_auth", False)
-    ):
-        return
-    if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
-        return
-    await enforce_key_and_fallback_model_access(
-        valid_token=user_api_key_dict,
-        request_data=request_data,
-        route=route,
-        request=request,
-        llm_model_list=llm_model_list,
-        llm_router=llm_router,
-    )
-    await run_centralized_common_checks(
-        user_api_key_auth_obj=user_api_key_dict,
-        request=request,
-        request_data=request_data,
-        route=route,
+    request_data: Final[dict[str, object]] = {"model": model}
+    route: Final = get_request_route(request=request) if request.scope.get("path") else "/v1/responses"
+    safe_set_request_parsed_body(request=request, parsed_body=request_data)
+    with provider_hint_scope(require_routing_context(user_api_key_dict).provider_hint):
+        await _normalize_claude_model(request_data, user_api_key_dict, request, route)
+        await _resolve_router_settings_model_group_alias(request_data, user_api_key_dict, request, route)
+        preflight_request(
+            request=request,
+            request_data=request_data,
+            route=route,
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+        )
+        if master_key is None and not (
+            general_settings.get("enable_jwt_auth", False)
+            or general_settings.get("enable_oauth2_auth", False)
+            or general_settings.get("enable_oauth2_proxy_auth", False)
+        ):
+            return
+        if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
+            return
+        await enforce_key_and_fallback_model_access(
+            valid_token=user_api_key_dict,
+            request_data=request_data,
+            route=route,
+            request=request,
+            llm_model_list=llm_model_list,
+            llm_router=llm_router,
+        )
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=user_api_key_dict,
+            request=request,
+            request_data=request_data,
+            route=route,
+            reserve_budget=reserve_budget,
+        )
+
+
+def _responses_ws_model_check_request(websocket: WebSocket, model: str) -> Request:
+    """An HTTP request on the connection's own URL and headers whose body names ``model``, for the model checks"""
+    body: Final = json.dumps({"model": model}).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        scope={**websocket.scope, "type": "http", "method": "POST", "state": websocket.scope.setdefault("state", {})},
+        receive=receive,
     )
 
 
@@ -1544,10 +1595,19 @@ async def _responses_websocket_session(
     try:
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
-                request=request,
+                request=_responses_ws_model_check_request(websocket, resolved_model),
                 model=resolved_model,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
+            )
+        frame_model: Final = _responses_ws_frame_model(first_message)
+        if model and frame_model and frame_model != resolved_model:
+            await _enforce_responses_ws_first_frame_model_auth(
+                request=_responses_ws_model_check_request(websocket, frame_model),
+                model=frame_model,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                reserve_budget=False,
             )
         (
             data,
@@ -1586,6 +1646,31 @@ async def _responses_websocket_session(
         await websocket.close(code=1008, reason="Pre-call error")
         return
 
+    original_receive_text: Final = websocket.receive_text
+
+    async def receive_authorized_text() -> str:
+        while True:
+            message = await original_receive_text()
+            frame_model = _responses_ws_frame_model(message)
+            if frame_model is None or frame_model == resolved_model:
+                return message
+            try:
+                await _enforce_responses_ws_first_frame_model_auth(
+                    request=_responses_ws_model_check_request(websocket, frame_model),
+                    model=frame_model,
+                    user_api_key_dict=user_api_key_dict,
+                    llm_router=llm_router,
+                    reserve_budget=False,
+                )
+            except (ProxyException, HTTPException) as e:
+                await websocket.send_text(
+                    json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+                )
+                continue
+            return message
+
+    websocket.receive_text = receive_authorized_text
+
     routed_data: Final = dict(
         data, user_api_key_dict=user_api_key_dict, **_routing_hints_from_first_ws_frame(first_message)
     )
@@ -1614,6 +1699,8 @@ async def _responses_websocket_session(
             request_data=routed_data,
         )
         await websocket.close(code=1011, reason="Internal server error")
+    finally:
+        websocket.receive_text = original_receive_text
 
 
 @router.websocket("/v1/responses")
