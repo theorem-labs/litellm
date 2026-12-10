@@ -28,8 +28,10 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.auth.signed_in import signed_in
 
 _OK_TOOL_RESULT: Final = CallToolResult(content=[TextContent(type="text", text='{"result": "ok"}')], is_error=False)
 
@@ -38,6 +40,11 @@ def _rendered_log_message(call):
     message = str(call.args[0])
     values = call.args[1:]
     return message % values if values else message
+
+
+async def _signed_in(request: Request, user_api_key_dict: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """``user_api_key_dict`` as sign-in returns it for ``request``, whose body sign-in reads first"""
+    return await signed_in(user_api_key_dict, request, await read_request_body(request))
 
 
 def _build_request(
@@ -2542,7 +2549,7 @@ class TestCallToolRestAPI:
         with pytest.raises(HTTPException) as exc_info:
             await rest_endpoints.call_tool_rest_api(
                 request,
-                user_api_key_dict=UserAPIKeyAuth(),
+                user_api_key_dict=await _signed_in(request, UserAPIKeyAuth()),
             )
 
         assert exc_info.value.status_code == 403
@@ -2557,6 +2564,114 @@ class TestCallToolRestAPI:
         logging_obj = failure_log.await_args.args[0]
         assert logging_obj.model_call_details["mcp_tool_call_metadata"] == {
             "name": "demo-tool", "mcp_server_name": "Example server",
+        }
+
+    @pytest.mark.parametrize("refusal", ["server-denied", "key-over-limit"])
+    async def test_refused_call_does_not_count_or_cool_the_deployment_the_body_names(self, monkeypatch, refusal):
+        """The REST tool call builds its logging object from the request body and runs its failure handlers, and
+        with them the router's failure callbacks, before post_call_failure_hook. A body naming a real deployment's
+        ``model_info.id`` and a ``cooldown_time`` must not count a failure or RPM against it, or cool it down, when
+        the key may not use the server or is over its own limit."""
+        import litellm
+        from litellm.proxy import proxy_server
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+        from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+            get_deployment_failures_for_current_minute,
+        )
+
+        for callback_list in (
+            "callbacks",
+            "success_callback",
+            "failure_callback",
+            "_async_success_callback",
+            "_async_failure_callback",
+        ):
+            monkeypatch.setattr(litellm, callback_list, [])
+        named_deployment: Final = "victim-deployment"
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "internal-model",
+                    "litellm_params": {"model": "openai/gpt-4.1", "api_key": "sk-test"},
+                    "model_info": {"id": named_deployment},
+                },
+                {
+                    "model_name": "internal-model",
+                    "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "sk-test"},
+                    "model_info": {"id": "sibling-deployment"},
+                },
+            ]
+        )
+
+        async def fake_contexts(user_api_key_auth):
+            return [user_api_key_auth]
+
+        async def no_allowed_mcp_servers(*args, **kwargs):
+            return []
+
+        async def over_its_own_limit(user_api_key_dict, data, call_type, skip_guardrails=False):
+            raise ProxyRateLimitError(detail="key over its rate limit")
+
+        forbidden_server = MagicMock()
+        forbidden_server.server_id = "forbidden-server"
+        forbidden_server.name = "Forbidden server"
+        monkeypatch.setattr(rest_endpoints, "build_effective_auth_contexts", fake_contexts, raising=False)
+        monkeypatch.setattr(
+            rest_endpoints.global_mcp_server_manager, "get_allowed_mcp_servers", no_allowed_mcp_servers, raising=False
+        )
+        monkeypatch.setattr(
+            rest_endpoints.global_mcp_server_manager,
+            "get_mcp_server_by_id",
+            lambda server_id: forbidden_server if server_id == "forbidden-server" else None,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            rest_endpoints.global_mcp_server_manager,
+            "get_mcp_server_by_name",
+            lambda *args, **kwargs: None,
+            raising=False,
+        )
+        if refusal == "key-over-limit":
+            monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", over_its_own_limit)
+        post_call_failure_hook = AsyncMock(return_value=None)
+        monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", post_call_failure_hook)
+        monkeypatch.setattr(rest_endpoints, "execute_mcp_tool", AsyncMock())
+
+        request = _build_request(
+            path="/mcp-rest/tools/call",
+            method="POST",
+            json_body={
+                "server_id": "forbidden-server",
+                "name": "demo-tool",
+                "arguments": {},
+                "model_info": {"id": named_deployment},
+                "cooldown_time": 3600,
+                "metadata": {"deployment": "victim-model"},
+            },
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=await _signed_in(request, UserAPIKeyAuth()))
+        pending = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.gather(*pending, return_exceptions=True)
+
+        logged = post_call_failure_hook.await_args.kwargs["request_data"]["litellm_logging_obj"].model_call_details
+        assert {
+            "status_code": exc_info.value.status_code,
+            "failure_handled": logged.get("exception") is exc_info.value,
+            "failures": get_deployment_failures_for_current_minute(
+                litellm_router_instance=router, deployment_id=named_deployment
+            ),
+            "cooldowns": router.cooldown_cache.get_active_cooldowns(
+                model_ids=[named_deployment], parent_otel_span=None
+            ),
+            "counters": [key for key in router.cache.in_memory_cache.cache_dict if named_deployment in key],
+        } == {
+            "status_code": 403 if refusal == "server-denied" else 429,
+            "failure_handled": True,
+            "failures": 0,
+            "cooldowns": [],
+            "counters": [],
         }
 
     async def test_executes_tool_when_allowed(self, monkeypatch):
@@ -2642,7 +2757,7 @@ class TestCallToolRestAPI:
 
         result = await rest_endpoints.call_tool_rest_api(
             request,
-            user_api_key_dict=UserAPIKeyAuth(),
+            user_api_key_dict=await _signed_in(request, UserAPIKeyAuth()),
         )
 
         assert result == _OK_TOOL_RESULT
@@ -2779,7 +2894,9 @@ class TestCallToolRestAPI:
             json_body={"server_id": "server-1", "name": "demo-tool", "arguments": {}},
         )
 
-        result = await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=UserAPIKeyAuth())
+        result = await rest_endpoints.call_tool_rest_api(
+            request, user_api_key_dict=await _signed_in(request, UserAPIKeyAuth())
+        )
 
         assert isinstance(result, CallToolResult)
         dumped = result.model_dump(by_alias=True, mode="json", exclude_none=True)
@@ -2856,7 +2973,9 @@ class TestCallToolRestAPI:
             json_body={"server_id": "server-1", "name": "demo-tool", "arguments": {}},
         )
 
-        result = await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=UserAPIKeyAuth())
+        result = await rest_endpoints.call_tool_rest_api(
+            request, user_api_key_dict=await _signed_in(request, UserAPIKeyAuth())
+        )
 
         assert result == _OK_TOOL_RESULT
         assert captured["oauth2_headers"] == expected
@@ -2924,7 +3043,9 @@ class TestCallToolRestAPI:
             json_body={"server_id": "server-1", "name": "demo-tool", "arguments": {}},
         )
 
-        result = await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=UserAPIKeyAuth())
+        result = await rest_endpoints.call_tool_rest_api(
+            request, user_api_key_dict=await _signed_in(request, UserAPIKeyAuth())
+        )
 
         assert result == masked_result
 
@@ -2995,7 +3116,7 @@ class TestCallToolRestAPI:
             json_body={"server_id": "server-1", "name": "demo-tool", "arguments": {}},
         )
 
-        await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=UserAPIKeyAuth())
+        await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=await _signed_in(request, UserAPIKeyAuth()))
 
         logged_start_time = fire_logging.await_args.args[2]
         assert captured["start_time"] >= pre_call_finished_at["value"]
@@ -3094,7 +3215,7 @@ class TestCallToolRestAPI:
         with pytest.raises(HTTPException) as exc_info:
             await rest_endpoints.call_tool_rest_api(
                 request,
-                user_api_key_dict=UserAPIKeyAuth(),
+                user_api_key_dict=await _signed_in(request, UserAPIKeyAuth()),
             )
 
         assert exc_info.value.status_code == upstream_status
@@ -3163,7 +3284,7 @@ class TestCallToolRestAPI:
         )
 
         with pytest.raises(HTTPException) as exc_info:
-            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=UserAPIKeyAuth())
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=await _signed_in(request, UserAPIKeyAuth()))
 
         assert exc_info.value.status_code == 403
         error_messages = [_rendered_log_message(c) for c in mock_logger.error.call_args_list if c.args]
@@ -3261,9 +3382,10 @@ class TestCallToolRestAPI:
             method="POST",
             json_body={"server_id": "server-1", "name": "demo-tool", "arguments": {"q": "confidential"}},
         )
+        signed_in_key: Final = await _signed_in(request, user_api_key_dict)
 
         with pytest.raises(HTTPException) as exc_info:
-            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=user_api_key_dict)
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=signed_in_key)
 
         assert exc_info.value.status_code == 400
         if custom_code:
@@ -3278,7 +3400,7 @@ class TestCallToolRestAPI:
         post_call_failure_hook.assert_awaited_once()
         hook_kwargs = post_call_failure_hook.await_args.kwargs
         assert hook_kwargs["original_exception"] is guardrail_error
-        assert hook_kwargs["user_api_key_dict"] is user_api_key_dict
+        assert hook_kwargs["user_api_key_dict"] is signed_in_key
         assert hook_kwargs["route"] == "/mcp/call_tool"
         request_data = hook_kwargs["request_data"]
         assert "raw_headers" not in request_data
@@ -3314,7 +3436,10 @@ class TestCallToolRestAPI:
 
         with pytest.raises(HTTPException) as exc_info:
             await rest_endpoints.call_tool_rest_api(
-                request, user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", request_route="/mcp-rest/tools/call")
+                request,
+                user_api_key_dict=await _signed_in(
+                    request, UserAPIKeyAuth(api_key="hashed-key", request_route="/mcp-rest/tools/call")
+                ),
             )
 
         assert exc_info.value is guardrail_error
@@ -3430,15 +3555,16 @@ class TestCallToolRestAPI:
             method="POST",
             json_body={"name": "mcp_tool_call", "arguments": {"tool_name": "x", "arguments": {"q": "confidential"}}},
         )
+        signed_in_key: Final = await _signed_in(request, user_api_key_dict)
 
         with pytest.raises(HTTPException) as exc_info:
-            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=user_api_key_dict)
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=signed_in_key)
 
         assert exc_info.value is guardrail_error
         failure_logging.assert_awaited_once()
         logging_obj, exception, _start_time, user_api_key_auth, request_data = failure_logging.await_args.args
         assert exception is guardrail_error
-        assert user_api_key_auth is user_api_key_dict
+        assert user_api_key_auth is signed_in_key
         assert logging_obj is request_data.get("litellm_logging_obj")
         assert logging_obj is not None
 
@@ -3523,12 +3649,14 @@ async def test_request_selected_tool_specific_guardrail_applies_to_virtual_execu
     )
     if selected and action == "block":
         with pytest.raises(HTTPException) as error:
-            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=caller)
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=await _signed_in(request, caller))
         assert error.value.status_code == 400
         assert error.value.detail["message"] == "resolved tool blocked"
         upstream.assert_not_awaited()
     else:
-        result: Final = await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=caller)
+        result: Final = await rest_endpoints.call_tool_rest_api(
+            request, user_api_key_dict=await _signed_in(request, caller)
+        )
         assert result.is_error is False
         upstream.assert_awaited_once()
         assert upstream.await_args.kwargs == {"q": "redacted" if selected else "confidential"}
@@ -4914,9 +5042,10 @@ async def test_rest_guardrail_bearer_excludes_admission_key(
         "arguments": {"tool_name": "guarded-echo", "arguments": {}} if virtual else {},
     }
     try:
+        request: Final = _build_request(headers, path="/mcp-rest/tools/call", json_body=payload)
         result: Final = await rest_endpoints.call_tool_rest_api(
-            _build_request(headers, path="/mcp-rest/tools/call", json_body=payload),
-            user_api_key_dict=auth,
+            request,
+            user_api_key_dict=await _signed_in(request, auth),
         )
         assert result.is_error is False
         assert observed.qsize() == 1
