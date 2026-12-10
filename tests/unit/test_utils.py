@@ -13,11 +13,13 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePath
+from types import MappingProxyType
 from typing import Final, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 from jsonschema import validate
@@ -77,6 +79,7 @@ from litellm.types.utils import (
 )
 from litellm.types.videos.main import VideoObject
 from litellm.utils import (
+    AvailableModelsCache,
     _invalidate_model_cost_lowercase_map,
     add_custom_logger_callback_to_specific_event,
     check_valid_key,
@@ -4144,15 +4147,6 @@ ANTHROPIC_REEXPORT_CACHE_MIN: Final = {
     "databricks/databricks-claude-sonnet-4": 1024,
     "databricks/databricks-claude-sonnet-4-5": 1024,
     "databricks/databricks-claude-sonnet-4-6": 1024,
-    "openrouter/anthropic/claude-haiku-4.5": 4096,
-    "openrouter/anthropic/claude-opus-4": 1024,
-    "openrouter/anthropic/claude-opus-4.1": 1024,
-    "openrouter/anthropic/claude-opus-4.5": 4096,
-    "openrouter/anthropic/claude-opus-4.6": 4096,
-    "openrouter/anthropic/claude-opus-4.7": 2048,
-    "openrouter/anthropic/claude-sonnet-4": 1024,
-    "openrouter/anthropic/claude-sonnet-4.5": 1024,
-    "openrouter/anthropic/claude-sonnet-4.6": 1024,
     "replicate/anthropic/claude-4-sonnet": 1024,
     "replicate/anthropic/claude-4.5-haiku": 4096,
     "replicate/anthropic/claude-4.5-sonnet": 1024,
@@ -4421,7 +4415,7 @@ def test_reapply_runtime_registrations_replays_register_model_overrides(
     from litellm import utils as litellm_utils
     from litellm.utils import (
         _invalidate_model_cost_lowercase_map,
-        reapply_runtime_model_cost_registrations,
+        publish_model_cost_map,
     )
 
     monkeypatch.setattr(
@@ -4453,16 +4447,16 @@ def test_reapply_runtime_registrations_replays_register_model_overrides(
         )
         litellm.register_model({"openai/gpt-4o": {"supports_function_calling": False}})
 
-        litellm.model_cost = {
-            "openai/gpt-4o": {
-                "litellm_provider": "openai",
-                "mode": "chat",
-                "input_cost_per_token": 0.000999,
-                "max_input_tokens": 4242,
+        publish_model_cost_map(
+            {
+                "openai/gpt-4o": {
+                    "litellm_provider": "openai",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.000999,
+                    "max_input_tokens": 4242,
+                }
             }
-        }
-        _invalidate_model_cost_lowercase_map()
-        reapply_runtime_model_cost_registrations()
+        )
 
         expected_rate: Final = rate if updated_rate is None else updated_rate
         assert litellm.model_cost["openai/gpt-4o"]["input_cost_per_token"] == expected_rate
@@ -4485,7 +4479,7 @@ def test_reapply_runtime_registrations_drops_request_scoped_registrations(monkey
     from litellm import utils as litellm_utils
     from litellm.utils import (
         _invalidate_model_cost_lowercase_map,
-        reapply_runtime_model_cost_registrations,
+        publish_model_cost_map,
     )
 
     monkeypatch.setattr(
@@ -4505,12 +4499,12 @@ def test_reapply_runtime_registrations_drops_request_scoped_registrations(monkey
             persist_across_reloads=False,
         )
 
-        litellm.model_cost = {
-            "openai/gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 0.000999},
-            "openai/gpt-4o-mini": {"litellm_provider": "openai", "input_cost_per_token": 0.000888},
-        }
-        _invalidate_model_cost_lowercase_map()
-        reapply_runtime_model_cost_registrations()
+        publish_model_cost_map(
+            {
+                "openai/gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 0.000999},
+                "openai/gpt-4o-mini": {"litellm_provider": "openai", "input_cost_per_token": 0.000888},
+            }
+        )
 
         assert litellm.model_cost["openai/gpt-4o"]["input_cost_per_token"] == 0.000111
         assert litellm.model_cost["openai/gpt-4o-mini"]["input_cost_per_token"] == 0.000888
@@ -9232,18 +9226,43 @@ def test_get_provider_audio_transcription_config_resolves_for_every_provider() -
     assert isinstance(configs[LlmProviders.OPENAI], litellm.OpenAIWhisperAudioTranscriptionConfig)
 
 
-def test_get_valid_models_from_provider_cache_invalidation(monkeypatch):
-    """
-    Test that get_valid_models returns the correct models for a given provider
-    """
-    from litellm.utils import _model_cache
+def test_available_models_cache_recovers_after_environment_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.utils import AvailableModelsCache
 
-    monkeypatch.setenv("OPENAI_API_KEY", "123")
+    monkeypatch.setenv("OPENAI_AVAILABLE_MODELS_CACHE_TEST", "initial")
+    cache: Final = AvailableModelsCache()
+    initial_models: Final = ["openai/initial-model"]
+    replacement_models: Final = ["openai/replacement-model"]
 
-    _model_cache.set_cached_model_info("openai", litellm_params=None, available_models=["gpt-5-mini"])
-    monkeypatch.delenv("OPENAI_API_KEY")
+    cache.set_cached_model_info("openai", None, initial_models)
+    assert cache.get_cached_model_info("openai", None) is None
+    cache.set_cached_model_info("openai", None, initial_models)
+    assert cache.get_cached_model_info("openai", None) == initial_models
 
-    assert _model_cache.get_cached_model_info("openai") is None
+    monkeypatch.setenv("OPENAI_AVAILABLE_MODELS_CACHE_TEST", "changed")
+    assert cache.get_cached_model_info("openai", None) is None
+    cache.set_cached_model_info("openai", None, replacement_models)
+    assert cache.get_cached_model_info("openai", None) == replacement_models
+    assert cache.get_cached_model_info("openai", None) == replacement_models
+
+
+def test_available_models_cache_respects_ttl_and_capacity() -> None:
+    with patch("litellm.caching.in_memory_cache.time.time", return_value=1000.0) as clock:
+        cache: Final = AvailableModelsCache(ttl_seconds=7, max_size=13)
+        params: Final = LiteLLM_Params(model="test-model")
+        models: Final = ["test-model"]
+
+        assert cache.default_ttl == 7
+        assert cache.max_size_in_memory == 13
+
+        cache.set_cached_model_info("openai", params, models)
+        assert cache.get_cached_model_info("openai", params) == models
+
+        clock.return_value = 1006.999
+        assert cache.get_cached_model_info("openai", params) == models
+
+        clock.return_value = 1007.001
+        assert cache.get_cached_model_info("openai", params) is None
 
 
 def test_delta_tool_calls_sequential_indices():
@@ -9370,7 +9389,6 @@ def my_pre_call_rule(input: str):
     return True
 
 
-
 def test_get_optional_params_keeps_a_tool_config_cache_point_out_of_the_openai_extra_body():
     """LIT-9880: the hook hands a tool_config point on for the provider step, and OpenAI has no
     step that consumes it, so it must not ride along in extra_body and 400 at OpenAI."""
@@ -9400,6 +9418,7 @@ def test_get_optional_params_forwards_a_tool_config_cache_point_to_a_downstream_
 
     assert optional_params["extra_body"] == {"kept": True, "cache_control_injection_points": [point]}
 
+
 @pytest.mark.parametrize(
     "key", ("openai.test-converse", "bedrock/openai.test-converse", "bedrock/converse/openai.test-converse")
 )
@@ -9417,3 +9436,314 @@ def test_runtime_model_cost_registrations_resolve_bedrock_routing(monkeypatch: p
     )
     assert registrations[key] == rates
     assert model_utils.runtime_model_cost_registrations("bedrock/converse/openai.other-converse", "bedrock") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", (False, True))
+async def test_success_enqueue_is_tracked_without_starting_callbacks_synchronously(deferred: bool) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=now,
+        litellm_call_id="shutdown-enqueue",
+        function_id="shutdown-enqueue",
+    )
+    logging_obj.defer_async_logging = deferred
+    _schedule_async_success_logging(logging_obj, ModelResponse(), now, now, False)
+    if deferred:
+        assert not logging_obj.async_success_log_enqueued
+        assert logging_obj.enqueue_deferred_logging is not None
+        logging_obj.enqueue_deferred_logging()
+    assert "has_logged_async_success" not in logging_obj.model_call_details
+    await drain_logging_tasks()
+    assert GLOBAL_LOGGING_WORKER.pending_count > 0, "Tracked enqueue must finish before worker draining starts"
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert logging_obj.model_call_details["has_logged_async_success"] is True
+
+
+_CONTEXT_WINDOW_EXCEEDED: Final = json.dumps(
+    {"error": {"message": "This model's maximum context length is 8192 tokens. Your messages resulted in 9000."}}
+)
+
+# What the provider answers every send with, and the extra call arguments that make the SDK wrapper send again
+_WRAPPER_RESENDS: Final = {
+    "context_window_fallback": (
+        400,
+        _CONTEXT_WINDOW_EXCEEDED,
+        {"context_window_fallback_dict": {"azure_ai/Kimi-K2.5": "azure_ai/Kimi-K2.5-backup"}},
+        ["Kimi-K2.5", "Kimi-K2.5-backup"],
+    ),
+    "num_retries": (503, '{"error": {"message": "overloaded"}}', {"num_retries": 1}, ["Kimi-K2.5", "Kimi-K2.5"]),
+}
+
+
+def _recording_models(status: int, text: str, models: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        models.append(json.loads(request.content)["model"])
+        return httpx.Response(status, request=request, text=text)
+
+    return respond
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resend", tuple(_WRAPPER_RESENDS))
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_the_async_wrapper_resends_honour_single_attempt(
+    litellm_http_upstream: respx.MockRouter, resend: str, enabled: bool, sends: int
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    status, text, extra, todays_models = _WRAPPER_RESENDS[resend]
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_recording_models(status, text, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        await litellm.acompletion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+            **extra,
+        )
+
+    assert models == todays_models[:sends]
+
+
+@pytest.mark.parametrize("resend", tuple(_WRAPPER_RESENDS))
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_wrapper_resends_honour_single_attempt(
+    litellm_http_upstream: respx.MockRouter, resend: str, enabled: bool, sends: int
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    status, text, extra, todays_models = _WRAPPER_RESENDS[resend]
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_recording_models(status, text, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        litellm.completion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+            **extra,
+        )
+
+    assert models == todays_models[:sends]
+
+
+_CALLER_SESSIONS: Final = pytest.mark.parametrize(
+    "session_name, session_class",
+    [("aclient_session", httpx.AsyncClient), ("client_session", httpx.Client)],
+    ids=["async_session", "sync_session"],
+)
+_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT: Final = pytest.mark.parametrize(
+    "enabled, outcome", [(False, [503, 1]), (True, [400, 0])], ids=["default", "single_attempt"]
+)
+_OVERLOADED: Final = '{"error": {"message": "overloaded"}}'
+
+
+@pytest.mark.asyncio
+@_CALLER_SESSIONS
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+async def test_the_async_wrapper_refuses_a_single_attempt_request_while_a_caller_session_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
+    session_name: str,
+    session_class: type[httpx.AsyncClient | httpx.Client],
+    enabled: bool,
+    outcome: list[int],
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    monkeypatch.setattr(litellm, session_name, session_class())
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_recording_models(503, _OVERLOADED, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+        await litellm.acompletion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+@_CALLER_SESSIONS
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+def test_the_sync_wrapper_refuses_a_single_attempt_request_while_a_caller_session_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_http_upstream: respx.MockRouter,
+    session_name: str,
+    session_class: type[httpx.AsyncClient | httpx.Client],
+    enabled: bool,
+    outcome: list[int],
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+
+    monkeypatch.setattr(litellm, session_name, session_class())
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_recording_models(503, _OVERLOADED, models))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+        litellm.completion(
+            model="azure_ai/Kimi-K2.5",
+            api_base="https://kimi.example/models",
+            api_key="k",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+def _supplied_handler(transport: httpx.MockTransport) -> AsyncHTTPHandler | openai.AsyncOpenAI:
+    return AsyncHTTPHandler(transport=transport)
+
+
+def _supplied_sdk_client(transport: httpx.MockTransport) -> AsyncHTTPHandler | openai.AsyncOpenAI:
+    return openai.AsyncOpenAI(
+        api_key="k", base_url="https://kimi.example/models", http_client=httpx.AsyncClient(transport=transport)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, supplied",
+    [("azure_ai/Kimi-K2.5", _supplied_handler), ("openai/gpt-4o", _supplied_sdk_client)],
+    ids=["http_handler", "sdk_client"],
+)
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+async def test_the_wrapper_refuses_a_supplied_client_only_under_single_attempt(
+    model: str,
+    supplied: Callable[[httpx.MockTransport], AsyncHTTPHandler | openai.AsyncOpenAI],
+    enabled: bool,
+    outcome: list[int],
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = supplied(httpx.MockTransport(_recording_models(503, _OVERLOADED, models)))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            await litellm.acompletion(
+                model=model,
+                api_base="https://kimi.example/models",
+                api_key="k",
+                messages=[{"role": "user", "content": "hi"}],
+                max_retries=0,
+                client=client,
+            )
+    finally:
+        await client.close()
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+# An embedding route whose handler sends through a supplied handler as it is, so only the wrapper refuses it
+_EMBEDDING_REQUEST: Final = MappingProxyType(
+    {"model": "hosted_vllm/embedder", "api_base": "https://vllm.example/v1", "api_key": "k", "input": ["hi"]}
+)
+
+
+@pytest.mark.asyncio
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+async def test_the_async_wrapper_refuses_a_supplied_handler_a_route_would_send_through(
+    enabled: bool, outcome: list[int]
+) -> None:
+    from litellm._internal_context import single_attempt
+
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_recording_models(503, _OVERLOADED, models)))
+    try:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            await litellm.aembedding(**_EMBEDDING_REQUEST, client=client)
+    finally:
+        await client.close()
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+@_REFUSED_ONLY_UNDER_SINGLE_ATTEMPT
+def test_the_sync_wrapper_refuses_a_supplied_handler_a_route_would_send_through(enabled: bool, outcome: list[int]) -> None:
+    from litellm._internal_context import single_attempt
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    models: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    with httpx.Client(transport=httpx.MockTransport(_recording_models(503, _OVERLOADED, models))) as http_client:
+        with single_attempt(enabled), pytest.raises(openai.APIStatusError) as failed:
+            litellm.embedding(**_EMBEDDING_REQUEST, client=HTTPHandler(client=http_client))
+
+    assert [failed.value.status_code, len(models)] == outcome
+
+
+def _overloaded_paths(paths: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(503, request=request, json={"error": {"message": "overloaded"}})
+
+    return respond
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+async def test_a_messages_request_bridged_to_responses_honours_single_attempt_over_a_retry_policy(
+    litellm_http_upstream: respx.MockRouter, enabled: bool, sends: int
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+    from litellm.anthropic_interface import messages
+    from litellm.types.router import RetryPolicy
+
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_overloaded_paths(paths))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        await messages.acreate(
+            model="openai/gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            api_key="k",
+            api_base="https://upstream.example/v1",
+            num_retries=0,
+            retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
+        )
+
+    assert paths == ["/v1/responses"] * sends
+
+
+@pytest.mark.parametrize("enabled, sends", [(False, 2), (True, 1)], ids=["default", "single_attempt"])
+def test_the_sync_responses_retry_policy_honours_single_attempt(
+    litellm_http_upstream: respx.MockRouter, enabled: bool, sends: int
+) -> None:
+    import openai
+
+    from litellm._internal_context import single_attempt
+    from litellm.types.router import RetryPolicy
+
+    paths: Final[list[str]] = []  # mutable-ok: the mock upstream records every send
+    litellm_http_upstream.route().mock(side_effect=_overloaded_paths(paths))
+    with single_attempt(enabled), pytest.raises(openai.APIStatusError):
+        litellm.responses(
+            model="openai/gpt-4o",
+            input="hi",
+            api_key="k",
+            api_base="https://upstream.example/v1",
+            num_retries=0,
+            retry_policy=RetryPolicy(ServiceUnavailableErrorRetries=1),
+        )
+
+    assert paths == ["/v1/responses"] * sends

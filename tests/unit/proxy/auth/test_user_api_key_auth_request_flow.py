@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -16,13 +16,14 @@ from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 
+import httpx
 import pytest
 from fastapi import HTTPException, status
 
 import litellm
 import litellm.proxy.proxy_server
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, last_good_auth_entries_scope
 from litellm.proxy._types import (
     LiteLLMRoutes,
     LiteLLM_JWTAuth,
@@ -69,12 +70,14 @@ from litellm.proxy.auth.user_api_key_auth import (
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 class _RoutingRequest:
     def __init__(self, headers=None, query_params=None):
         self.headers = headers or {}
         self.query_params = query_params or {}
+        self.path_params = {}
         self.state = SimpleNamespace()
 
 
@@ -754,6 +757,58 @@ async def test_enterprise_custom_auth_runs_post_custom_auth_checks_when_opt_in()
         for attr, val in originals.items():
             setattr(_proxy_server_mod, attr, val)
         litellm.enable_post_custom_auth_checks = original_flag
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("presented_key", "custom_auth_answer"),
+    [
+        pytest.param("sk-master-key", None, id="none_defers_to_litellm_auth"),
+        pytest.param("not-a-litellm-key", "sk-master-key", id="string_replaces_the_key"),
+    ],
+)
+async def test_user_custom_auth_without_enterprise_hands_none_and_strings_to_litellm_auth(
+    presented_key, custom_auth_answer
+):
+    """
+    Without litellm_enterprise, user_custom_auth answers as it does through enterprise_custom_auth with no
+    custom_auth_settings: None goes on to LiteLLM's own authentication, and a string is the key that authentication
+    reads. Both requests here end at the master key.
+    """
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+
+    mock_user_custom_auth = AsyncMock(return_value=custom_auth_answer)
+    attrs = _proxy_server_attrs_for_custom_auth(user_custom_auth=mock_user_custom_auth)
+    originals = {attr: getattr(_proxy_server_mod, attr, None) for attr in attrs}
+
+    try:
+        for attr, val in attrs.items():
+            setattr(_proxy_server_mod, attr, val)
+
+        with patch("litellm.proxy.auth.user_api_key_auth.enterprise_custom_auth", new=None):
+            request = Request(scope={"type": "http"})
+            request._url = URL(url="/chat/completions")
+
+            result = await user_api_key_auth_builder(
+                request=request,
+                api_key=f"Bearer {presented_key}",
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data={},
+            )
+
+        mock_user_custom_auth.assert_awaited_once()
+        assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+        assert result.authenticated_by_custom_auth is False
+    finally:
+        for attr, val in originals.items():
+            setattr(_proxy_server_mod, attr, val)
 
 
 def _assert_get_api_key_with_custom_litellm_key_header(custom_litellm_key_header, api_key, passed_in_key):
@@ -1596,16 +1651,20 @@ async def test_db_virtual_key_auth_sets_via_virtual_key_marker():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_allowed", [True, False])
-async def test_auth_prefetches_referenced_objects_only_after_the_key_may_call_the_model(model_allowed):
-    """A request denied by the key's model list must not pay for the team/user/org MGET or DB join."""
+async def test_auth_reads_team_and_project_before_the_key_may_call_the_model(model_allowed):
+    """The routing step reads the team's and project's tags before the key's model check, so the prefetch, the team
+    read, the project read and the routing step run first, also on a request the key check refuses"""
     from fastapi import Request
     from starlette.datastructures import URL
 
+    from litellm.proxy.auth import user_api_key_auth as auth_module
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
     from litellm.proxy.proxy_server import hash_token
 
     api_key = "sk-prefetch-order-test"
-    valid_token = UserAPIKeyAuth(api_key=api_key, token=hash_token(api_key), user_id="u1", team_id="t1")
+    valid_token = UserAPIKeyAuth(
+        api_key=api_key, token=hash_token(api_key), user_id="u1", team_id="t1", project_id="p1"
+    )
 
     mock_cache = AsyncMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)
@@ -1642,24 +1701,41 @@ async def test_auth_prefetches_referenced_objects_only_after_the_key_may_call_th
         request = Request(scope={"type": "http"})
         request._url = URL(url="/chat/completions")
 
+        reads: Final = MagicMock()
         with (
             patch(  # test-quality-ok: the builder has no DI seam for the key lookup; stands in for the DB
                 "litellm.proxy.auth.resolvers.store.IdentityStore._resolve_key",
                 new_callable=AsyncMock,
                 return_value=valid_token,
             ),
-            patch(  # test-quality-ok: the observable is whether the prefetch runs before or after this check
+            patch(  # test-quality-ok: the observable is whether the reads run before or after this check
                 "litellm.proxy.auth.user_api_key_auth.enforce_key_and_fallback_model_access",
                 new_callable=AsyncMock,
                 side_effect=None if model_allowed else denied,
-            ),
-            patch(  # test-quality-ok: counting prefetch calls on a denied request IS the regression being pinned
+            ) as mock_key_check,
+            patch(  # test-quality-ok: the order of the prefetch and the key check IS what this test pins
                 "litellm.proxy.auth.user_api_key_auth.prefetch_auth_objects", new_callable=AsyncMock
             ) as mock_prefetch,
             patch(  # test-quality-ok: no DB in this test; the user lookup must not fail the allowed path
                 "litellm.proxy.auth.user_api_key_auth.get_user_object", new_callable=AsyncMock, return_value=None
             ),
+            patch(  # test-quality-ok: records when the real team read runs
+                "litellm.proxy.auth.user_api_key_auth.get_team_object",
+                new=AsyncMock(wraps=auth_module.get_team_object),
+            ) as mock_team_read,
+            patch(  # test-quality-ok: no DB in this test; stands in for the project row lookup
+                "litellm.proxy.auth.user_api_key_auth.get_project_object", new_callable=AsyncMock, return_value=None
+            ) as mock_project_read,
+            patch(  # test-quality-ok: records when the real routing step runs
+                "litellm.proxy.auth.user_api_key_auth.prepare_request_routing",
+                new=AsyncMock(wraps=auth_module.prepare_request_routing),
+            ) as mock_routing,
         ):
+            reads.attach_mock(mock_prefetch, "prefetch")
+            reads.attach_mock(mock_team_read, "team_read")
+            reads.attach_mock(mock_project_read, "project_read")
+            reads.attach_mock(mock_routing, "routing")
+            reads.attach_mock(mock_key_check, "key_check")
             call = user_api_key_auth_builder(
                 request=request,
                 api_key=f"Bearer {api_key}",
@@ -1671,13 +1747,16 @@ async def test_auth_prefetches_referenced_objects_only_after_the_key_may_call_th
             )
             if model_allowed:
                 assert isinstance(await call, UserAPIKeyAuth)
-                mock_prefetch.assert_awaited_once()
-                assert mock_prefetch.await_args.kwargs["refs"].team_id == "t1"
             else:
                 with pytest.raises(ProxyException) as exc:
                     await call
                 assert exc.value.type == ProxyErrorTypes.key_model_access_denied
-                mock_prefetch.assert_not_awaited()
+            mock_prefetch.assert_awaited_once()
+            assert mock_prefetch.await_args.kwargs["refs"].team_id == "t1"
+            reads_in_order: Final = [
+                name for name, _, kwargs in reads.mock_calls if kwargs.get("check_cache_only") is not True
+            ]
+            assert reads_in_order[:5] == ["prefetch", "team_read", "project_read", "routing", "key_check"]
     finally:
         for attr, val in _original_values.items():
             setattr(_proxy_server_mod, attr, val)
@@ -2011,7 +2090,7 @@ async def test_auto_register_binds_api_key_to_token_hash():
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=None,
             proxy_logging_obj=MagicMock(),
-            cache_key="jwt_key_mapping:sub:user1",
+            cache_key=jwt_key_mapping_cache_key("sub", "user1"),
             team_id="validated-team",
             user_id="validated-user",
             org_id="validated-org",
@@ -2065,7 +2144,7 @@ def _auto_register_kwargs(prisma_client, user_api_key_cache, jwt_handler, **over
         "user_api_key_cache": user_api_key_cache,
         "parent_otel_span": None,
         "proxy_logging_obj": MagicMock(),
-        "cache_key": "jwt_key_mapping:sub:validated-user",
+        "cache_key": jwt_key_mapping_cache_key("sub", "validated-user"),
         "team_id": "validated-team",
         "user_id": "validated-user",
         "org_id": "jwt-org",
@@ -2272,7 +2351,7 @@ async def test_auto_register_map_existing_key_reuses_when_the_user_was_matched_b
                 user_api_key_cache,
                 jwt_handler,
                 claim_value="idp-subject-not-the-db-user-id",
-                cache_key="jwt_key_mapping:sub:idp-subject-not-the-db-user-id",
+                cache_key=jwt_key_mapping_cache_key("sub", "idp-subject-not-the-db-user-id"),
             )
         )
 
@@ -2310,7 +2389,7 @@ async def test_auto_register_map_existing_key_mints_when_the_claim_is_not_a_user
                 jwt_handler,
                 virtual_key_claim_field="azp",
                 claim_value="shared-client-app",
-                cache_key="jwt_key_mapping:azp:shared-client-app",
+                cache_key=jwt_key_mapping_cache_key("azp", "shared-client-app"),
             )
         )
 
@@ -2438,7 +2517,7 @@ async def test_auto_register_map_existing_key_first_request_runs_key_checks(
             return_value=_PendingAutoRegister(
                 claim_field="sub",
                 claim_value="user1",
-                cache_key="jwt_key_mapping:sub:user1",
+                cache_key=jwt_key_mapping_cache_key("sub", "user1"),
             ),
         ),
         patch(
@@ -2546,7 +2625,7 @@ async def test_auto_register_first_request_propagates_user_email(active: bool) -
             return_value=_PendingAutoRegister(
                 claim_field="sub",
                 claim_value="user1",
-                cache_key="jwt_key_mapping:sub:user1",
+                cache_key=jwt_key_mapping_cache_key("sub", "user1"),
             ),
         ),
         patch(
@@ -2587,6 +2666,113 @@ async def test_auto_register_first_request_propagates_user_email(active: bool) -
     assert result.user_id == "validated-user"
     assert result.user_email == "validated@example.com"
     assert result.api_key == "hashed-auto-key"
+
+
+@pytest.mark.asyncio
+async def test_auto_register_reuses_the_users_key_after_an_admin_role_its_last_good_entry_gave() -> None:
+    """Under AUTO_REGISTER a proxy admin's JWT caches a marker that skips the mapping lookup on later requests. An admin
+    role the user's last good entry gave caches no marker: once the database answers with the user demoted, the next
+    request reuses the user's key and runs its checks, which refuse a model the key does not allow."""
+    from litellm.proxy._types import UnregisteredJWTClientBehavior
+    from litellm.proxy.common_utils.user_api_key_cache import (
+        last_good_auth_entries_scope,
+        recall_last_good,
+        remember_last_good,
+    )
+
+    jwt_token: Final = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.signature"
+    jwt_handler: Final = MagicMock()
+    jwt_handler.is_jwt.return_value = True
+    jwt_handler.auth_jwt = AsyncMock(return_value={"sub": "user1"})
+    jwt_handler.litellm_jwtauth = LiteLLM_JWTAuth(
+        virtual_key_claim_field="sub",
+        virtual_key_mapping_cache_ttl=300,
+        unregistered_jwt_client_behavior=UnregisteredJWTClientBehavior.AUTO_REGISTER,
+        auto_register_map_existing_key=True,
+    )
+    user_entries: Final = UserApiKeyCache(serve_last_good_entries=True)
+    await remember_last_good(
+        user_entries,
+        "validated-user",
+        LiteLLM_UserTable(user_id="validated-user", user_role=LitellmUserRoles.PROXY_ADMIN.value),
+    )
+    user_rows: Final[list[LiteLLM_UserTable]] = []  # empty while the user read fails
+
+    async def auth_builder(**kwargs: object) -> dict[str, object]:
+        """The user read of JWTAuthManager.auth_builder: the row once the database answers, else the last good entry."""
+        user_object: Final = (
+            user_rows[-1] if user_rows else await recall_last_good(user_entries, "validated-user", LiteLLM_UserTable)
+        )
+        return {
+            "is_proxy_admin": user_object is not None and user_object.user_role == LitellmUserRoles.PROXY_ADMIN.value,
+            "team_object": None,
+            "user_object": user_object,
+            "end_user_object": None,
+            "org_object": None,
+            "token": jwt_token,
+            "team_id": "validated-team",
+            "user_id": "validated-user",
+            "user_email": None,
+            "end_user_id": None,
+            "org_id": None,
+            "team_membership": None,
+            "jwt_claims": {"sub": "user1"},
+        }
+
+    async def request() -> tuple[str | None, tuple[str, ...]]:
+        mock_request: Final = MagicMock()
+        mock_request.url.path = "/v1/chat/completions"
+        mock_request.method = "POST"
+        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.query_params = {}
+        mock_request.state = SimpleNamespace()
+        with last_good_auth_entries_scope() as scope:
+            token: Final = await user_api_key_auth_builder(
+                request=mock_request,
+                api_key=jwt_token,
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data={"model": "model-b"},
+            )
+        return token.user_role, scope.served
+
+    existing_key: Final = "hashed-existing-key"
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"enable_jwt_auth": True}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+        patch(
+            "litellm.proxy.proxy_server.proxy_logging_obj",
+            MagicMock(post_call_failure_hook=AsyncMock(return_value=None)),
+        ),
+        patch("litellm.proxy.proxy_server.jwt_handler", jwt_handler),
+        patch(
+            "litellm.proxy.auth.user_api_key_auth._lookup_jwt_mapping_token_hash",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch("litellm.proxy.auth.user_api_key_auth.JWTAuthManager.auth_builder", new=auth_builder),
+        patch(
+            "litellm.proxy.auth.user_api_key_auth._auto_register_jwt_mapping",
+            new_callable=AsyncMock,
+            return_value=UserAPIKeyAuth(
+                token=existing_key,
+                api_key=existing_key,
+                user_id="validated-user",
+                team_id="validated-team",
+                models=["model-a"],
+            ),
+        ),
+    ):
+        assert await request() == (LitellmUserRoles.PROXY_ADMIN, ("LiteLLM_UserTable",))
+        user_rows.append(LiteLLM_UserTable(user_id="validated-user", user_role=LitellmUserRoles.INTERNAL_USER.value))
+
+        with pytest.raises(ProxyException, match="not available for this API key"):
+            await request()
 
 
 @pytest.mark.asyncio
@@ -2636,7 +2822,7 @@ async def test_auto_register_stamps_new_key_with_jwt_agent_id():
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=None,
             proxy_logging_obj=MagicMock(),
-            cache_key="jwt_key_mapping:appid:2f5c9b1e-6a4d-4c8e-9f0b-7d1a3e5c9b21",
+            cache_key=jwt_key_mapping_cache_key("appid", "2f5c9b1e-6a4d-4c8e-9f0b-7d1a3e5c9b21"),
             team_id="validated-team",
             user_id="validated-user",
             agent_id="canonical-agent-id",
@@ -2701,7 +2887,7 @@ async def test_auto_register_race_loser_keeps_winners_agent_id(losing_agent_id: 
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=None,
             proxy_logging_obj=MagicMock(),
-            cache_key="jwt_key_mapping:tid:shared-tenant",
+            cache_key=jwt_key_mapping_cache_key("tid", "shared-tenant"),
             team_id="validated-team",
             user_id="validated-user",
             agent_id=losing_agent_id,
@@ -2778,7 +2964,7 @@ async def test_jwt_auto_register_forwards_bound_agent_id():
             return_value=_PendingAutoRegister(
                 claim_field="sub",
                 claim_value="user1",
-                cache_key="jwt_key_mapping:sub:user1",
+                cache_key=jwt_key_mapping_cache_key("sub", "user1"),
             ),
         ),
         patch(  # test-quality-ok: the builder calls this static method directly; no dependency injection seam exists
@@ -3093,7 +3279,7 @@ class TestJWTOAuth2Coexistence:
                 return_value=_PendingAutoRegister(
                     claim_field="sub",
                     claim_value="user1",
-                    cache_key="jwt_key_mapping:sub:user1",
+                    cache_key=jwt_key_mapping_cache_key("sub", "user1"),
                 ),
             ),
             patch(
@@ -4651,19 +4837,15 @@ async def test_centralized_common_checks_runs_for_standard_auth():
         "/v1/messages",
     ],
 )
-async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(route):
-    """GH#30629: on LITELLM_METADATA_ROUTES the tag-budget read resolves to
-    litellm_metadata, so the litellm_metadata pre-seed must run before
-    apply_client_tag_policy_pre_auth merges x-litellm-tags. Otherwise header tags
-    land in metadata and silently escape _tag_max_budget_check. This guards the
-    pre-seed call site in _run_centralized_common_checks; dropping it routes header
-    tags back into metadata.
+async def test_centralized_common_checks_see_header_tags_on_litellm_metadata_routes(route):
+    """GH#30629: on LITELLM_METADATA_ROUTES an x-litellm-tags header must reach _tag_max_budget_check. Sign-in
+    prepares the request's tags once and the check reads them off the token common_checks receives, so the request
+    data reaches common_checks as the caller sent it, with no litellm_metadata seeded and no tag merged into it
     """
     import litellm.proxy.proxy_server as _proxy_server_mod
     from fastapi import Request
     from starlette.datastructures import URL
 
-    token = UserAPIKeyAuth(api_key="sk-test", user_id="u1")
     request = Request(
         scope={
             "type": "http",
@@ -4674,6 +4856,7 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
     )
     request._url = URL(url=route)
     request_data: dict = {"model": "us.anthropic.claude-sonnet-4-6"}
+    token: Final = await signed_in(UserAPIKeyAuth(api_key="sk-test", user_id="u1"), request, request_data)
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
@@ -4684,7 +4867,7 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
             patch(
                 "litellm.proxy.auth.user_api_key_auth.common_checks",
                 new_callable=AsyncMock,
-            ),
+            ) as mock_checks,
             patch(
                 "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
@@ -4700,8 +4883,9 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
 
-    assert request_data["litellm_metadata"]["tags"] == ["tenant:acme"]
-    assert "metadata" not in request_data
+    checked: Final = mock_checks.await_args.kwargs
+    assert checked["valid_token"].routing_context.routing_tags == ("tenant:acme",)
+    assert checked["request_body"] == {"model": "us.anthropic.claude-sonnet-4-6"}
 
 
 @pytest.mark.asyncio
@@ -4715,9 +4899,12 @@ async def test_centralized_common_checks_carries_team_and_user_budget_state_on_t
     import litellm.proxy.proxy_server as _proxy_server_mod
 
     reset_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
-    token = UserAPIKeyAuth(api_key="sk-test", token="hashed", team_id="t1", user_id="u1")
     request = Request(scope={"type": "http"})
     request._url = URL(url="/chat/completions")
+    request_data: Final = {"model": "gpt-5.4-mini"}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(api_key="sk-test", token="hashed", team_id="t1", user_id="u1"), request, request_data
+    )
 
     user_api_key_cache = DualCache()
     await user_api_key_cache.async_set_cache(
@@ -4747,7 +4934,7 @@ async def test_centralized_common_checks_carries_team_and_user_budget_state_on_t
             await run_centralized_common_checks(
                 user_api_key_auth_obj=token,
                 request=request,
-                request_data={"model": "gpt-5.4-mini"},
+                request_data=request_data,
                 route="/chat/completions",
             )
     finally:
@@ -5111,12 +5298,18 @@ async def test_centralized_checks_enforce_token_end_user_budget_against_row_spen
     the load admits a customer who is already double their budget.
     """
     mock_prisma = _unrestricted_end_user_prisma(spend=100.0)
-    token = UserAPIKeyAuth(
-        api_key="sk-test",
-        token="hashed-token",
-        user_id="u1",
-        end_user_id="customer-1",
-        end_user_max_budget=50.0,
+    request: Final = _chat_request()
+    request_data: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed-token",
+            user_id="u1",
+            end_user_id="customer-1",
+            end_user_max_budget=50.0,
+        ),
+        request,
+        request_data,
     )
 
     with _custom_auth_end_user_world(mock_prisma):
@@ -5133,11 +5326,8 @@ async def test_centralized_checks_enforce_token_end_user_budget_against_row_spen
         ):
             await run_centralized_common_checks(
                 user_api_key_auth_obj=token,
-                request=_chat_request(),
-                request_data={
-                    "model": "gpt-4o-mini",
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
+                request=request,
+                request_data=request_data,
                 route="/chat/completions",
             )
 
@@ -5149,11 +5339,17 @@ async def test_centralized_checks_enforce_token_end_user_budget_against_row_spen
 async def test_centralized_checks_skip_end_user_lookup_without_a_token_budget():
     """The companion case: with no token budget an unrestricted end user costs zero row reads."""
     mock_prisma = _unrestricted_end_user_prisma(spend=100.0)
-    token = UserAPIKeyAuth(
-        api_key="sk-test",
-        token="hashed-token",
-        user_id="u1",
-        end_user_id="customer-1",
+    request: Final = _chat_request()
+    request_data: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed-token",
+            user_id="u1",
+            end_user_id="customer-1",
+        ),
+        request,
+        request_data,
     )
 
     with _custom_auth_end_user_world(mock_prisma):
@@ -5169,11 +5365,8 @@ async def test_centralized_checks_skip_end_user_lookup_without_a_token_budget():
         ):
             await run_centralized_common_checks(
                 user_api_key_auth_obj=token,
-                request=_chat_request(),
-                request_data={
-                    "model": "gpt-4o-mini",
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
+                request=request,
+                request_data=request_data,
                 route="/chat/completions",
             )
 
@@ -5350,14 +5543,15 @@ async def test_team_key_vector_store_access_when_team_cannot_be_resolved(
         "litellm.proxy.auth.user_api_key_auth.get_team_object", AsyncMock(side_effect=team_lookup_error)
     )
 
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "what is in this KB?"}],
+        "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
+    }
     checks: Final = run_centralized_common_checks(
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, request_data),
         request=request,
-        request_data={
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "what is in this KB?"}],
-            "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
-        },
+        request_data=request_data,
         route="/v1/rag/query",
     )
     if not denied:
@@ -5434,14 +5628,15 @@ async def test_keyless_team_member_vector_store_access_uses_only_the_resolved_te
         ),
     )
 
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "what is in this KB?"}],
+        "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
+    }
     checks: Final = run_centralized_common_checks(
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, request_data),
         request=request,
-        request_data={
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "what is in this KB?"}],
-            "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
-        },
+        request_data=request_data,
         route="/v1/rag/query",
     )
     if not denied:
@@ -5501,14 +5696,15 @@ async def test_keyless_proxy_admin_keeps_personal_vector_store_grants_under_deny
         ),
     )
 
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "what is in this KB?"}],
+        "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
+    }
     checks: Final = run_centralized_common_checks(
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, request_data),
         request=request,
-        request_data={
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "what is in this KB?"}],
-            "retrieval_config": {"vector_store_id": "KBSTOREA", "custom_llm_provider": "bedrock"},
-        },
+        request_data=request_data,
         route="/v1/rag/query",
     )
     if not denied:
@@ -6652,16 +6848,21 @@ async def test_centralized_common_checks_inherits_org_identity(
 
     from litellm.proxy._types import LiteLLM_TeamTableCachedObj
 
-    token = UserAPIKeyAuth(
-        api_key="sk-test",
-        user_id="u",
-        team_id=team_id,
-        org_id=key_org_id,
-        organization_alias=existing_alias,
-        organization_rpm_limit=existing_rpm,
-    )
     request = Request(scope={"type": "http"})
     request._url = URL(url="/chat/completions")
+    request_data: Final = {"model": "gpt-4o"}
+    token: Final = await signed_in(
+        UserAPIKeyAuth(
+            api_key="sk-test",
+            user_id="u",
+            team_id=team_id,
+            org_id=key_org_id,
+            organization_alias=existing_alias,
+            organization_rpm_limit=existing_rpm,
+        ),
+        request,
+        request_data,
+    )
 
     fetched_team = (
         LiteLLM_TeamTableCachedObj(team_id="t1", organization_id=team_org_id) if team_id is not None else None
@@ -6716,14 +6917,14 @@ async def test_centralized_common_checks_inherits_org_identity(
                     await run_centralized_common_checks(
                         user_api_key_auth_obj=token,
                         request=request,
-                        request_data={"model": "gpt-4o"},
+                        request_data=request_data,
                         route="/chat/completions",
                     )
             else:
                 await run_centralized_common_checks(
                     user_api_key_auth_obj=token,
                     request=request,
-                    request_data={"model": "gpt-4o"},
+                    request_data=request_data,
                     route="/chat/completions",
                 )
 
@@ -9306,6 +9507,60 @@ async def test_claude_view_never_reinterprets_explicit_names(monkeypatch, layer)
     assert data["model"] == ("foo" if layer == "unclaimed" else encoded)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "outer_hint", "decodes"),
+    [("openai", "anthropic", True), (None, "openai", False)],
+    ids=["selected-provider", "no-selected-provider"],
+)
+async def test_authorization_normalizes_model_with_signed_in_provider(
+    monkeypatch: pytest.MonkeyPatch, provider: str | None, outer_hint: str, decodes: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.request_routing import PreparedRouting, with_routing
+    from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
+    from litellm.router_utils.pattern_match_deployments import current_provider_hint, provider_hint_scope
+    from litellm.types.proxy.request_routing import RequestRoutingContext
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/routing-scope-*",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+            }
+        ]
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(master_key=None),
+        "llm_router": router,
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+
+    source: Final = "routing-scope-probe"
+    encoded: Final = "claude-router-" + source.encode().hex()
+    route: Final = "/v1/messages"
+    data: Final = {"model": encoded}
+    request: Final = _alias_request(route, data)
+    token: Final = with_routing(
+        UserAPIKeyAuth(),
+        PreparedRouting(
+            context=RequestRoutingContext(
+                selected_account="selected-account" if provider else None,
+                routing_tags=(),
+                inherited_tags=(),
+                provider_hint=provider,
+            ),
+            caller_tags=(),
+        ),
+    )
+
+    with provider_hint_scope(outer_hint):
+        await _authorize_authenticated_request(token, request, data, route, "sk-test")
+        assert current_provider_hint() == outer_hint
+
+    assert await request.json() == {"model": source if decodes else encoded}
+
+
 ISSUER_ONE = "https://issuer-one.example.com"
 ISSUER_TWO = "https://issuer-two.example.com"
 
@@ -9627,6 +9882,289 @@ async def test_issuer_agnostic_mapping_matches_every_issuer():
         assert resolved.token == "hashed-legacy-key"
 
 
+class _JWTKeyMappingTable:
+    """A ``LiteLLM_JWTKeyMapping`` table; while ``stopped``, every read fails the way an unreachable Postgres does."""
+
+    def __init__(self, *rows: dict[str, object]) -> None:
+        self.rows = list(rows)
+        self.stopped = False
+
+    async def find_first(self, where: dict[str, object]) -> SimpleNamespace | None:
+        if self.stopped:
+            raise httpx.ConnectError("All connection attempts failed")
+        matches: Final = (SimpleNamespace(**row) for row in self.rows if all(row.get(k) == v for k, v in where.items()))
+        return next(matches, None)
+
+
+def _svc_mapping(token: str, jwt_issuer: str = ISSUER_TWO) -> dict[str, object]:
+    return {
+        "jwt_issuer": jwt_issuer,
+        "jwt_claim_name": "sub",
+        "jwt_claim_value": "svc-7",
+        "token": token,
+        "is_active": True,
+    }
+
+
+async def _cache_holding_keys(*tokens: str, serve_last_good_entries: bool = True) -> UserApiKeyCache:
+    """The auth cache already holds each mapped key, so the mapping row is the only entry a lookup can serve from
+    last good."""
+    cache: Final = UserApiKeyCache(serve_last_good_entries=serve_last_good_entries)
+    for token in tokens:
+        await cache.async_set_cache(key=token, value=UserAPIKeyAuth(token=token, api_key=token))
+    return cache
+
+
+async def _resolve_svc(table: _JWTKeyMappingTable, cache: UserApiKeyCache) -> object:
+    from litellm.proxy.auth.user_api_key_auth import _resolve_jwt_to_virtual_key
+
+    return await _resolve_jwt_to_virtual_key(
+        jwt_claims={JWTHandler.LITELLM_JWT_ISSUER_CLAIM: ISSUER_TWO, "sub": "svc-7"},
+        jwt_handler=_per_issuer_virtual_key_jwt_handler(global_claim_field=None),
+        prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_jwtkeymapping=table)),
+        user_api_key_cache=cache,
+        parent_otel_span=None,
+        proxy_logging_obj=MagicMock(),
+    )
+
+
+async def _resolve_unscoped_svc(table: _JWTKeyMappingTable, cache: UserApiKeyCache) -> object:
+    """A token no configured issuer stamped, so the lookup reads the global scope only."""
+    from litellm.proxy.auth.user_api_key_auth import _resolve_jwt_to_virtual_key
+
+    return await _resolve_jwt_to_virtual_key(
+        jwt_claims={"sub": "svc-7"},
+        jwt_handler=_per_issuer_virtual_key_jwt_handler(global_claim_field="sub", global_behavior="reject"),
+        prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_jwtkeymapping=table)),
+        user_api_key_cache=cache,
+        parent_otel_span=None,
+        proxy_logging_obj=MagicMock(),
+    )
+
+
+async def _outlive_the_mapping_cache(cache: UserApiKeyCache) -> None:
+    for jwt_issuer in (ISSUER_TWO, None):
+        await cache.async_delete_cache(jwt_key_mapping_cache_key("sub", "svc-7", jwt_issuer))
+
+
+async def _stopped_after_one_read(cache: UserApiKeyCache, row: dict[str, object]) -> _JWTKeyMappingTable:
+    """The database answers one lookup, the mapping's cache entry expires, then the database stops."""
+    table: Final = _JWTKeyMappingTable(row)
+    await _resolve_svc(table, cache)
+    await _outlive_the_mapping_cache(cache)
+    table.stopped = True
+    return table
+
+
+@pytest.mark.asyncio
+async def test_mapping_row_is_served_from_its_last_good_entry_once_its_cache_entry_has_expired():
+    """The served token is not cached again, so every call during the outage is served from the entry."""
+    cache: Final = await _cache_holding_keys("hashed-mapped-key")
+    table: Final = await _stopped_after_one_read(cache, _svc_mapping("hashed-mapped-key"))
+
+    served: Final = await _resolve_svc(table, cache)
+
+    assert isinstance(served, UserAPIKeyAuth)
+    assert served.token == "hashed-mapped-key"
+    assert await cache.async_get_cache(jwt_key_mapping_cache_key("sub", "svc-7", ISSUER_TWO)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_call_served_through_a_last_good_mapping_row_reads_last_good(monkeypatch):
+    from litellm.proxy.auth.user_api_key_auth import _auth_entries_source
+
+    cache: Final = await _cache_holding_keys("hashed-mapped-key")
+    table: Final = await _stopped_after_one_read(cache, _svc_mapping("hashed-mapped-key"))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
+
+    with last_good_auth_entries_scope() as scope:
+        await _resolve_svc(table, cache)
+
+    assert (scope.served, _auth_entries_source(scope)) == (("_JWTKeyMappingTarget",), "last_good")
+
+
+@pytest.mark.asyncio
+async def test_mapping_row_never_read_is_refused_while_the_database_is_stopped():
+    cache: Final = await _cache_holding_keys("hashed-mapped-key")
+    table: Final = _JWTKeyMappingTable(_svc_mapping("hashed-mapped-key"))
+    table.stopped = True
+
+    with pytest.raises(httpx.ConnectError):
+        await _resolve_svc(table, cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row_issuer", "resolve"),
+    [(ISSUER_TWO, _resolve_svc), ("", _resolve_unscoped_svc)],
+    ids=["issuer_row", "global_row"],
+)
+async def test_mapping_row_the_database_reported_missing_is_refused_in_a_later_outage(
+    row_issuer: str, resolve: Callable[[_JWTKeyMappingTable, UserApiKeyCache], Awaitable[object]]
+):
+    """Each case reads the row in its own scope, the issuer's or the global one, so the outage reads that same scope's
+    entry and fails if the row the database reported missing was not forgotten there."""
+    cache: Final = await _cache_holding_keys("hashed-mapped-key")
+    table: Final = _JWTKeyMappingTable(_svc_mapping("hashed-mapped-key", jwt_issuer=row_issuer))
+    assert getattr(await resolve(table, cache), "token", None) == "hashed-mapped-key"
+    table.rows.clear()
+    await _outlive_the_mapping_cache(cache)
+    with pytest.raises(HTTPException):
+        await resolve(table, cache)
+    await _outlive_the_mapping_cache(cache)
+    table.stopped = True
+
+    with pytest.raises(httpx.ConnectError):
+        await resolve(table, cache)
+
+
+@pytest.mark.asyncio
+async def test_mapping_row_is_refreshed_when_the_database_answers_again():
+    cache: Final = await _cache_holding_keys("hashed-old-key", "hashed-new-key")
+    table: Final = await _stopped_after_one_read(cache, _svc_mapping("hashed-old-key"))
+    during_the_first_outage: Final = await _resolve_svc(table, cache)
+    table.stopped = False
+    table.rows[0] = _svc_mapping("hashed-new-key")
+    await _resolve_svc(table, cache)
+    await _outlive_the_mapping_cache(cache)
+    table.stopped = True
+
+    during_the_second_outage: Final = await _resolve_svc(table, cache)
+
+    assert isinstance(during_the_first_outage, UserAPIKeyAuth)
+    assert isinstance(during_the_second_outage, UserAPIKeyAuth)
+    assert (during_the_first_outage.token, during_the_second_outage.token) == ("hashed-old-key", "hashed-new-key")
+
+
+@pytest.mark.asyncio
+async def test_mapping_row_is_refused_while_the_database_is_stopped_with_the_setting_off():
+    cache: Final = await _cache_holding_keys("hashed-mapped-key", serve_last_good_entries=False)
+    table: Final = await _stopped_after_one_read(cache, _svc_mapping("hashed-mapped-key"))
+
+    with pytest.raises(httpx.ConnectError):
+        await _resolve_svc(table, cache)
+
+
+@pytest.mark.asyncio
+async def test_while_the_database_is_stopped_the_global_row_serves_a_token_without_an_issuer_but_not_an_issuer_caller():
+    """Only the database can say an issuer has no row of its own, so an issuer's caller that resolved through the
+    global row is refused during the outage. A token that carries no issuer resolves in the global scope itself."""
+    from litellm.proxy.auth.user_api_key_auth import _resolve_jwt_to_virtual_key
+
+    cache: Final = await _cache_holding_keys("hashed-global-key")
+    table: Final = _JWTKeyMappingTable(_svc_mapping("hashed-global-key", jwt_issuer=""))
+    jwt_handler: Final = _per_issuer_virtual_key_jwt_handler(global_claim_field="sub")
+    issuer_claim: Final = {JWTHandler.LITELLM_JWT_ISSUER_CLAIM: ISSUER_TWO}
+
+    async def resolve(claims: dict[str, str]) -> object:
+        return await _resolve_jwt_to_virtual_key(
+            jwt_claims={**claims, "sub": "svc-7"},
+            jwt_handler=jwt_handler,
+            prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_jwtkeymapping=table)),
+            user_api_key_cache=cache,
+            parent_otel_span=None,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    while_answering: Final = (await resolve(issuer_claim), await resolve({}))
+    await _outlive_the_mapping_cache(cache)
+    table.stopped = True
+    served: Final = await resolve({})
+
+    assert [getattr(key, "token", None) for key in (*while_answering, served)] == ["hashed-global-key"] * 3
+    with pytest.raises(httpx.ConnectError):
+        await resolve(issuer_claim)
+
+
+@pytest.mark.asyncio
+async def test_issuer_never_read_is_refused_while_another_issuer_kept_the_global_row():
+    from litellm.proxy.auth.user_api_key_auth import _resolve_jwt_to_virtual_key
+
+    cache: Final = await _cache_holding_keys("hashed-global-key")
+    table: Final = _JWTKeyMappingTable(_svc_mapping("hashed-global-key", jwt_issuer=""))
+    warmed: Final = await _resolve_jwt_to_virtual_key(
+        jwt_claims={JWTHandler.LITELLM_JWT_ISSUER_CLAIM: ISSUER_ONE, "sub": "svc-7"},
+        jwt_handler=_per_issuer_virtual_key_jwt_handler(global_claim_field="sub"),
+        prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_jwtkeymapping=table)),
+        user_api_key_cache=cache,
+        parent_otel_span=None,
+        proxy_logging_obj=MagicMock(),
+    )
+    await _outlive_the_mapping_cache(cache)
+    table.stopped = True
+
+    assert isinstance(warmed, UserAPIKeyAuth)
+    assert warmed.token == "hashed-global-key"
+    with pytest.raises(httpx.ConnectError):
+        await _resolve_svc(table, cache)
+
+
+@pytest.mark.asyncio
+async def test_issuer_scopes_whose_parts_join_to_the_same_text_keep_separate_entries():
+    """Issuer ``.../a`` with sub ``sub:v`` and issuer ``.../a:sub`` with sub ``v`` join to the same text when the parts
+    are only separated by ``:``. Warming the second must not answer the first during an outage."""
+    from litellm.proxy.auth.user_api_key_auth import _resolve_jwt_to_virtual_key
+
+    first_issuer: Final = "https://idp.example/a"
+    second_issuer: Final = "https://idp.example/a:sub"
+    jwt_handler: Final = MagicMock()
+    jwt_handler.litellm_jwtauth = LiteLLM_JWTAuth(
+        virtual_key_claim_field="sub", unregistered_jwt_client_behavior="reject"
+    )
+    cache: Final = await _cache_holding_keys("hashed-second-key")
+    table: Final = _JWTKeyMappingTable(
+        {
+            "jwt_issuer": second_issuer,
+            "jwt_claim_name": "sub",
+            "jwt_claim_value": "v",
+            "token": "hashed-second-key",
+            "is_active": True,
+        }
+    )
+
+    async def resolve(issuer: str, sub: str) -> object:
+        return await _resolve_jwt_to_virtual_key(
+            jwt_claims={JWTHandler.LITELLM_JWT_ISSUER_CLAIM: issuer, "sub": sub},
+            jwt_handler=jwt_handler,
+            prisma_client=SimpleNamespace(db=SimpleNamespace(litellm_jwtkeymapping=table)),
+            user_api_key_cache=cache,
+            parent_otel_span=None,
+            proxy_logging_obj=MagicMock(),
+        )
+
+    warmed: Final = await resolve(second_issuer, "v")
+    for issuer, sub in ((first_issuer, "sub:v"), (second_issuer, "v"), (None, "sub:v"), (None, "v")):
+        await cache.async_delete_cache(jwt_key_mapping_cache_key("sub", sub, issuer))
+    table.stopped = True
+
+    assert isinstance(warmed, UserAPIKeyAuth)
+    assert warmed.token == "hashed-second-key"
+    with pytest.raises(httpx.ConnectError):
+        await resolve(first_issuer, "sub:v")
+
+
+def _earlier_version_mapping_key(jwt_claim_name: str, jwt_claim_value: str, jwt_issuer: str | None = None) -> str:
+    """The mapping cache key text of versions before the length-prefixed one, which a rolling upgrade still runs."""
+    if not jwt_issuer:
+        return f"jwt_key_mapping:{jwt_claim_name}:{jwt_claim_value}"
+    return f"jwt_key_mapping:{jwt_issuer}:{jwt_claim_name}:{jwt_claim_value}"
+
+
+@pytest.mark.parametrize(
+    ("earlier", "current"),
+    [
+        (("9", "https://a:3:sub:v", None), ("sub", "v", "https://a")),
+        (("sub", "v", "https://a"), ("9", "https://a:3:sub:v", None)),
+        (("sub", "v", None), ("sub", "v", None)),
+    ],
+    ids=["earlier_global_vs_issuer", "earlier_issuer_vs_global", "same_global_scope"],
+)
+def test_mapping_cache_key_never_equals_the_key_text_of_an_earlier_version(
+    earlier: tuple[str, str, str | None], current: tuple[str, str, str | None]
+):
+    assert jwt_key_mapping_cache_key(*current) != _earlier_version_mapping_key(*earlier)
+
+
 @pytest.mark.asyncio
 async def test_auth_flow_enters_virtual_key_mapping_when_only_an_issuer_configures_the_claim_field():
     jwt_token = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMtYWNjb3VudC03In0.signature"
@@ -9853,7 +10391,7 @@ async def test_router_settings_model_group_alias_authorizes_target_for_team(monk
     request = _alias_request(route, data)
     authorize = partial(
         _authorize_authenticated_request,
-        user_api_key_auth_obj=token,
+        user_api_key_auth_obj=await signed_in(token, request, data),
         request=request,
         request_data=data,
         route=route,
@@ -10184,13 +10722,15 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
     data = {"messages": [{"role": "user", "content": "hi"}], **({"model": requested} if requested else {})}
+    request: Final = _alias_request(route, data)
     auth = UserAPIKeyAuth(agent_id="managed")
     auth.managed_agent_context = ManagedAgentContext(
         agent_id="managed", binding_revision="revision", mode="autonomous"
     )
+    signed: Final = await signed_in(auth, request, data)
     if not grant_default:
         with pytest.raises(ProxyException) as denied:
-            await _authorize_authenticated_request(auth, _alias_request(route, data), data, route, "persisted-key")
+            await _authorize_authenticated_request(signed, request, data, route, "persisted-key")
         assert denied.value.code == "403"
         assert "forbidden-model" in denied.value.message
         return
@@ -10199,10 +10739,7 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
         new_callable=AsyncMock,
     ) as reserve:
         reserve.return_value = None
-        assert (
-            await _authorize_authenticated_request(auth, _alias_request(route, data), data, route, "persisted-key")
-            is None
-        )
+        assert await _authorize_authenticated_request(signed, request, data, route, "persisted-key") is None
     reserve.assert_awaited_once()
     assert reserve.call_args.kwargs["request_body"]["model"] == "forbidden-model"
 
@@ -10401,7 +10938,7 @@ async def test_auto_register_mapping_insert_emits_a_postgres_insert_event_for_th
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=None,
             proxy_logging_obj=MagicMock(),
-            cache_key="jwt_key_mapping:sub:user1",
+            cache_key=jwt_key_mapping_cache_key("sub", "user1"),
             team_id="validated-team",
             user_id="validated-user",
         )
@@ -10413,3 +10950,68 @@ async def test_auto_register_mapping_insert_emits_a_postgres_insert_event_for_th
         "auto_register_jwt_mapping",
         {"table_name": "LiteLLM_JWTKeyMapping"},
     )
+
+
+@pytest.mark.asyncio
+async def test_the_sign_in_tag_budget_check_counts_the_team_and_project_tags(monkeypatch: pytest.MonkeyPatch):
+    """Spend tracking charges a request under its own tags and its key's, team's and project's, so the tag budget
+    check at sign-in reads all of them: a team or project tag over its budget refuses the request"""
+    import litellm.proxy.auth.auth_checks as auth_checks_module
+    from fastapi import Request
+
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj, LiteLLM_TeamTableCachedObj, hash_token
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.utils import ProxyLogging
+
+    cache: Final = UserApiKeyCache(in_memory_cache=InMemoryCache())
+    await cache.async_set_cache(
+        key=hash_token("sk-tag-budget"),
+        value=UserAPIKeyAuth(
+            token=hash_token("sk-tag-budget"),
+            models=[],
+            team_id="tag-budget-team",
+            project_id="tag-budget-project",
+            metadata={"tags": ["key-tag"]},
+        ),
+    )
+    await cache.async_set_cache(
+        key="team_id:tag-budget-team",
+        value=LiteLLM_TeamTableCachedObj(team_id="tag-budget-team", metadata={"tags": ["team-tag"]}),
+    )
+    await cache.async_set_cache(
+        key="project_id:tag-budget-project",
+        value=LiteLLM_ProjectTableCachedObj(project_id="tag-budget-project", metadata={"tags": ["project-tag"]}),
+    )
+    prisma: Final = MagicMock(name="prisma_client")
+    prisma.db.query_first = AsyncMock(return_value=None)
+    checked: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(auth_checks_module, "tag_max_budget_check_for_tags", checked)
+    for name, value in (
+        ("prisma_client", prisma),
+        ("user_api_key_cache", cache),
+        ("proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)),
+        ("general_settings", {}),
+        ("master_key", "sk-tag-budget-master"),
+        ("llm_router", None),
+        ("llm_model_list", None),
+        ("user_custom_auth", None),
+    ):
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    body: Final = json.dumps(
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "tags": ["request-tag"]}
+    ).encode()
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    request._body = body
+
+    await user_api_key_auth(request=request, api_key="Bearer sk-tag-budget")
+
+    assert set(checked.await_args.kwargs["tags"]) == {"request-tag", "key-tag", "team-tag", "project-tag"}

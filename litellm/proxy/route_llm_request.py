@@ -9,8 +9,11 @@ from fastapi import HTTPException, status
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import in_single_attempt
+from litellm.llms.anthropic.common_utils import anthropic_owns_fallbacks
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.router_utils.common_utils import is_proxy_admin_request
+from litellm.router_utils.fallback_event_handlers import router_settings_override_fields
 
 # Client-supplied params that make the router or the call path fabricate a
 # failure or a delay instead of calling the provider. The ``mock_testing_*``
@@ -650,6 +653,16 @@ async def _route_request_single_attempt(  # noqa: ANN202  # returns unawaited pr
         and "," in data.get("model", "")
         and llm_router is not None
     ):
+        if in_single_attempt():
+            raise ProxyException(
+                message=(
+                    "A single-attempt request (x-litellm-num-retries: 0 with disable_fallbacks: true) can't be sent "
+                    "to several models at once; send it to one model"
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=status.HTTP_400_BAD_REQUEST,
+            )
         # Handle batch completions with comma-separated models BEFORE user_config check
         # This ensures batch completion logic is applied even when user_config is set
         if data.get("fastest_response", False):
@@ -680,9 +693,20 @@ async def _route_request_single_attempt(  # noqa: ANN202  # returns unawaited pr
             "enable_tag_filtering",
         ]
 
-        for key in per_request_settings:
-            if override_settings.get(key) is not None and key not in data:
-                data[key] = override_settings[key]
+        # A /v1/messages request whose anthropic-beta header opts into server-side fallback sends its `fallbacks` to
+        # Anthropic, so the key/team fallback list reaches the Router under its own name. Which setting lands in which
+        # field, and what wins, is one function's, the one the fallback checks read the override by too.
+        server_side: Final = route_type == "anthropic_messages" and anthropic_owns_fallbacks(
+            data  # pyright: ignore[reportUnknownArgumentType]  # the route's untyped body
+        )
+        promoted: Final = router_settings_override_fields(
+            data,  # pyright: ignore[reportUnknownArgumentType]  # the route's untyped body
+            override_settings,  # pyright: ignore[reportUnknownArgumentType]  # the key's or team's untyped settings
+            per_request_settings,
+            anthropic_owns_fallbacks=llm_router is not None and server_side,
+        )
+        for field, setting in promoted.items():
+            data[field] = override_settings[setting]
 
         # Use main router with overridden kwargs
         if llm_router is not None:
