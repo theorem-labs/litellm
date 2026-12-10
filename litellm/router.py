@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, Union, cast
 
 import anyio
 import httpx
@@ -151,9 +151,14 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
+    TAG_ROUTING_INPUT_KEYS,
+    carried_tag_routing_inputs,
     get_deployments_for_tag,
+    get_tag_metadata_variable_name_from_kwargs,
     get_tags_from_request_kwargs,
     is_valid_deployment_tag,
+    metadata_defaults_under_routing_inputs,
+    routing_request_tags,
 )
 from litellm.router_utils.access_windows import access_windows_config_error, filter_reserved_deployments
 from litellm.router_utils.add_retry_fallback_headers import (
@@ -169,6 +174,7 @@ from litellm.router_utils.add_retry_fallback_headers import (
     replace_complexity_router_headers,
     response_total_token_count,
 )
+from litellm.router_utils.admission_refusal import is_admission_refusal
 from litellm.router_utils.auto_router_model_naming import (
     AUTO_ROUTER_MODEL_PREFIX,
     STRATEGY_ROUTER_PARAM_FIELDS,
@@ -219,6 +225,7 @@ from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     AttemptedFallbackTargets,
     attempted_retries_for_request,
+    call_fallbacks,
     carry_over_pre_routing_selection,
     carry_over_routed_deployment,
     check_non_standard_fallback_format,
@@ -233,9 +240,12 @@ from litellm.router_utils.fallback_event_handlers import (
     mid_stream_fallback_snapshot_kwargs,
     mid_stream_retry_kwargs,
     per_request_fallback_controls,
+    pop_request_fallbacks,
     record_disable_fallbacks,
     record_pre_routing_selection,
     record_retry_attempt,
+    reject_non_list_litellm_fallbacks,
+    request_fallbacks,
     routed_deployment_id,
     run_async_fallback,
 )
@@ -345,6 +355,7 @@ from litellm.types.utils import (
     Usage,
     all_litellm_params,
     is_server_derived_pricing_key,
+    reports_a_usage_count,
     shared_backend_model_info,
 )
 from litellm.types.utils import ModelInfo as ModelMapInfo
@@ -354,13 +365,16 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     ModelResponse,
     Rules,
+    current_model_cost,
     function_setup,
     get_llm_provider,
     get_non_default_completion_params,
     get_secret,
     get_utc_datetime,
+    holding_model_cost_writes,
     is_region_allowed,
     lookup_model_info_for_registration,
+    model_cost_writes,
     model_info_with_pricing_overrides,
     provider_rejectable_params,
     set_live_deployment_replay,
@@ -682,7 +696,9 @@ def _deployment_num_retries(deployment: "Deployment | None") -> int | None:
 def _request_fallback_list(
     kwargs: Mapping[str, object], key: str, router_default: "list[object] | None"
 ) -> "list[object] | None":  # mutable-ok: should_retry_this_error's own parameter type
-    return cast("list[object] | None", kwargs.get(key, router_default))  # cast-ok: same type as the router attribute
+    fallbacks: Final = kwargs.get(key, router_default)
+    reject_non_list_litellm_fallbacks(fallbacks, kwargs.get("model"), field=key, call_kwargs=kwargs)
+    return cast("list[object] | None", fallbacks)  # cast-ok: checked a list or None above
 
 
 def _request_model_group(kwargs: Mapping[str, object]) -> str | None:
@@ -732,6 +748,35 @@ MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS: Final = 200
 def _retry_policy_ceiling(policy: RetryPolicy) -> int:
     """The most retries any error class under this policy can be granted."""
     return max((retries for retries in policy.model_dump().values() if isinstance(retries, int)), default=0)
+
+
+def _responses_usage_count(usage: object, side: str) -> int:
+    """One side of a Responses usage, a validated model or the raw dict a failed validation left, read as its twin"""
+    from litellm.responses.utils import complete_responses_usage_fields
+
+    count: Final = (
+        complete_responses_usage_fields(usage).get(side) if isinstance(usage, Mapping) else getattr(usage, side, None)
+    )
+    return count if isinstance(count, int) and not isinstance(count, bool) else 0
+
+
+def _reports_a_partial_count(usage: object) -> bool:
+    """Whether a replaced stream's usage reports a count, so its complete twin is a usage the Router sums"""
+    return not isinstance(usage, Mapping) or reports_a_usage_count(usage)
+
+
+def _bill_refused_usage_as_complete_twin(
+    fallback_response: "BaseResponsesAPIStreamingIterator | ResponsesAPIResponse",
+    partial_usage: "ResponseAPIUsage | Mapping[str, object] | None",
+) -> None:
+    """
+    A fallback stream whose usage the Router sums with the usage of the stream it replaced reads a usage that
+    ResponseAPIUsage refuses as its complete twin, so its row is the one the same request writes with that twin
+    """
+    from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+
+    if partial_usage is not None and isinstance(fallback_response, BaseResponsesAPIStreamingIterator):
+        fallback_response.bill_refused_usage_as_complete_twin()
 
 
 def _responses_stream_holds_event(item: object, held_event_count: int) -> bool:
@@ -841,6 +886,15 @@ class RoutingArgs(enum.Enum):
     ttl = 60  # 1min (RPM/TPM expire key)
 
 
+@dataclass(frozen=True, slots=True)
+class _PricedDeployment:
+    """A deployment priced into the cost map, with the step that adds it to its router's list, and ``None`` for one
+    the catalog could not resolve."""
+
+    deployment: "Deployment | None"
+    add: Callable[[], "Deployment | None"]
+
+
 # Routers that are still in use, so a price data reload can rebuild the cost-map
 # entries their deployments own. Weak so a router nothing references any more, such
 # as the per-request one built from a caller-supplied user_config, drops out on its
@@ -848,10 +902,16 @@ class RoutingArgs(enum.Enum):
 _live_routers: Final["weakref.WeakSet[Router]"] = weakref.WeakSet()
 
 
-def _replay_live_router_model_cost() -> None:
-    """Re-assert every live router's deployments after the cost map is refreshed."""
-    for router in tuple(_live_routers):
-        router.replay_model_cost_registrations()
+def _replay_live_router_model_cost() -> Callable[[], None]:
+    """Re-assert every live router's deployments onto the cost map being published, and return the step that
+    finishes each router once that map is live."""
+    finish_steps: Final = tuple(router.replay_model_cost_registrations() for router in tuple(_live_routers))
+
+    def finish() -> None:
+        for finish_step in finish_steps:
+            finish_step()
+
+    return finish
 
 
 set_live_deployment_replay(_replay_live_router_model_cost)
@@ -1069,6 +1129,7 @@ class Router:
         self.auto_router_capability_limit = auto_router_capability_limit
         self.fallback_access_check: Final = fallback_access_check
         self.fallback_budget_check: Final = fallback_budget_check
+        self.fallback_target_credentials_allowed: Callable[[], bool] | None = None
         self.debug_level = debug_level
         self.enable_pre_call_checks = enable_pre_call_checks
         self.enable_tag_filtering = enable_tag_filtering
@@ -1185,24 +1246,23 @@ class Router:
         )
         self._routing_group_rows: tuple[DeploymentTypedDict, ...] | None = None
         self._init_routing_groups(None)
-        self._provider_unresolved_deployments: tuple[Callable[[], Deployment | None], ...] = ()
+        self._provider_unresolved_deployments: tuple[Callable[[], _PricedDeployment], ...] = ()
 
         self.deployment_affinity_ttl_seconds = deployment_affinity_ttl_seconds
         self.model_group_affinity_config = model_group_affinity_config
         warn_on_unknown_model_group_affinity_flags(model_group_affinity_config)
 
-        if model_list is not None:
+        with model_cost_writes():
             # set_model_list will build indices automatically
-            self.set_model_list(model_list)
-            # Track this router so a price data reload can rebuild its deployments'
-            # cost-map entries from the list it is serving at that moment.
+            self.model_list: list = []
+            if model_list is not None:
+                self.set_model_list(model_list)
             _live_routers.add(self)
+        if model_list is not None:
             self.healthy_deployments: list = self.model_list
             for m in model_list:
                 if "model" in m["litellm_params"]:
                     self.deployment_latency_map[m["litellm_params"]["model"]] = 0
-        else:
-            self.model_list: list = []  # initialize an empty list - to allow _add_deployment and delete_deployment to work
 
         if allowed_fails is not None:
             self.allowed_fails = allowed_fails
@@ -1407,6 +1467,7 @@ class Router:
         default_pre_call_checks: Final[OptionalPreCallChecks] = []
         self.add_optional_pre_call_checks(default_pre_call_checks)
 
+    @holding_model_cost_writes
     def discard(self):
         """
         Pseudo-destructor to be invoked to clean up global data structures when router is no longer used.
@@ -3219,7 +3280,7 @@ class Router:
     @staticmethod
     def _extract_partial_responses_usage(
         source_iterator: "BaseResponsesAPIStreamingIterator",
-    ) -> Optional["ResponseAPIUsage"]:
+    ) -> "ResponseAPIUsage | Mapping[str, object] | None":
         """
         Best-effort: pull partial token usage from a Responses-API streaming
         iterator that errored mid-stream, normalized to ResponseAPIUsage so
@@ -3286,14 +3347,14 @@ class Router:
         if isinstance(
             completed,
             (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent),
-        ):
+        ) and _reports_a_partial_count(completed.response.usage):
             return completed.response.usage
         return None
 
     @staticmethod
     def _combine_responses_fallback_usage(
         fallback_item: "BaseLiteLLMOpenAIResponseObject",
-        partial_usage: "ResponseAPIUsage",
+        partial_usage: "ResponseAPIUsage | Mapping[str, object]",
     ) -> None:
         """
         Merge partial-stream usage with fallback-stream usage on a
@@ -3303,11 +3364,8 @@ class Router:
         (response.completed / response.failed / response.incomplete). Other
         events pass through unchanged.
 
-        Both inputs are ResponseAPIUsage-shaped (see
-        _extract_partial_responses_usage which normalizes the bridge path),
-        so we can sum input_tokens / output_tokens / total_tokens directly
-        and produce a clean ResponseAPIUsage — no token-naming split, no
-        setattr bypass.
+        Either usage can be the raw dict a failed validation left in place, as a usage that leaves a side out does,
+        so each side is read by key and a side left out sums as 0
         """
         from litellm.types.llms.openai import (
             ResponseAPIUsage,
@@ -3325,11 +3383,15 @@ class Router:
         if response.usage is None:
             return
 
-        fb: Final = response.usage
+        fb: Final[object] = response.usage
+
+        def summed(side: str) -> int:
+            return _responses_usage_count(partial_usage, side) + _responses_usage_count(fb, side)
+
         response.usage = ResponseAPIUsage(
-            input_tokens=(partial_usage.input_tokens or 0) + (fb.input_tokens or 0),
-            output_tokens=(partial_usage.output_tokens or 0) + (fb.output_tokens or 0),
-            total_tokens=(partial_usage.total_tokens or 0) + (fb.total_tokens or 0),
+            input_tokens=summed("input_tokens"),
+            output_tokens=summed("output_tokens"),
+            total_tokens=summed("total_tokens"),
         )
 
     @staticmethod
@@ -3510,6 +3572,9 @@ class Router:
                 self.fallback_headers_adopted = True
                 return prepared
 
+            def bill_refused_usage_as_complete_twin(self) -> None:
+                source_iterator.bill_refused_usage_as_complete_twin()
+
             def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
                 """
                 The event to bill on a client disconnect. After a mid-stream hop the primary
@@ -3672,6 +3737,7 @@ class Router:
                 include_fallback_errors=initial_kwargs.get("include_fallback_errors", False) is True,
             )
             prepared_fallback_hidden_params: Final = adopt_headers(fallback_response)
+            _bill_refused_usage_as_complete_twin(fallback_response, partial_usage)
             if hasattr(fallback_response, "__aiter__"):
                 async for fallback_item in fallback_response:
                     Router._apply_fallback_hidden_params_to_item(fallback_item, prepared_fallback_hidden_params)
@@ -4127,7 +4193,8 @@ class Router:
             kwargs.setdefault(key, value)
 
         # 3) merge in metadata, this handles inserting this as either "metadata" or "litellm_metadata"
-        kwargs.setdefault(metadata_variable_name, {}).update(metadata_defaults)
+        bucket: Final = kwargs.setdefault(metadata_variable_name, {})
+        bucket.update(metadata_defaults_under_routing_inputs(defaults=metadata_defaults, bucket=bucket))
 
     def _handle_clientside_credential(
         self, deployment: dict, kwargs: dict, function_name: str | None = None
@@ -4184,6 +4251,15 @@ class Router:
         if "tool_choice" not in kwargs and dep_params.get("tool_choice") is not None:
             kwargs["tool_choice"] = dep_params["tool_choice"]
 
+    @staticmethod
+    def _replace_metadata_keys(
+        bucket: dict[str, object], replacement: Mapping[str, object], keys: tuple[str, ...]
+    ) -> None:
+        """Make `bucket` hold exactly `replacement`'s value for each of `keys`, and no value where it has none"""
+        for key in keys:
+            bucket.pop(key, None)
+        bucket.update({key: replacement[key] for key in keys if key in replacement})
+
     def _update_kwargs_with_deployment(
         self,
         deployment: dict,
@@ -4238,6 +4314,11 @@ class Router:
         refund_stale_reservation_before_retry(self.cache, kwargs)
         set_io_token_rate_limit_request_kwargs(kwargs, store_in_context=deployment_has_io_token_limits(deployment))
 
+        carried_routing_inputs: Final = carried_tag_routing_inputs(kwargs, target_bucket=metadata_variable_name)
+        if carried_routing_inputs is not None:
+            self._replace_metadata_keys(
+                kwargs[metadata_variable_name], carried_routing_inputs, keys=TAG_ROUTING_INPUT_KEYS
+            )
         kwargs[metadata_variable_name].setdefault(
             ROUTING_REQUEST_TAGS_METADATA_KEY,
             tuple(get_tags_from_request_kwargs(kwargs, metadata_variable_name=metadata_variable_name)),
@@ -5930,10 +6011,10 @@ class Router:
                     "content_policy_fallbacks",
                     cast("list[object] | None", self.content_policy_fallbacks),  # cast-ok: untyped router attribute
                 ),
-                regular_fallbacks=_request_fallback_list(
+                regular_fallbacks=request_fallbacks(
                     kwargs,
-                    "fallbacks",
                     cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+                    anthropic_messages_call=True,
                 ),
             )
         except Exception:  # noqa: BLE001  # should_retry_this_error declines by raising the error it was given
@@ -6048,8 +6129,10 @@ class Router:
 
         try:
             model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: model group
-            fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the common_utils list|None param
-                "fallbacks", self.fallbacks
+            fallbacks: Final[list | None] = request_fallbacks(  # mutable-ok: matches the common_utils list|None param
+                initial_kwargs,
+                cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+                anthropic_messages_call=True,
             )
             context_window_fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the param below
                 "context_window_fallbacks", self.context_window_fallbacks
@@ -7620,7 +7703,9 @@ class Router:
         }
         try:
             return await run_async_fallback(*args, **failover_kwargs)
-        except (openai.APIError, RouterRateLimitError, RouterRateLimitErrorBasic):
+        except (openai.APIError, RouterRateLimitError, RouterRateLimitErrorBasic) as failover_error:
+            if is_admission_refusal(failover_error):
+                raise
             # Expected model-level failure on the retried deployment. All
             # litellm provider errors derive from openai.APIError; if every
             # remaining deployment in the group is in cooldown the router
@@ -7645,7 +7730,20 @@ class Router:
         """
         Common utilities for async_function_with_fallbacks
         """
-        if verbose_router_logger.isEnabledFor(logging.DEBUG):
+        reject_non_list_litellm_fallbacks(
+            cast(object, context_window_fallbacks),  # cast-ok: public Router kwargs are untyped
+            model_group,
+            field="context_window_fallbacks",
+            call_kwargs=kwargs,
+        )
+        reject_non_list_litellm_fallbacks(
+            cast(object, content_policy_fallbacks),  # cast-ok: public Router kwargs are untyped
+            model_group,
+            field="content_policy_fallbacks",
+            call_kwargs=kwargs,
+        )
+
+        if verbose_router_logger.isEnabledFor(logging.DEBUG) and not is_admission_refusal(e):
             verbose_router_logger.debug("Traceback%s", redact_string(traceback.format_exc()))
         original_exception: Final = e
         fallback_model_group = None
@@ -7658,7 +7756,12 @@ class Router:
         hop_depth: Final = kwargs.get("fallback_depth")
         nested_fallback_hop: Final = isinstance(hop_depth, int) and hop_depth > 0
 
-        if disable_fallbacks is True or original_model_group is None or is_guardrail_intervention(e):
+        if (
+            disable_fallbacks is True
+            or original_model_group is None
+            or is_guardrail_intervention(e)
+            or is_admission_refusal(e)
+        ):
             raise e
 
         input_kwargs: Final = {
@@ -7872,6 +7975,8 @@ class Router:
 
                 return response
         except Exception as new_exception:
+            if is_admission_refusal(new_exception):
+                raise
             parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
             fallback_failure_exception_str = truncate_fallback_error_detail(redact_string(str(new_exception)))
             cooldown_info: Final = await async_get_cooldown_deployments_with_debug_info(
@@ -7931,7 +8036,10 @@ class Router:
         include_fallback_errors: Final = kwargs.get("include_fallback_errors", False) is True
         disable_fallbacks: Final[bool | None] = kwargs.pop("disable_fallbacks", False)
         record_disable_fallbacks(kwargs, disable_fallbacks is True)
-        fallbacks: Final[list | None] = kwargs.get("fallbacks", self.fallbacks)
+        fallbacks: Final[list | None] = call_fallbacks(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
+            self,
+        )
         context_window_fallbacks: list | None = kwargs.get("context_window_fallbacks", self.context_window_fallbacks)
         content_policy_fallbacks: list | None = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
 
@@ -8038,7 +8146,10 @@ class Router:
     async def async_function_with_retries(self, *args, **kwargs):
         verbose_router_logger.debug("Inside async function with retries.")
         original_function: Final = kwargs.pop("original_function")
-        fallbacks: Final = kwargs.pop("fallbacks", self.fallbacks)
+        fallbacks: Final = pop_request_fallbacks(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
+            cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+        )
         parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
         context_window_fallbacks: Final = kwargs.pop("context_window_fallbacks", self.context_window_fallbacks)
         content_policy_fallbacks: Final = kwargs.pop("content_policy_fallbacks", self.content_policy_fallbacks)
@@ -8072,7 +8183,7 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e):
+            if is_guardrail_intervention(e) or is_admission_refusal(e):
                 raise
             current_attempt = None
             original_exception = e
@@ -8170,6 +8281,8 @@ class Router:
                     return response
 
                 except Exception as e:
+                    if is_admission_refusal(e):
+                        raise
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.
                     original_exception = e
@@ -8880,7 +8993,11 @@ class Router:
             return self._has_content_policy_fallback(model_group, kwargs)
         if self._has_default_fallbacks():
             return True
-        fallbacks: Final = kwargs.get("fallbacks", self.fallbacks)
+        fallbacks: Final = request_fallbacks(
+            kwargs,
+            cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+            anthropic_messages_call=True,
+        )
         if fallbacks is None:
             return False
         resolved, _ = get_fallback_model_group_for_lookup_groups(
@@ -8928,7 +9045,11 @@ class Router:
         content_policy_fallbacks: Final = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
         if content_policy_fallbacks is not None and self._has_content_policy_fallback(model_group, kwargs):
             return True
-        fallbacks: Final = kwargs.get("fallbacks", self.fallbacks)
+        fallbacks: Final = request_fallbacks(
+            kwargs,
+            cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+            anthropic_messages_call=True,
+        )
         if not fallbacks:
             return False
         if check_non_standard_fallback_format(fallbacks=fallbacks):
@@ -9059,25 +9180,9 @@ class Router:
             if isinstance(_callback, CustomLogger):
                 try:
                     await _callback.async_pre_call_check(deployment, parent_otel_span)
-                except litellm.RateLimitError as e:
-                    ## LOG FAILURE EVENT
-                    if logging_obj is not None:
-                        asyncio.create_task(
-                            logging_obj.dispatch_failure_handlers(
-                                exception=e,
-                                traceback_exception=traceback.format_exc(),
-                                prefer_async_handlers=True,
-                            )
-                        )
-                    set_cooldown_deployments(
-                        litellm_router_instance=self,
-                        exception_status=e.status_code,
-                        original_exception=e,
-                        deployment=deployment["model_info"]["id"],
-                        time_to_cooldown=self.cooldown_time,
-                    )
-                    raise e
                 except Exception as e:
+                    if is_admission_refusal(e):
+                        raise
                     ## LOG FAILURE EVENT
                     if logging_obj is not None:
                         asyncio.create_task(
@@ -9087,7 +9192,15 @@ class Router:
                                 prefer_async_handlers=True,
                             )
                         )
-                    raise e
+                    if isinstance(e, litellm.RateLimitError):
+                        set_cooldown_deployments(
+                            litellm_router_instance=self,
+                            exception_status=e.status_code,
+                            original_exception=e,
+                            deployment=deployment["model_info"]["id"],
+                            time_to_cooldown=self.cooldown_time,
+                        )
+                    raise
 
     @contextlib.asynccontextmanager
     async def _deployment_slot(
@@ -9258,7 +9371,7 @@ class Router:
             backend_info: Final = litellm.get_model_info(model=backend_model, custom_llm_provider=custom_llm_provider)
         except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
             return
-        backend_entry: Final = litellm.model_cost.get(backend_info.get("key") or "")
+        backend_entry: Final = current_model_cost().get(backend_info.get("key") or "")
         if not isinstance(backend_entry, dict):
             return
         for field, backend_value in backend_entry.items():
@@ -9306,7 +9419,7 @@ class Router:
             backend_info: Final = litellm.get_model_info(model=backend_model, custom_llm_provider=custom_llm_provider)
         except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
             return
-        backend_entry: Final = litellm.model_cost.get(backend_info.get("key") or "")
+        backend_entry: Final = current_model_cost().get(backend_info.get("key") or "")
         if not isinstance(backend_entry, dict):
             return
         for field, backend_value in backend_entry.items():
@@ -9347,6 +9460,7 @@ class Router:
         if backend_rate:
             model_info["output_cost_per_token"] = backend_rate
 
+    @holding_model_cost_writes
     def _create_deployment(
         self,
         deployment_info: dict,
@@ -9366,13 +9480,44 @@ class Router:
         - Deployment: The deployment object
         - None: If the deployment is not active for the current environment (if 'supported_environments' is set in litellm_params)
         """
+        return self._price_deployment(
+            deployment_info,
+            _model_name,
+            _litellm_params,
+            _model_info,
+            declared_id=declared_id,
+            duplicate_ids=duplicate_ids,
+        ).add()
+
+    def _price_deployment(
+        self,
+        deployment_info: Mapping[str, object],
+        _model_name: str,
+        _litellm_params: Mapping[str, object],
+        _model_info: Mapping[str, object],
+        *,
+        declared_id: str | None = None,
+        duplicate_ids: frozenset[str] = frozenset(),
+    ) -> "_PricedDeployment":
+        """Build a deployment and register its price. The returned step adds it to the model list, so a price data
+        reload can price it into the map it is building and make it routable only once that map is live."""
+        retry: Final = partial(
+            self._price_deployment,
+            deployment_info=deployment_info,
+            _model_name=_model_name,
+            _litellm_params=_litellm_params,
+            _model_info=_model_info,
+            declared_id=declared_id,
+            duplicate_ids=duplicate_ids,
+        )
         try:
             config_sourced: Final = _model_info.get("db_model") is not True
+            model_info_id: Final = _model_info.get("id")
             identity_error: Final = (
                 ptu_identity_error(
                     declared_id=declared_id,
                     taken=declared_id in duplicate_ids,
-                    current_id=_model_info.get("id"),
+                    current_id=model_info_id if isinstance(model_info_id, str) else None,
                     model_name=_model_name,
                 )
                 if config_sourced and ptu_terms(_model_info) is not None
@@ -9392,11 +9537,11 @@ class Router:
             )
             litellm_params: Final[LiteLLM_Params] = LiteLLM_Params.model_validate(dict(**merged_params))
             warn_on_provider_credential_mismatch(model_name=_model_name, litellm_params=_litellm_params)
-            deployment = Deployment(
+            deployment: Final = Deployment(
                 **deployment_info,
                 model_name=_model_name,
                 litellm_params=litellm_params,
-                model_info=_model_info,
+                model_info=dict(_model_info),
             )
             Router._register_deployment_pricing(deployment)
 
@@ -9407,7 +9552,7 @@ class Router:
                     deployment.model_name,
                     deployment.model_info["supported_environments"],
                 )
-                return None
+                return _PricedDeployment(deployment=None, add=lambda: None)
 
             # Validate tag_regex patterns BEFORE adding the deployment so we never
             # have partially-initialised router state if a pattern is invalid.
@@ -9420,33 +9565,35 @@ class Router:
                         f"Invalid regex in tag_regex for model '{deployment.model_name}': {pattern!r} — {exc}"
                     ) from exc
 
-            deployment = self._add_deployment(deployment=deployment)
-
-            model: Final = deployment.to_json(exclude_none=True)
-
-            self._add_model_to_list_and_index_map(model=model, model_id=deployment.model_info.id)
-            return deployment
+            return _PricedDeployment(deployment=deployment, add=partial(self._add_priced_deployment, deployment, retry))
         except Exception as e:
-            if self.ignore_invalid_deployments:
-                if isinstance(e, litellm.BadRequestError):
-                    self._provider_unresolved_deployments = (
-                        *self._provider_unresolved_deployments,
-                        partial(
-                            self._create_deployment,
-                            deployment_info=deployment_info,
-                            _model_name=_model_name,
-                            _litellm_params=_litellm_params,
-                            _model_info=_model_info,
-                            declared_id=declared_id,
-                            duplicate_ids=duplicate_ids,
-                        ),
-                    )
-                verbose_router_logger.exception(
-                    "Error creating deployment: %s, ignoring and continuing with other deployments.", e
-                )
-                return None
-            else:
-                raise e
+            if not self.ignore_invalid_deployments:
+                raise
+            verbose_router_logger.exception(
+                "Error creating deployment: %s, ignoring and continuing with other deployments.", e
+            )
+            return _PricedDeployment(deployment=None, add=partial(self._set_aside_deployment, e, retry))
+
+    def _add_priced_deployment(
+        self, deployment: Deployment, retry: Callable[[], "_PricedDeployment"]
+    ) -> Deployment | None:
+        try:
+            added: Final = self._add_deployment(deployment=deployment)
+            self._add_model_to_list_and_index_map(model=added.to_json(exclude_none=True), model_id=added.model_info.id)
+            return added
+        except Exception as e:
+            if not self.ignore_invalid_deployments:
+                raise
+            verbose_router_logger.exception(
+                "Error creating deployment: %s, ignoring and continuing with other deployments.", e
+            )
+            self._set_aside_deployment(e, retry)
+            return None
+
+    def _set_aside_deployment(self, error: Exception, retry: Callable[[], "_PricedDeployment"]) -> None:
+        """Keep a deployment whose provider the catalog could not resolve, for the next price data reload to retry."""
+        if isinstance(error, litellm.BadRequestError):
+            self._provider_unresolved_deployments = (*self._provider_unresolved_deployments, retry)
 
     def _is_auto_router_deployment(self, litellm_params: LiteLLM_Params) -> bool:
         """
@@ -9902,6 +10049,7 @@ class Router:
         """
         return model_info_is_active_for_environment(model_info=deployment.model_info)
 
+    @holding_model_cost_writes
     def set_model_list(self, model_list: list):
         original_model_list: Final = copy.deepcopy(model_list)
         self._discovered_model_info_cache.flush_cache()
@@ -9994,52 +10142,44 @@ class Router:
         # deployments have been registered.
         self._finalize_adaptive_router_if_configured()
 
+    def _resolve_deployment_provider(self, deployment: Deployment) -> str | None:
+        """The provider a deployment routes to, raising when it does not resolve or litellm does not support it.
+        ``None`` for a prompt management model, whose model is resolved per request."""
+        litellm_model: Final = deployment.litellm_params.model
+        if "/" in litellm_model and litellm_model.split("/")[0] in litellm._known_custom_logger_compatible_callbacks:
+            return None
+        _, custom_llm_provider, _, _ = litellm.get_llm_provider(
+            model=litellm_model,
+            custom_llm_provider=deployment.litellm_params.get("custom_llm_provider", None),
+            api_base=deployment.litellm_params.api_base,
+        )
+        if (
+            custom_llm_provider not in litellm.provider_list
+            and not JSONProviderRegistry.exists(custom_llm_provider)
+            and not is_registered_custom_provider(custom_llm_provider)
+        ):
+            raise Exception(f"Unsupported provider - {custom_llm_provider}")
+        return custom_llm_provider
+
+    def _deployment_is_admissible(self, deployment: Deployment) -> bool:
+        """Whether ``_add_deployment`` would take this deployment, so a revived deployment the router still cannot
+        serve writes no price after the deployments it does serve."""
+        try:
+            self._resolve_deployment_provider(deployment)
+        except Exception:  # noqa: BLE001  # any resolution failure means the router will not take it
+            return False
+        return True
+
     def _add_deployment(self, deployment: Deployment) -> Deployment:
         import os
 
-        #### VALIDATE MODEL ########
-        # Check if this is a prompt management model before validating as LLM provider
-        litellm_model: Final = deployment.litellm_params.model
         if isinstance(deployment.litellm_params.drop_params, str):
             verbose_router_logger.warning(
                 "model=%s drop_params=%r is not a flag value, treating it as unset",
                 deployment.model_name,
                 deployment.litellm_params.drop_params,
             )
-        is_prompt_management_model = False
-
-        if "/" in litellm_model:
-            split_litellm_model: Final = litellm_model.split("/")[0]
-            if split_litellm_model in litellm._known_custom_logger_compatible_callbacks:
-                is_prompt_management_model = True
-
-        if is_prompt_management_model:
-            # For prompt management models, skip LLM provider validation
-            # The actual model will be resolved at runtime from the prompt file
-            _model = litellm_model
-            custom_llm_provider = None
-            dynamic_api_key = None
-            api_base = None
-        else:
-            # check if model provider in supported providers
-            (
-                _model,
-                custom_llm_provider,
-                dynamic_api_key,
-                api_base,
-            ) = litellm.get_llm_provider(
-                model=deployment.litellm_params.model,
-                custom_llm_provider=deployment.litellm_params.get("custom_llm_provider", None),
-                api_base=deployment.litellm_params.api_base,
-            )
-            # done reading model["litellm_params"]
-            # Check if provider is supported: either in enum or JSON-configured
-            if (
-                custom_llm_provider not in litellm.provider_list
-                and not JSONProviderRegistry.exists(custom_llm_provider)
-                and not is_registered_custom_provider(custom_llm_provider)
-            ):
-                raise Exception(f"Unsupported provider - {custom_llm_provider}")
+        custom_llm_provider: Final = self._resolve_deployment_provider(deployment)
 
         #### DEPLOYMENT NAMES INIT ########
         self.deployment_names.append(deployment.litellm_params.model)
@@ -10158,6 +10298,7 @@ class Router:
             vertex_credentials=vertex_credentials,
         )
 
+    @holding_model_cost_writes
     def add_deployment(self, deployment: Deployment) -> Deployment | None:
         """
         Parameters:
@@ -10308,6 +10449,7 @@ class Router:
         # Update team_model index for O(1) team-scoped lookup
         self._update_team_model_index(model, idx)
 
+    @holding_model_cost_writes
     def upsert_deployment(self, deployment: Deployment) -> Deployment | None:
         """
         Add or update deployment
@@ -10471,6 +10613,7 @@ class Router:
         return model_info
 
     @staticmethod
+    @holding_model_cost_writes
     def _register_deployment_pricing(deployment: Deployment) -> None:
         """Register a deployment's custom/inherited pricing in ``litellm.model_cost``.
 
@@ -10529,7 +10672,7 @@ class Router:
         # name. Each deployment's full model_info is already stored under
         # its unique model_id above.
         shared_model_info: Final = shared_backend_model_info(model_info)
-        existing_shared_mode: Final = (cast(dict | None, litellm.model_cost.get(backend_key, {})) or {}).get("mode")
+        existing_shared_mode: Final = (current_model_cost().get(backend_key) or {}).get("mode")
         deployment_mode: Final = shared_model_info.get("mode")
         # Keep the built-in bridge mode stable for shared backend keys.
         # Multiple aliases can point at the same provider/model backend,
@@ -10560,17 +10703,17 @@ class Router:
             persist_across_reloads=False,
         )
 
-    def replay_model_cost_registrations(self) -> None:
-        """Re-assert this router's deployments onto a freshly fetched catalog.
-
-        Reads ``model_list`` at call time, so only deployments the router still
-        serves are restored, plus any config deployment the fresh catalog now resolves.
-        """
-        provider_unresolved: Final = self._provider_unresolved_deployments
-        self._provider_unresolved_deployments = ()
-        for create_deployment in provider_unresolved:
-            create_deployment()
-        for entry in tuple(self.model_list):
+    def replay_model_cost_registrations(self) -> Callable[[], None]:
+        """Price this router's deployments into the cost map being rebuilt, in the order a fresh registration of the
+        list writes them, and return the step that enrolls the deployments the fresh catalog now resolves, to run
+        once the rebuilt map is live."""
+        priced: Final = tuple(price_deployment() for price_deployment in self._provider_unresolved_deployments)
+        revived: Final = tuple(
+            step.deployment
+            for step in priced
+            if step.deployment is not None and self._deployment_is_admissible(step.deployment)
+        )
+        for entry in (*tuple(self.model_list), *revived):
             try:
                 deployment = entry if isinstance(entry, Deployment) else Deployment(**entry)
             except Exception:  # noqa: BLE001  # a malformed entry must not abort the rest of the rebuild
@@ -10584,10 +10727,17 @@ class Router:
                 model=deployment.litellm_params.model,
                 custom_llm_provider=deployment.litellm_params.custom_llm_provider,
             )
+        return partial(self._finish_model_cost_replay, tuple(step.add for step in priced))
+
+    def _finish_model_cost_replay(self, additions: tuple[Callable[[], Deployment | None], ...]) -> None:
+        self._provider_unresolved_deployments = ()
+        for add_deployment in additions:
+            add_deployment()
         self._invalidate_model_group_info_cache()
 
     _replay_model_cost_registrations = replay_model_cost_registrations
 
+    @holding_model_cost_writes
     def delete_deployment(self, id: str) -> Deployment | None:
         """
         Parameters:
@@ -11302,10 +11452,10 @@ class Router:
         try:
             custom_model_info = (
                 {
-                    **copy.deepcopy(litellm.model_cost.get(model_id) or MappingProxyType({})),
+                    **copy.deepcopy(current_model_cost().get(model_id) or MappingProxyType({})),
                     **self.get_discovered_model_info(model_id),
                 }
-                if model_id in litellm.model_cost
+                if model_id in current_model_cost()
                 else None
             )
         except Exception:
@@ -13590,7 +13740,7 @@ class Router:
             model=model,
             request_kwargs=request_kwargs,
             healthy_deployments=healthy_deployments,
-            metadata_variable_name=self._get_metadata_variable_name_from_kwargs(request_kwargs),
+            metadata_variable_name=get_tag_metadata_variable_name_from_kwargs(request_kwargs),
         )
 
         # narrow to whatever `self.routing_plugins` left in candidate_models
@@ -14198,7 +14348,7 @@ class Router:
         if not candidates:
             return None
 
-        request_tags: Final = get_tags_from_request_kwargs(request_kwargs)
+        request_tags: Final = routing_request_tags(request_kwargs)
         if request_tags:
             for tagged in candidates:
                 if tagged.tags and is_valid_deployment_tag(
@@ -14480,7 +14630,7 @@ class Router:
             value=self._consumed_request_tags_stamp(
                 selected_strategy=selected_strategy,
                 pre_routing_hook_response=pre_routing_hook_response,
-                request_tags=get_tags_from_request_kwargs(request_kwargs),
+                request_tags=routing_request_tags(request_kwargs),
             ),
         )
 
@@ -14663,6 +14813,11 @@ class Router:
                     bucket.pop(key, None)
             return
 
+        if key == CONSUMED_REQUEST_TAGS_METADATA_KEY:
+            selected_metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+            if isinstance(selected_metadata, dict):
+                selected_metadata[key] = value
+                return
         _, metadata_bucket = get_or_create_metadata_bucket(request_kwargs)
         metadata_bucket[key] = value
 
