@@ -1,18 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import uuid
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock
 
 import httpx
 import openai
 import pytest
+import respx
 from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.router import AllowedFailsPolicy, RetryPolicy
+from litellm.router_utils import cooldown_handlers
+from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    get_deployment_failures_for_current_minute,
+)
+from litellm.utils import Rules, function_setup
 import os
 
 internal_server_error = litellm.InternalServerError(
@@ -933,3 +943,401 @@ timeout_error = litellm.Timeout(
     model="gpt-12",
     llm_provider="azure",
 )
+
+
+_POOL_MESSAGES: Final = [{"role": "user", "content": "hi"}]
+
+
+def _pool_router(deployment_ids: tuple[str, ...], allowed_fails: int, num_retries: int) -> Router:
+    """One model group whose deployments each cool down once they fail more than `allowed_fails` times."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "pool",
+                "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test"},
+                "model_info": {
+                    "id": deployment_id,
+                    "allowed_fails_policy": {
+                        "RateLimitErrorAllowedFails": allowed_fails,
+                        "InternalServerErrorAllowedFails": allowed_fails,
+                    },
+                },
+            }
+            for deployment_id in deployment_ids
+        ],
+        num_retries=num_retries,
+    )
+
+
+def _proxy_logging_object() -> object:
+    """The proxy builds one Logging object per request and hands it to the router, so every attempt of
+    that request runs its failure callbacks through the same one."""
+    logging_obj, _ = function_setup(
+        "acompletion",
+        Rules(),
+        datetime.datetime.now(),
+        model="pool",
+        messages=_POOL_MESSAGES,
+        litellm_call_id=str(uuid.uuid4()),
+    )
+    return logging_obj
+
+
+async def _every_attempt_fails(router: Router, **request_kwargs: object) -> None:
+    with pytest.raises(litellm.InternalServerError):
+        await router.acompletion(
+            model="pool",
+            messages=_POOL_MESSAGES,
+            mock_response="litellm.InternalServerError",
+            **request_kwargs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_retry_cools_the_deployment_it_ran_on():
+    """A request whose logging object reports one failure still reports every attempt to the cooldown
+    accounting, so the deployment a failed retry ran on cools the way the first attempt's deployment does."""
+    router: Final = _pool_router(("pool-a", "pool-b"), allowed_fails=0, num_retries=1)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert sorted(cooled) == ["pool-a", "pool-b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "proxy_logging", [True, False], ids=["one-logging-object-per-request", "one-logging-object-per-attempt"]
+)
+async def test_each_failed_attempt_is_counted_once(proxy_logging: bool, monkeypatch: pytest.MonkeyPatch):
+    """The failure count decides when a deployment cools, so an attempt counted twice would cool it at half
+    its allowance. Two attempts on one deployment count two failures, whichever logging object they share."""
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=2, num_retries=1)
+    request: Final = {"litellm_logging_obj": _proxy_logging_object()} if proxy_logging else {}
+
+    await _every_attempt_fails(router, **request)
+
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == []
+
+
+@pytest.mark.asyncio
+async def test_each_cooled_deployment_gets_one_cooldown_event(monkeypatch: pytest.MonkeyPatch):
+    """The cooldown event is scheduled on the running event loop, once for each deployment that cooled: a
+    failed attempt reported from a worker thread schedules none of them."""
+    cooled_by_event: Final[list[str]] = []
+
+    async def _record_event(litellm_router_instance: Router, deployment_id: str, **event: object) -> None:
+        cooled_by_event.append(deployment_id)
+
+    monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", _record_event)
+    router: Final = _pool_router(("pool-a", "pool-b"), allowed_fails=0, num_retries=1)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+    await asyncio.sleep(0)
+
+    assert sorted(cooled_by_event) == ["pool-a", "pool-b"]
+
+
+class _PoolDeploymentFailureRecorder(CustomLogger):
+    """Records the class of every failed attempt the deployment failure hook is told about."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[type] = []
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        exception: Exception,
+        call_type: object,
+        fallback_depth: int | None = None,
+    ) -> None:
+        self.failures.append(type(exception))
+
+
+@pytest.mark.asyncio
+async def test_the_deployment_failure_hook_hears_each_attempt_once(monkeypatch: pytest.MonkeyPatch):
+    """The wrapped provider call tells the deployment failure hook about every failure it raises, so the
+    retry loop's own report of that attempt must not tell it a second time."""
+    recorder: Final = _PoolDeploymentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=2, num_retries=1)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+
+    assert recorder.failures == [litellm.InternalServerError, litellm.InternalServerError]
+
+
+class _AttemptDeploymentRecorder(CustomLogger):
+    """Records the deployment of every attempt the wrapped provider call reports as failed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deployments: list[object] = []
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        exception: Exception,
+        call_type: object,
+        fallback_depth: int | None = None,
+    ) -> None:
+        metadata: Final = request_data.get("metadata")
+        model_info: Final = metadata.get("model_info") if isinstance(metadata, Mapping) else None
+        self.deployments.append(model_info.get("id") if isinstance(model_info, Mapping) else None)
+
+
+def _fallback_router(allowed_fails: int) -> Router:
+    """A `pool` group that falls back to a `backup` group, one deployment and one retry each."""
+    return Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test"},
+                "model_info": {
+                    "id": deployment_id,
+                    "allowed_fails_policy": {"InternalServerErrorAllowedFails": allowed_fails},
+                },
+            }
+            for group, deployment_id in (("pool", "pool-a"), ("backup", "backup-a"))
+        ],
+        num_retries=1,
+        fallbacks=[{"pool": ["backup"]}],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_groups_first_failure_cools_its_deployment_once(monkeypatch: pytest.MonkeyPatch):
+    """The first attempt of a fallback group is a failed attempt like any other: its deployment cools before the
+    group's retry is picked, so the cooled deployment is not called again, and the fallback walk does not report
+    that same failure a second time."""
+    recorder: Final = _AttemptDeploymentRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    cooled_by_event: Final[list[str]] = []
+
+    async def _record_event(litellm_router_instance: Router, deployment_id: str, **event: object) -> None:
+        cooled_by_event.append(deployment_id)
+
+    monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", _record_event)
+    router: Final = _fallback_router(allowed_fails=0)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+    await asyncio.sleep(0)
+
+    assert recorder.deployments == ["pool-a", "backup-a"]
+    assert sorted(cooled_by_event) == ["backup-a", "pool-a"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_failure_hook_does_not_make_a_provider_timeout_a_caller_timeout(monkeypatch: pytest.MonkeyPatch):
+    """A 408 counts against the deployment unless it took as long as the caller's own timeout, measured from the
+    attempt's start to the moment the provider call failed: time the failure hooks spend afterwards is not the
+    provider's, so a retry's immediate timeout counts however slow those hooks are."""
+    real_sleep: Final = asyncio.sleep
+
+    class _SlowFailureHook(CustomLogger):
+        async def async_post_call_failure_deployment_hook(
+            self,
+            request_data: Mapping[str, object],
+            exception: Exception,
+            call_type: object,
+            fallback_depth: int | None = None,
+        ) -> None:
+            await real_sleep(0.6)
+
+    called: Final[list[object]] = []
+
+    async def _timed_out(_completions: object, **request: object) -> None:
+        called.append(request.get("model"))
+        raise openai.APITimeoutError(request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+
+    monkeypatch.setattr(openai.resources.chat.completions.AsyncCompletions, "create", _timed_out)
+    monkeypatch.setattr(litellm, "callbacks", [_SlowFailureHook()])
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=5, num_retries=1)
+
+    with pytest.raises(litellm.Timeout):
+        await router.acompletion(
+            model="pool",
+            messages=_POOL_MESSAGES,
+            litellm_logging_obj=_proxy_logging_object(),
+            timeout=0.5,
+            client_side_timeout=True,
+        )
+
+    assert len(called) == 2
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+
+
+@pytest.mark.asyncio
+async def test_each_failed_embedding_attempt_is_counted(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    """An embedding retry counts against the deployment it ran on."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    embeddings: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "embeddings are down", "type": "server_error"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "pool",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "sk-test", "max_retries": 0},
+                "model_info": {"id": "pool-a", "allowed_fails_policy": {"InternalServerErrorAllowedFails": 5}},
+            }
+        ],
+        num_retries=1,
+    )
+    logging_obj, _ = function_setup(
+        "aembedding",
+        Rules(),
+        datetime.datetime.now(),
+        model="pool",
+        input=["hi"],
+        litellm_call_id=str(uuid.uuid4()),
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        await router.aembedding(model="pool", input=["hi"], litellm_logging_obj=logging_obj, max_retries=0)
+
+    assert sum(router.total_calls.values()) == 2
+    assert embeddings.call_count >= 2
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_precall_rate_limit_is_not_counted_twice(monkeypatch: pytest.MonkeyPatch):
+    class PreCallLimit(CustomLogger):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        async def async_pre_call_check(self, deployment, parent_otel_span):
+            self.calls += 1
+            if self.calls == 2:
+                raise litellm.RateLimitError(message="pre-call limit", model="pool", llm_provider="openai")
+
+    hook: Final = PreCallLimit()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=100, num_retries=1)
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="pool",
+            messages=_POOL_MESSAGES,
+            mock_response="litellm.InternalServerError",
+            litellm_logging_obj=_proxy_logging_object(),
+        )
+
+    assert hook.calls == 2
+    assert router.cache.get_cache("deployment:pool-a:allowed_fails:RateLimitError") == 1
+
+
+def test_failed_attempt_uses_its_own_timeout_and_metadata():
+    from types import SimpleNamespace
+
+    router: Final = _pool_router(("pool-a",), allowed_fails=2, num_retries=1)
+    start: Final = datetime.datetime.now() - datetime.timedelta(seconds=2)
+    logger: Final = SimpleNamespace(
+        model_call_details={
+            "api_call_start_time": start,
+            "litellm_params": {
+                "timeout": 100,
+                "client_side_timeout": False,
+                "metadata": {"model_group": "previous", "model_info": {"id": "previous"}},
+            },
+        }
+    )
+    exception: Final = litellm.Timeout(message="timed out", model="pool", llm_provider="openai")
+    details: Final = cooldown_handlers.failed_attempt_call_details(
+        router,
+        "pool-a",
+        exception,
+        {
+            "litellm_logging_obj": logger,
+            "timeout": 1,
+            "client_side_timeout": True,
+            "metadata": {"model_group": "pool", "model_info": {"id": "pool-a"}},
+        },
+    )
+
+    assert cooldown_handlers.is_caller_timeout_408(details, 408)
+    assert details["litellm_params"]["metadata"]["model_group"] == "pool"
+    assert details["litellm_params"]["metadata"]["model_info"]["id"] == "pool-a"
+
+
+@pytest.mark.asyncio
+async def test_each_fallback_attempt_is_counted_before_the_next_pick(monkeypatch: pytest.MonkeyPatch):
+    router: Final = _fallback_router(allowed_fails=10)
+    _patch_asyncio_sleep(monkeypatch)
+    pick: Final = router.async_get_available_deployment
+    seen: Final[list[int]] = []
+
+    async def record_pick(*args, **kwargs):
+        if kwargs.get("model") == "backup":
+            seen.append(get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="backup-a"))
+        return await pick(*args, **kwargs)
+
+    monkeypatch.setattr(router, "async_get_available_deployment", record_pick)
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+
+    assert seen == [0, 1]
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="backup-a") == 2
+
+
+@pytest.mark.asyncio
+async def test_reused_exception_object_still_counts_each_attempt(monkeypatch: pytest.MonkeyPatch):
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=10, num_retries=1)
+    error: Final = litellm.InternalServerError(message="down", model="pool", llm_provider="openai")
+
+    with pytest.raises(litellm.InternalServerError):
+        await router.acompletion(
+            model="pool", messages=_POOL_MESSAGES, mock_response=error, litellm_logging_obj=_proxy_logging_object()
+        )
+
+    assert sum(router.total_calls.values()) == 2
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+
+
+@pytest.mark.asyncio
+async def test_generic_resource_not_found_does_not_count_as_deployment_failure():
+    from types import SimpleNamespace
+
+    router: Final = _pool_router(("pool-a",), allowed_fails=10, num_retries=1)
+    logger: Final = SimpleNamespace(model_call_details={"exception": None})
+    request: Final = {"litellm_logging_obj": logger, "original_generic_function": lambda: None}
+    error: Final = litellm.NotFoundError(message="missing resource", model="pool", llm_provider="openai")
+
+    await router._areport_failed_attempt(error, "pool-a", request)
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 0
+
+    control: Final = litellm.NotFoundError(message="missing model", model="pool", llm_provider="openai")
+    await router._areport_failed_attempt(control, "pool-a", {"litellm_logging_obj": logger})
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1
+
+
+@pytest.mark.asyncio
+async def test_first_precall_rate_limit_is_not_counted_twice(monkeypatch: pytest.MonkeyPatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.litellm_core_utils import litellm_logging
+
+    class PreCallLimit(CustomLogger):
+        async def async_pre_call_check(self, deployment, parent_otel_span):
+            raise litellm.RateLimitError(message="pre-call limit", model="pool", llm_provider="openai")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(litellm_logging, "executor", executor)
+        monkeypatch.setattr(litellm, "callbacks", [PreCallLimit()])
+        router: Final = _pool_router(("pool-a",), allowed_fails=100, num_retries=0)
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="pool", messages=_POOL_MESSAGES, litellm_logging_obj=_proxy_logging_object())
+        await asyncio.sleep(0.05)
+        await asyncio.to_thread(executor.submit(lambda: None).result)
+
+        assert router.cache.get_cache("deployment:pool-a:allowed_fails:RateLimitError") == 1
+        assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 1

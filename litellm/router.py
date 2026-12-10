@@ -169,6 +169,7 @@ from litellm.router_utils.add_retry_fallback_headers import (
     replace_complexity_router_headers,
     response_total_token_count,
 )
+from litellm.router_utils.admission_refusal import is_admission_refusal
 from litellm.router_utils.auto_router_model_naming import (
     AUTO_ROUTER_MODEL_PREFIX,
     STRATEGY_ROUTER_PARAM_FIELDS,
@@ -208,6 +209,10 @@ from litellm.router_utils.cooldown_handlers import (
     _first_present,  # pyright: ignore[reportPrivateUsage] - shared internal helper across router_utils submodules, matching the other cooldown_handlers imports on this line
     async_get_cooldown_deployments,
     async_get_cooldown_deployments_with_debug_info,
+    claim_deployment_failure_count,
+    failed_attempt_call_details,
+    failure_logging_already_completed,
+    failure_logging_skipped_attempt,
     get_cooldown_deployments,
     is_advisor_orchestration_failure,
     is_background_response_cost_poll_not_found,
@@ -219,6 +224,7 @@ from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     AttemptedFallbackTargets,
     attempted_retries_for_request,
+    call_fallbacks,
     carry_over_pre_routing_selection,
     carry_over_routed_deployment,
     check_non_standard_fallback_format,
@@ -233,9 +239,12 @@ from litellm.router_utils.fallback_event_handlers import (
     mid_stream_fallback_snapshot_kwargs,
     mid_stream_retry_kwargs,
     per_request_fallback_controls,
+    pop_request_fallbacks,
     record_disable_fallbacks,
     record_pre_routing_selection,
     record_retry_attempt,
+    reject_non_list_litellm_fallbacks,
+    request_fallbacks,
     routed_deployment_id,
     run_async_fallback,
 )
@@ -334,6 +343,7 @@ from litellm.types.services import ServiceTypes
 from litellm.types.utils import (
     AUTOROUTER_CLASSIFIER_CALL_ORIGIN,
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
+    CallTypes,
     CustomPricingLiteLLMParams,
     GenericBudgetConfigType,
     LiteLLMBatch,
@@ -354,6 +364,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     ModelResponse,
     Rules,
+    async_post_call_failure_deployment_hook,
     function_setup,
     get_llm_provider,
     get_non_default_completion_params,
@@ -682,7 +693,9 @@ def _deployment_num_retries(deployment: "Deployment | None") -> int | None:
 def _request_fallback_list(
     kwargs: Mapping[str, object], key: str, router_default: "list[object] | None"
 ) -> "list[object] | None":  # mutable-ok: should_retry_this_error's own parameter type
-    return cast("list[object] | None", kwargs.get(key, router_default))  # cast-ok: same type as the router attribute
+    fallbacks: Final = kwargs.get(key, router_default)
+    reject_non_list_litellm_fallbacks(fallbacks, kwargs.get("model"), field=key, call_kwargs=kwargs)
+    return cast("list[object] | None", fallbacks)  # cast-ok: checked a list or None above
 
 
 def _request_model_group(kwargs: Mapping[str, object]) -> str | None:
@@ -709,6 +722,17 @@ def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, bu
     if has_generated_content:
         return False
     return is_anthropic_content_delta_chunk(chunk) or buffered_chunk_count >= MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS
+
+
+def _anthropic_stream_committed_by_chunks(chunks: Sequence[bytes]) -> bool:
+    buffered = 0  # rebind-ok: track the buffered chunks while replaying the router's commit rule
+    for chunk in chunks:
+        if _anthropic_stream_forwards_ping_live(chunk, False):
+            continue
+        if _anthropic_stream_commits_now(chunk, False, buffered):
+            return True
+        buffered += 1
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1069,6 +1093,7 @@ class Router:
         self.auto_router_capability_limit = auto_router_capability_limit
         self.fallback_access_check: Final = fallback_access_check
         self.fallback_budget_check: Final = fallback_budget_check
+        self.fallback_target_credentials_allowed: Callable[[], bool] | None = None
         self.debug_level = debug_level
         self.enable_pre_call_checks = enable_pre_call_checks
         self.enable_tag_filtering = enable_tag_filtering
@@ -5666,6 +5691,10 @@ class Router:
         )
 
         source_iterator: Final = response
+        stream_logger: Final = initial_kwargs.get("litellm_logging_obj") or getattr(
+            response, "litellm_logging_obj", None
+        )
+        stream_failure_context: Final = {"active": False, "committed": _anthropic_stream_committed_by_chunks}
 
         async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
             from litellm.exceptions import MidStreamFallbackError
@@ -5693,6 +5722,46 @@ class Router:
                 self._anthropic_messages_stream_can_retry(initial_kwargs)
                 or self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
             )
+
+            async def report_stream_failure(exception: Exception, frame: bytes | None) -> bool:
+                if stream_failure_context.get("reported") is True:
+                    return True
+                deployment_id: Final = routed_deployment_id(initial_kwargs)
+                if deployment_id is None:
+                    return False
+                if frame is not None:
+                    frame_event: Final = parse_anthropic_error_event(frame)
+                    frame_result = self._anthropic_messages_recoverable_frame_error(
+                        frame_event, frame, False, model, initial_kwargs
+                    )
+                    if inspect.isawaitable(frame_result):
+                        frame_result = await frame_result
+                    if frame_result is None:
+                        return False
+                    trigger = frame_result
+                else:
+                    fallback_error: Final = _anthropic_stream_fallback_error_for_raised(exception, model, False)
+                    if fallback_error is None:
+                        return False
+                    trigger = _mid_stream_retry_trigger(fallback_error)
+                ended: Final = stream_failure_context.get("ended")
+                if ended is not None:
+                    setattr(trigger, "_litellm_attempt_end_time", ended)  # noqa: B010  # preserve the provider failure time
+                reported: Final = await self._areport_failed_attempt(
+                    exception=trigger,
+                    deployment_id=deployment_id,
+                    kwargs=initial_kwargs,
+                    failure_hook_call_type=CallTypes.aanthropic_messages.value,
+                )
+                if not reported:
+                    return False
+                stream_failure_context["reported"] = True
+                return True
+
+            stream_failure_context["report"] = report_stream_failure
+            stream_failure_context["active"] = not has_generated_content
+            if stream_logger is not None:
+                setattr(stream_logger, "_router_stream_failure_context", stream_failure_context)  # noqa: B010  # request-local stream state on the logging object
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
             try:
                 async for chunk in source_iterator:
@@ -5701,6 +5770,7 @@ class Router:
                         continue
                     if _anthropic_stream_commits_now(chunk, has_generated_content, len(buffered_lifecycle_chunks)):
                         has_generated_content = True
+                        stream_failure_context["active"] = False
                     # A transport can split one SSE data line across byte chunks, so pre-content
                     # detection parses the accumulated buffer plus the current chunk, never the
                     # chunk alone; the buffer is already capped, which bounds this window too.
@@ -5753,9 +5823,15 @@ class Router:
                     model,
                     initial_kwargs,
                     wrapper,
+                    stream_failure_context,
                 ):
                     yield item
             finally:
+                if (
+                    stream_logger is not None
+                    and getattr(stream_logger, "_router_stream_failure_context", None) is stream_failure_context
+                ):
+                    setattr(stream_logger, "_router_stream_failure_context", None)  # noqa: B010  # clear only this attempt's state
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await aclose_if_supported(source_iterator)
 
@@ -5773,6 +5849,7 @@ class Router:
         model: str,
         initial_kwargs: dict[str, Any],  # mutable-ok: handed to _aanthropic_messages_fallback_attempt, which mutates it
         wrapper: "FallbackAwareAnthropicMessagesStream",
+        stream_failure_context: Mapping[str, object] | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """Turns a source-iterator failure into a fallback attempt or the error reaching the caller."""
         from litellm.exceptions import MidStreamFallbackError
@@ -5792,6 +5869,19 @@ class Router:
         )
         if fallback_error is None:
             raise stream_error
+        trigger: Final = _mid_stream_retry_trigger(fallback_error)
+        if stream_failure_context is not None and stream_failure_context.get("ended") is not None:
+            setattr(trigger, "_litellm_attempt_end_time", stream_failure_context["ended"])  # noqa: B010  # preserve the provider failure time
+        if (stream_failure_context is None or stream_failure_context.get("reported") is not True) and (
+            getattr(trigger, "_litellm_router_frame_error", False)
+            or getattr(trigger, "_litellm_router_stream_failure", False)
+        ):
+            await self._areport_failed_attempt(
+                exception=trigger,
+                deployment_id=routed_deployment_id(initial_kwargs),
+                kwargs=initial_kwargs,
+                failure_hook_call_type=CallTypes.aanthropic_messages.value,
+            )
         outcome: Final = await self._aanthropic_messages_retry_same_group(fallback_error, initial_kwargs)
         match outcome:
             case _AnthropicStreamRetryOpened(response=retried, attempted_retries=attempted, max_retries=budget):
@@ -5901,6 +5991,7 @@ class Router:
         if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
             return None
         frame_error: Final = anthropic_error_frame_exception(error_type, message, status_code, model_group)
+        setattr(frame_error, "_litellm_router_frame_error", True)  # noqa: B010  # distinguish provider frames from refusals
         budget, _ = self._anthropic_messages_retry_budget(frame_error, kwargs)
         if budget > attempted_retries_for_request(kwargs):
             return frame_error
@@ -5930,10 +6021,10 @@ class Router:
                     "content_policy_fallbacks",
                     cast("list[object] | None", self.content_policy_fallbacks),  # cast-ok: untyped router attribute
                 ),
-                regular_fallbacks=_request_fallback_list(
+                regular_fallbacks=request_fallbacks(
                     kwargs,
-                    "fallbacks",
                     cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+                    anthropic_messages_call=True,
                 ),
             )
         except Exception:  # noqa: BLE001  # should_retry_this_error declines by raising the error it was given
@@ -5949,6 +6040,7 @@ class Router:
         budget runs out. Each retry's stream carries its own wrapper with the remaining budget, so a
         retry that drops before content again continues the same count instead of starting over.
         """
+        self._record_tried_deployment_for_failover(initial_kwargs, e)
         model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
         retry_kwargs: Final = mid_stream_retry_kwargs(initial_kwargs)
         healthy_deployments, all_deployments = await self._async_get_healthy_deployments(
@@ -5976,10 +6068,18 @@ class Router:
             verbose_router_logger.debug(
                 "Retrying anthropic_messages stream dropped before content, attempt %s of %s", attempt + 1, budget
             )
+            previously_logged: Final = failure_logging_already_completed(retry_kwargs)
             try:
                 response = await self._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(**retry_kwargs)
             except Exception as retry_error:  # noqa: BLE001  # every failure of a retry before its stream opens is the fallback chain's to judge
+                self._record_tried_deployment_for_failover(retry_kwargs, retry_error)
                 wrapped = _anthropic_stream_fallback_error_for_raised(retry_error, model_group, False)
+                await self._areport_failed_attempt(
+                    exception=retry_error,
+                    deployment_id=getattr(retry_error, "failed_deployment_id", None),
+                    kwargs=retry_kwargs,
+                    previously_logged=previously_logged,
+                )
                 if wrapped is None:
                     return _AnthropicStreamRetriesExhausted(
                         _anthropic_stream_pre_content_error(retry_error, model_group)
@@ -6048,8 +6148,10 @@ class Router:
 
         try:
             model_group: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: model group
-            fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the common_utils list|None param
-                "fallbacks", self.fallbacks
+            fallbacks: Final[list | None] = request_fallbacks(  # mutable-ok: matches the common_utils list|None param
+                initial_kwargs,
+                cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+                anthropic_messages_call=True,
             )
             context_window_fallbacks: Final[list | None] = initial_kwargs.get(  # mutable-ok: matches the param below
                 "context_window_fallbacks", self.context_window_fallbacks
@@ -7567,6 +7669,12 @@ class Router:
         if strategy != "simple-shuffle":
             return None
 
+        # Only a failure the router would retry moves to another deployment (the status rule of
+        # `should_retry_this_error`): a request rejected as sent (400, 404, 422) fails on every deployment.
+        status_code: Final = getattr(exception, "status_code", None)
+        if status_code is not None and not litellm.should_retry(status_code) and status_code not in (401, 403):
+            return None
+
         failed_id: Final[str | None] = getattr(exception, "failed_deployment_id", None)
         if not failed_id:
             return None
@@ -7620,7 +7728,9 @@ class Router:
         }
         try:
             return await run_async_fallback(*args, **failover_kwargs)
-        except (openai.APIError, RouterRateLimitError, RouterRateLimitErrorBasic):
+        except (openai.APIError, RouterRateLimitError, RouterRateLimitErrorBasic) as failover_error:
+            if is_admission_refusal(failover_error):
+                raise
             # Expected model-level failure on the retried deployment. All
             # litellm provider errors derive from openai.APIError; if every
             # remaining deployment in the group is in cooldown the router
@@ -7645,7 +7755,20 @@ class Router:
         """
         Common utilities for async_function_with_fallbacks
         """
-        if verbose_router_logger.isEnabledFor(logging.DEBUG):
+        reject_non_list_litellm_fallbacks(
+            cast(object, context_window_fallbacks),  # cast-ok: public Router kwargs are untyped
+            model_group,
+            field="context_window_fallbacks",
+            call_kwargs=kwargs,
+        )
+        reject_non_list_litellm_fallbacks(
+            cast(object, content_policy_fallbacks),  # cast-ok: public Router kwargs are untyped
+            model_group,
+            field="content_policy_fallbacks",
+            call_kwargs=kwargs,
+        )
+
+        if verbose_router_logger.isEnabledFor(logging.DEBUG) and not is_admission_refusal(e):
             verbose_router_logger.debug("Traceback%s", redact_string(traceback.format_exc()))
         original_exception: Final = e
         fallback_model_group = None
@@ -7658,7 +7781,12 @@ class Router:
         hop_depth: Final = kwargs.get("fallback_depth")
         nested_fallback_hop: Final = isinstance(hop_depth, int) and hop_depth > 0
 
-        if disable_fallbacks is True or original_model_group is None or is_guardrail_intervention(e):
+        if (
+            disable_fallbacks is True
+            or original_model_group is None
+            or is_guardrail_intervention(e)
+            or is_admission_refusal(e)
+        ):
             raise e
 
         input_kwargs: Final = {
@@ -7872,6 +8000,8 @@ class Router:
 
                 return response
         except Exception as new_exception:
+            if is_admission_refusal(new_exception):
+                raise
             parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
             fallback_failure_exception_str = truncate_fallback_error_detail(redact_string(str(new_exception)))
             cooldown_info: Final = await async_get_cooldown_deployments_with_debug_info(
@@ -7931,7 +8061,10 @@ class Router:
         include_fallback_errors: Final = kwargs.get("include_fallback_errors", False) is True
         disable_fallbacks: Final[bool | None] = kwargs.pop("disable_fallbacks", False)
         record_disable_fallbacks(kwargs, disable_fallbacks is True)
-        fallbacks: Final[list | None] = kwargs.get("fallbacks", self.fallbacks)
+        fallbacks: Final[list | None] = call_fallbacks(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
+            self,
+        )
         context_window_fallbacks: list | None = kwargs.get("context_window_fallbacks", self.context_window_fallbacks)
         content_policy_fallbacks: list | None = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
 
@@ -8034,11 +8167,28 @@ class Router:
         )
         return skipped
 
+    def _record_tried_deployment_for_failover(self, kwargs: Mapping[str, object], exception: Exception) -> None:
+        """
+        Add the deployment a failed attempt ran on to the request's `_failover_excluded_ids`, the deployments
+        _maybe_run_weighted_failover leaves out once the retries are spent.
+        """
+        failed_id: Final = getattr(exception, "failed_deployment_id", None)
+        metadata: Final = kwargs.get(get_metadata_variable_name_from_kwargs(kwargs))
+        if not self.enable_weighted_failover or not isinstance(failed_id, str) or not isinstance(metadata, dict):
+            return
+        recorded: Final = metadata.get("_failover_excluded_ids")
+        tried: Final = tuple(recorded) if isinstance(recorded, list) else ()
+        if failed_id not in tried:
+            metadata["_failover_excluded_ids"] = [*tried, failed_id]
+
     @tracer.wrap()
     async def async_function_with_retries(self, *args, **kwargs):
         verbose_router_logger.debug("Inside async function with retries.")
         original_function: Final = kwargs.pop("original_function")
-        fallbacks: Final = kwargs.pop("fallbacks", self.fallbacks)
+        fallbacks: Final = pop_request_fallbacks(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
+            cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+        )
         parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
         context_window_fallbacks: Final = kwargs.pop("context_window_fallbacks", self.context_window_fallbacks)
         content_policy_fallbacks: Final = kwargs.pop("content_policy_fallbacks", self.content_policy_fallbacks)
@@ -8065,6 +8215,7 @@ class Router:
         ## ADD RETRY TRACKING TO METADATA - used for spend logs retry tracking
         _metadata["attempted_retries"] = 0
         _metadata["max_retries"] = num_retries  # Updated after overrides in exception handler
+        first_previously_logged: Final = failure_logging_already_completed(kwargs)
         try:
             self._handle_mock_testing_rate_limit_error(model_group=model_group, kwargs=kwargs)
             # if the function call is successful, no exception will be raised and we'll break out of the loop
@@ -8072,10 +8223,17 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e):
+            if is_guardrail_intervention(e) or is_admission_refusal(e):
                 raise
+            await self._areport_failed_attempt(
+                exception=e,
+                deployment_id=getattr(e, "failed_deployment_id", None) or getattr(e, "retry_skip_deployment_id", None),
+                kwargs=kwargs,
+                previously_logged=first_previously_logged,
+            )
             current_attempt = None
             original_exception = e
+            self._record_tried_deployment_for_failover(kwargs, e)
             deployment_num_retries: Final = getattr(e, "num_retries", None)
 
             if (
@@ -8153,6 +8311,7 @@ class Router:
             await asyncio.sleep(retry_after)
 
             for current_attempt in range(num_retries):
+                retry_previously_logged: Final = failure_logging_already_completed(kwargs)
                 try:
                     # Update retry tracking metadata before each retry attempt
                     _metadata["attempted_retries"] = current_attempt + 1
@@ -8170,10 +8329,20 @@ class Router:
                     return response
 
                 except Exception as e:
+                    if is_admission_refusal(e):
+                        raise
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.
                     original_exception = e
+                    self._record_tried_deployment_for_failover(kwargs, e)
 
+                    await self._areport_failed_attempt(
+                        exception=e,
+                        deployment_id=getattr(e, "failed_deployment_id", None)
+                        or getattr(e, "retry_skip_deployment_id", None),
+                        kwargs=kwargs,
+                        previously_logged=retry_previously_logged,
+                    )
                     ## LOGGING
                     kwargs = self.log_retry(kwargs=kwargs, e=e)
                     remaining_retries = num_retries - current_attempt - 1
@@ -8212,14 +8381,16 @@ class Router:
                     )
                     if skipped_ids:
                         kwargs["_retry_skipped_deployment_ids"] = skipped_ids  # rebind-ok: the next attempt reads it
-                    _timeout = self._time_to_sleep_before_retry(
-                        e=e,
-                        remaining_retries=remaining_retries,
-                        num_retries=num_retries,
-                        healthy_deployments=_healthy_deployments,
-                        all_deployments=_all_deployments,
-                    )
-                    await asyncio.sleep(_timeout)
+                    if remaining_retries > 0:
+                        await asyncio.sleep(
+                            self._time_to_sleep_before_retry(
+                                e=e,
+                                remaining_retries=remaining_retries,
+                                num_retries=num_retries,
+                                healthy_deployments=_healthy_deployments,
+                                all_deployments=_all_deployments,
+                            )
+                        )
 
             if type(original_exception) in litellm.LITELLM_EXCEPTION_TYPES:
                 setattr(original_exception, "max_retries", num_retries)
@@ -8600,6 +8771,66 @@ class Router:
 
         return None
 
+    async def _areport_failed_attempt(
+        self,
+        exception: Exception,
+        deployment_id: str | None,
+        kwargs: Mapping[str, object],
+        failure_hook_call_type: str | None = None,
+        previously_logged: bool = False,
+    ) -> bool:
+        """Report one failed attempt to the per-deployment failure path, which a request whose logging
+        object already reported a failure skips for every attempt after that one.
+
+        ``failure_hook_call_type`` names the call type for the deployment failure hook, for a failure the
+        wrapped provider call never raised and so never reported to it itself: a stream's own error frame
+        arrives after that call returned, and reaches no other failure path.
+        """
+        if deployment_id is None:
+            return False
+        if kwargs.get("original_generic_function") is not None and getattr(exception, "status_code", None) in (
+            404,
+            "404",
+        ):
+            return False
+        if getattr(exception, "_litellm_router_failure_reported", False):
+            if getattr(exception, "_litellm_router_cooldown_evaluated", False) and not getattr(
+                exception, "_litellm_router_failure_counted", False
+            ):
+                try:
+                    self.deployment_callback_on_failure(
+                        failed_attempt_call_details(self, deployment_id, exception, kwargs),
+                        completion_response=None,
+                        start_time=None,
+                        end_time=None,
+                    )
+                except Exception as report_error:  # noqa: BLE001  # preserve the attempt's own error
+                    verbose_router_logger.exception("Could not count a pre-call failure: %s", report_error)
+            return True
+        setattr(exception, "_litellm_router_failure_reported", True)  # noqa: B010  # deduplicate the fallback path
+        if failure_hook_call_type is None and not failure_logging_skipped_attempt(kwargs, exception, previously_logged):
+            return True
+        try:
+            attempt_details: Final = failed_attempt_call_details(self, deployment_id, exception, kwargs)
+            if failure_hook_call_type is not None:
+                await async_post_call_failure_deployment_hook(
+                    request_data=kwargs, exception=exception, call_type=failure_hook_call_type
+                )
+            self.deployment_callback_on_failure(
+                attempt_details,
+                completion_response=None,
+                start_time=None,
+                end_time=None,
+            )
+        except Exception as report_error:  # noqa: BLE001  # the attempt's own failure is what the caller must see
+            verbose_router_logger.exception(
+                "Reporting the failed attempt of deployment %s raised: %s", deployment_id, report_error
+            )
+            setattr(exception, "_litellm_router_failure_reported", False)  # noqa: B010  # allow the logging path to report the failure
+            return False
+        else:
+            return True
+
     def deployment_callback_on_failure(
         self,
         kwargs,  # kwargs to completion
@@ -8619,6 +8850,10 @@ class Router:
         verbose_router_logger.debug("Router: Entering 'deployment_callback_on_failure'")
         try:
             exception: Final = kwargs.get("exception", None)
+            if getattr(exception, "_litellm_router_stream_failure", False) and not kwargs.get(
+                "_litellm_router_direct_failure"
+            ):
+                return False
 
             if is_advisor_orchestration_failure(exception):
                 verbose_router_logger.debug(
@@ -8645,6 +8880,12 @@ class Router:
                     "Router: Exiting 'deployment_callback_on_failure' without cooldown. "
                     "A timeout the caller set caused this 408, not the deployment's health."
                 )
+                return False
+            if (
+                isinstance(_model_info, dict)
+                and _model_info.get("id") is not None
+                and not claim_deployment_failure_count(exception)
+            ):
                 return False
 
             exception_headers: Final = litellm.litellm_core_utils.exception_mapping_utils._get_response_headers(
@@ -8880,7 +9121,11 @@ class Router:
             return self._has_content_policy_fallback(model_group, kwargs)
         if self._has_default_fallbacks():
             return True
-        fallbacks: Final = kwargs.get("fallbacks", self.fallbacks)
+        fallbacks: Final = request_fallbacks(
+            kwargs,
+            cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+            anthropic_messages_call=True,
+        )
         if fallbacks is None:
             return False
         resolved, _ = get_fallback_model_group_for_lookup_groups(
@@ -8928,7 +9173,11 @@ class Router:
         content_policy_fallbacks: Final = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
         if content_policy_fallbacks is not None and self._has_content_policy_fallback(model_group, kwargs):
             return True
-        fallbacks: Final = kwargs.get("fallbacks", self.fallbacks)
+        fallbacks: Final = request_fallbacks(
+            kwargs,
+            cast("list[object] | None", self.fallbacks),  # cast-ok: untyped router attribute
+            anthropic_messages_call=True,
+        )
         if not fallbacks:
             return False
         if check_non_standard_fallback_format(fallbacks=fallbacks):
@@ -9059,25 +9308,9 @@ class Router:
             if isinstance(_callback, CustomLogger):
                 try:
                     await _callback.async_pre_call_check(deployment, parent_otel_span)
-                except litellm.RateLimitError as e:
-                    ## LOG FAILURE EVENT
-                    if logging_obj is not None:
-                        asyncio.create_task(
-                            logging_obj.dispatch_failure_handlers(
-                                exception=e,
-                                traceback_exception=traceback.format_exc(),
-                                prefer_async_handlers=True,
-                            )
-                        )
-                    set_cooldown_deployments(
-                        litellm_router_instance=self,
-                        exception_status=e.status_code,
-                        original_exception=e,
-                        deployment=deployment["model_info"]["id"],
-                        time_to_cooldown=self.cooldown_time,
-                    )
-                    raise e
                 except Exception as e:
+                    if is_admission_refusal(e):
+                        raise
                     ## LOG FAILURE EVENT
                     if logging_obj is not None:
                         asyncio.create_task(
@@ -9087,7 +9320,15 @@ class Router:
                                 prefer_async_handlers=True,
                             )
                         )
-                    raise e
+                    if isinstance(e, litellm.RateLimitError):
+                        set_cooldown_deployments(
+                            litellm_router_instance=self,
+                            exception_status=e.status_code,
+                            original_exception=e,
+                            deployment=deployment["model_info"]["id"],
+                            time_to_cooldown=self.cooldown_time,
+                        )
+                    raise
 
     @contextlib.asynccontextmanager
     async def _deployment_slot(
@@ -13524,6 +13765,10 @@ class Router:
                 )
             return healthy_deployments
 
+        # Paused deployments go first, so they cannot keep the health-check and cooldown safety nets below from
+        # offering the group's other deployments.
+        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
+
         # Health-check-based filtering (before cooldown)
         healthy_deployments = await self._async_filter_health_check_unhealthy_deployments(
             healthy_deployments=healthy_deployments,
@@ -13556,8 +13801,6 @@ class Router:
                 "All deployments in cooldown via health-check routing, bypassing cooldown filter"
             )
             healthy_deployments = _pre_cooldown_deployments
-
-        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
 
         healthy_deployments = await self.async_callback_filter_deployments(
             model=model,
@@ -14750,6 +14993,9 @@ class Router:
 
         parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(request_kwargs)
 
+        # Paused deployments go first: see async_get_healthy_deployments.
+        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
+
         # Health-check-based filtering (before cooldown)
         healthy_deployments = self._filter_health_check_unhealthy_deployments(
             healthy_deployments=healthy_deployments,
@@ -14769,8 +15015,6 @@ class Router:
                 "All deployments in cooldown via health-check routing, bypassing cooldown filter"
             )
             healthy_deployments = _pre_cooldown_deployments
-
-        healthy_deployments = self._filter_blocked_deployments(healthy_deployments)
 
         # filter pre-call checks
         if self.enable_pre_call_checks and (messages is not None or input is not None):
@@ -14941,8 +15185,10 @@ class Router:
             if "id" in deployment.get("model_info", {})
         )
 
-        # 4. Apply health-check and cooldown filtering
+        # 4. Apply pause, health-check and cooldown filtering. Paused deployments go first: see
+        # async_get_healthy_deployments.
         parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(request_kwargs)
+        pass_through_deployments = self._filter_blocked_deployments(pass_through_deployments)
         pass_through_deployments = self._filter_health_check_unhealthy_deployments(
             healthy_deployments=pass_through_deployments,
             parent_otel_span=parent_otel_span,
@@ -14954,7 +15200,6 @@ class Router:
             healthy_deployments=pass_through_deployments,
             cooldown_deployments=cooldown_deployments,
         )
-        pass_through_deployments = self._filter_blocked_deployments(pass_through_deployments)
 
         # 5. Apply pre-call checks (if enabled)
         if self.enable_pre_call_checks and (messages is not None or input is not None):

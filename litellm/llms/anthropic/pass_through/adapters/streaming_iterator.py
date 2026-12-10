@@ -20,6 +20,7 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.exceptions import MidStreamFallbackError
+from litellm.litellm_core_utils.core_helpers import report_router_stream_failure
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.anthropic import (
@@ -1051,6 +1052,10 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             verbose_logger.exception("Anthropic Adapter - mid-stream error: %s", e)
             logging_obj: Final = self.litellm_logging_obj
             provider_error: Final = _provider_error(e)
+            context: Final = getattr(logging_obj, "_router_stream_failure_context", None)
+            frame: Final = _mid_stream_error_sse_event(e) if isinstance(context, dict) and context.get("active") else None
+            if logging_obj is not None and frame is not None:
+                await report_router_stream_failure(logging_obj, provider_error, frame=frame)
             if logging_obj is not None and logging_obj.on_detached_stream_failure is not None:
                 if provider_error is e:
                     raise
@@ -1067,7 +1072,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
                         "Anthropic Adapter - failure handler raised while reporting a mid-stream error: %s",
                         failure_handler_error,
                     )
-            yield _mid_stream_error_sse_event(e)
+            yield frame if frame is not None else _mid_stream_error_sse_event(e)
 
     def _increment_content_block_index(self):
         self.current_content_block_index += 1
@@ -1251,6 +1256,10 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
     @property
     def model(self) -> str:
         return self._anthropic_wrapper.model
+
+    @property
+    def litellm_logging_obj(self) -> object:
+        return self._anthropic_wrapper.litellm_logging_obj
 
     async def __anext__(self) -> bytes:
         return await self._byte_stream.__anext__()
