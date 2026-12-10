@@ -2,9 +2,11 @@ import asyncio
 import importlib
 import random
 import time
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 import litellm
@@ -12,6 +14,8 @@ from litellm import Router
 from litellm._internal_context import current_service_target
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.constants import DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.router_utils.cooldown_handlers import (
@@ -39,6 +43,7 @@ from litellm.types.router import (
     AllowedFailsPolicy,
     DeploymentTypedDict,
     LiteLLMParamsTypedDict,
+    RouterRateLimitError,
 )
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -2463,3 +2468,306 @@ async def test_router_fallbacks_with_cooldowns_and_dynamic_credentials():
     await asyncio.sleep(1)
     cooled_down = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
     assert len(cooled_down) == 1 and cooled_down[0] in {"123", "456"}
+
+
+def _pair_of_deployments(model: str, **model_info: object) -> list[DeploymentTypedDict]:
+    return [
+        {
+            "model_name": model,
+            "litellm_params": {"model": model, "api_key": "fake", "weight": weight, "use_in_pass_through": True},
+            "model_info": {"id": deployment_id, **model_info},
+        }
+        for deployment_id, weight in (("dep-1", 1), ("dep-2", 0))
+    ]
+
+
+_Offers = tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+
+
+async def _offers(router: Router, model: str) -> _Offers:
+    """The async, sync and pass-through picks, then the async and sync healthy lists the retry paths read."""
+    async_pick: Final = await router.async_get_available_deployment(model=model, request_kwargs={})
+    sync_pick: Final = router.get_available_deployment(model=model)
+    pass_through_pick: Final = router.get_available_deployment_for_pass_through(model=model)
+    async_healthy, _ = await router._async_get_healthy_deployments(model=model, parent_otel_span=None)  # pyright: ignore[reportPrivateUsage]  # the retry paths' read under test
+    sync_healthy, _ = router._get_healthy_deployments(model=model, parent_otel_span=None)  # pyright: ignore[reportPrivateUsage]  # the retry paths' read under test
+    return (
+        async_pick["model_info"]["id"],
+        sync_pick["model_info"]["id"],
+        pass_through_pick["model_info"]["id"],
+        tuple(sorted(deployment["model_info"]["id"] for deployment in async_healthy)),
+        tuple(sorted(deployment["model_info"]["id"] for deployment in sync_healthy)),
+    )
+
+
+_OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1: Final = (
+    ("dep-1", "dep-1", "dep-1", ("dep-1", "dep-2"), ("dep-1", "dep-2")),
+    ("dep-2", "dep-2", "dep-2", ("dep-2",), ("dep-2",)),
+)
+
+
+async def _offers_for_claude_b_then_claude_a(router: Router) -> tuple[_Offers, _Offers]:
+    """dep-1 wins every pick it is offered (weight 1 against 0), so each pick names whether dep-1 is cooling."""
+    await asyncio.sleep(1)
+    return await _offers(router, "anthropic/claude-b"), await _offers(router, "anthropic/claude-a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (
+        litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+        litellm.NotFoundError(message="no such model", llm_provider="anthropic", model="claude-a"),
+        litellm.AuthenticationError(message="bad key", llm_provider="anthropic", model="claude-a"),
+    ),
+)
+@pytest.mark.parametrize("caller_metadata", ({}, {"litellm_metadata": {"trace_note": "from the caller"}}))
+async def test_a_wildcard_deployment_cools_only_the_model_that_failed(
+    failure: Exception, caller_metadata: dict[str, dict[str, str]]
+):
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    with pytest.raises(type(failure)):
+        await router.acompletion(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=failure,
+            **caller_metadata,
+        )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+async def _call_dep_1(router: Router, model: str, outcome: str | Exception, times: int) -> None:
+    for _ in range(times):
+        try:
+            await router.acompletion(model=model, messages=[{"role": "user", "content": "hi"}], mock_response=outcome)
+        except litellm.InternalServerError:
+            pass
+    await asyncio.sleep(1)
+
+
+def _server_error() -> litellm.InternalServerError:
+    return litellm.InternalServerError(message="overloaded", llm_provider="anthropic", model="claude")
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_models_failure_rate_counts_its_own_calls_alone():
+    """Five failures of claude-a cool it at dep-1 although claude-b succeeded there twelve times."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1(router, "anthropic/claude-b", "served", times=12)
+    await _call_dep_1(router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_model_is_not_cooled_by_the_failures_of_another_model():
+    """claude-b's one failure at dep-1 cools nothing although claude-a failed there five times before it."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1(router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS)
+    await _call_dep_1(router, "anthropic/claude-b", _server_error(), times=1)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+_OFFERS_WITH_NOTHING_COOLING: Final = (("dep-1", "dep-1", "dep-1", ("dep-1", "dep-2"), ("dep-1", "dep-2")),) * 2
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_models_failure_rate_counts_its_own_successes():
+    """Five failures of claude-a after twelve of its successes stay under the failure rate that cools it."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1(router, "anthropic/claude-a", "served", times=12)
+    await _call_dep_1(router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_deployments_allowed_fails_are_counted_per_model():
+    """One 429 each for claude-a and claude-b stays within a deployment policy that allows one 429."""
+    router: Final = Router(
+        model_list=_pair_of_deployments("anthropic/*", allowed_fails_policy={"RateLimitErrorAllowedFails": 1}),
+        num_retries=0,
+    )
+    for model in ("anthropic/claude-a", "anthropic/claude-b"):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model=model, messages=[{"role": "user", "content": "hi"}], mock_response="litellm.RateLimitError"
+            )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_model", ("anthropic/*", "anthropic/claude-a"))
+async def test_every_deployment_cooling_for_a_model_reports_the_providers_retry_after(configured_model: str):
+    router: Final = Router(model_list=_pair_of_deployments(configured_model), num_retries=0, cooldown_time=5)
+    for _ in ("dep-1", "dep-2"):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model="anthropic/claude-a",
+                messages=[{"role": "user", "content": "hi"}],
+                mock_response=litellm.RateLimitError(
+                    message="limit",
+                    llm_provider="anthropic",
+                    model="claude-a",
+                    response=httpx.Response(429, headers={"retry-after": "120"}),
+                ),
+            )
+        await asyncio.sleep(1)
+
+    with pytest.raises(RouterRateLimitError) as sync_refusal:
+        router.get_available_deployment(model="anthropic/claude-a")
+    with pytest.raises(RouterRateLimitError) as async_refusal:
+        await router.async_get_available_deployment(model="anthropic/claude-a", request_kwargs={})
+
+    assert [
+        (refusal.value.cooldown_time, sorted(refusal.value.cooldown_list), refusal.value.all_deployments_in_cooldown)
+        for refusal in (sync_refusal, async_refusal)
+    ] == [(120.0, ["dep-1", "dep-2"], True)] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_fallback_attempts_cooldown_covers_its_failed_model_alone():
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+    failure: Final = litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a")
+    failure.failed_deployment_id = "dep-1"
+    failure.failed_deployment_model = "anthropic/claude-a"
+
+    _trigger_cooldown_for_failed_deployment(litellm_router=router, kwargs={}, exception=failure)
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_named_deployment_still_cools_for_its_whole_group():
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/claude-a"), num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.acompletion(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="litellm.RateLimitError",
+        )
+    await asyncio.sleep(1)
+
+    pick: Final = await router.async_get_available_deployment(model="anthropic/claude-a", request_kwargs={})
+    assert (pick["model_info"]["id"], await async_get_cooldown_deployments(router, None)) == ("dep-2", ["dep-1"])
+
+
+def _router_falling_back_to_claude_a() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": "openai/gpt-x", "api_key": "fake"},
+                "model_info": {"id": "prim-1"},
+            },
+            *_pair_of_deployments("anthropic/*"),
+        ],
+        num_retries=0,
+        fallbacks=[{"primary": ["anthropic/claude-a"]}],
+    )
+
+
+async def _fall_back_to_claude_a(router: Router, mock_response: str) -> None:
+    """Both attempts share one Logging object, as the proxy's do, so the fallback attempt logs no failure."""
+    messages: Final = [{"role": "user", "content": "hi"}]
+    await router.acompletion(
+        model="primary",
+        messages=messages,
+        mock_response=mock_response,
+        litellm_logging_obj=Logging(
+            model="primary",
+            messages=messages,
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime.now(),
+            litellm_call_id="call-1",
+            function_id="call-1",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_wildcard_fallback_attempt_cools_its_model_alone():
+    router: Final = _router_falling_back_to_claude_a()
+
+    with pytest.raises(litellm.RateLimitError):
+        await _fall_back_to_claude_a(router, "litellm.RateLimitError")
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_wildcard_fallback_attempt_counts_toward_its_models_failure_rate():
+    """Four failures of claude-a at dep-1 and a fifth on a fallback attempt reach the failure rate that cools it."""
+    router: Final = _router_falling_back_to_claude_a()
+
+    await _call_dep_1(
+        router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS - 1
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await _fall_back_to_claude_a(router, "litellm.InternalServerError")
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_deployments_router_wide_allowed_fails_are_counted_per_model():
+    router: Final = Router(
+        model_list=_pair_of_deployments("anthropic/*"),
+        num_retries=0,
+        allowed_fails_policy=AllowedFailsPolicy(RateLimitErrorAllowedFails=1),
+    )
+    for model in ("anthropic/claude-a", "anthropic/claude-b"):
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(
+                model=model, messages=[{"role": "user", "content": "hi"}], mock_response="litellm.RateLimitError"
+            )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+async def _call_dep_1_with_completion(router: Router, model: str, outcome: str | Exception, times: int) -> None:
+    for _ in range(times):
+        try:
+            router.completion(model=model, messages=[{"role": "user", "content": "hi"}], mock_response=outcome)
+        except litellm.InternalServerError:
+            pass
+    await asyncio.sleep(1)
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_models_failure_rate_counts_its_own_sync_successes():
+    """Twelve successes of claude-a keep its five failures under the failure rate that cools it."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    await _call_dep_1_with_completion(router, "anthropic/claude-a", "served", times=12)
+    await _call_dep_1_with_completion(
+        router, "anthropic/claude-a", _server_error(), times=DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
+    )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_WITH_NOTHING_COOLING
+
+
+@pytest.mark.asyncio
+async def test_a_callers_metadata_cannot_name_the_model_a_wildcard_deployment_cools():
+    """An /v1/messages call takes the router's stamp from `litellm_metadata`, leaving `metadata` the caller's."""
+    router: Final = Router(model_list=_pair_of_deployments("anthropic/*"), num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.aanthropic_messages(
+            model="anthropic/claude-a",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            mock_response="litellm.RateLimitError",
+            metadata={"deployment": "anthropic/claude-victim"},
+        )
+
+    assert await _offers_for_claude_b_then_claude_a(router) == _OFFERS_AFTER_CLAUDE_A_FAILS_ON_DEP_1
