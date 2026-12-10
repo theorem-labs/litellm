@@ -32,6 +32,7 @@ from itertools import chain
 from types import MappingProxyType, UnionType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Final,
     Literal,
@@ -69,6 +70,7 @@ from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     DEFAULT_SLACK_ALERTING_THRESHOLD,
+    GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
     LITELLM_EMBEDDING_PROVIDERS_SUPPORTING_INPUT_ARRAY_OF_TOKENS,
     LITELLM_SETTINGS_SAFE_DB_OVERRIDES,
@@ -85,6 +87,7 @@ from litellm.litellm_core_utils.bug_report import (
 from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, LoggingWorker
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.token_counter import offload_token_count
@@ -173,11 +176,16 @@ from litellm.router_utils.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
-from litellm.router_utils.common_utils import resolve_model_group_alias
+from litellm.router_utils.common_utils import (
+    provider_for_generic_call,
+    resolve_model_group_alias,
+    without_router_only_kwargs,
+)
 from litellm.router_utils.routing_groups import parse_routing_groups
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
+    CallTypes,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -188,7 +196,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     pricing_override_fields,
 )
-from litellm.utils import cost_map_omits_token_price, load_credentials_from_list
+from litellm.utils import async_pre_call_deployment_hook, cost_map_omits_token_price, load_credentials_from_list
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -197,6 +205,7 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.integrations.opentelemetry import OpenTelemetry
+    from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded
     from litellm.proxy.health_check_utils.shared_health_check_manager import SharedHealthCheckManager
 
     Span = _Span | Any
@@ -310,6 +319,8 @@ from litellm.constants import (
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
     GLOBAL_PROXY_SPEND_CACHE_KEY,
+    LAST_GOOD_ENTRY_TTL_SECONDS,
+    LAST_GOOD_TOMBSTONE_TTL_SECONDS,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -380,7 +391,10 @@ from litellm.proxy.auth.auth_utils import (
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.fallback_budget import router_fallback_budget_check
-from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
+from litellm.proxy.auth.fallback_model_access import (
+    fallback_target_credentials_allowed,
+    router_fallback_access_check,
+)
 from litellm.proxy.auth.handle_jwt import JWTHandler
 from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_REMEDY, LicenseCheck
 from litellm.proxy.auth.login_throttle import (
@@ -405,8 +419,14 @@ from litellm.proxy.auth.model_checks import (
     get_key_models,
     get_mcp_server_ids,
     get_team_models,
+    run_provider_discovery,
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
+from litellm.proxy.auth.request_routing import (
+    REQUEST_ROUTING_REGISTRY,
+    load_request_routing_hooks,
+    require_routing_context,
+)
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     _fetch_global_spend_with_event_coordination,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     fetch_global_spend_with_event_coordination,
@@ -428,6 +448,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     is_azure_model_router_request,
     log_llm_api_exception,
     open_sse_before_first_byte,
+    proxy_exception_from_route_error,
     request_litellm_call_id,
     resolve_litellm_call_id,
     should_return_raw_model_name,
@@ -472,10 +493,12 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     resolve_inference_model,
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.listing_context import ListingCallbacks, ListingContext, ListingSurface, listing_shape
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     ClaudeCodeRoutingNames,
+    ModelIdConvertor,
     TeamModelNameTranslator,
     alias_listing_entries,
     alias_target,
@@ -489,8 +512,11 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    attribute_of,
     headers_with_litellm_call_id,
     litellm_call_id_headers,
+    openai_error_param,
+    route_failure_proxy_exception,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.periodic_reload_schedule import (
@@ -519,6 +545,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_time,
 )
 from litellm.proxy.common_utils.user_api_key_cache import (
+    LAST_GOOD_LATE_STORE_MARGIN_SECONDS,
     UserApiKeyCache,
     end_user_cache_key,
     get_management_object_ttl,
@@ -526,6 +553,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     model_access_group_spend_counter_key,
     project_cache_key,
     project_spend_counter_key,
+    serves_last_good_entries,
     tag_cache_key,
 )
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
@@ -631,7 +659,15 @@ from litellm.proxy.list_api.common import (
     problem_response,
     request_validation_problem,
 )
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+from litellm.proxy.litellm_pre_call_utils import (
+    TOKEN_COUNT_HOOK_MARKER_KEY,
+    LiteLLMProxyRequestSetup,
+    TokenCountHookMarker,
+    TokenCountRouting,
+    add_litellm_data_to_request,
+    count_call_type,
+    token_count_routing,
+)
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
 )
@@ -772,6 +808,7 @@ from litellm.proxy.spend_tracking.spend_event_producer import (
     SpendEventProducer,
     build_spend_event_producer,
 )
+from litellm.types.proxy.request_routing import RequestRoutingHooks
 
 try:
     from litellm.proxy.enterprise_billing.billing_metrics import (
@@ -787,6 +824,7 @@ except ImportError:
     build_billing_metrics_recorder = None
     shutdown_billing_metrics_recorder = None
 from fastapi.exception_handlers import http_exception_handler
+from starlette.convertors import register_url_convertor
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.websockets import WebSocketState
 
@@ -837,7 +875,7 @@ from litellm.proxy.response_api_endpoints.endpoints import router as response_ro
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
-from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from litellm.proxy.shutdown.graceful_shutdown_manager import DrainingFastAPI, GracefulShutdownManager
 from litellm.proxy.shutdown.scheduled_jobs import (
     AwaitableAsyncIOExecutor,
     pause_scheduled_jobs,
@@ -919,12 +957,14 @@ from litellm.proxy.video_endpoints.endpoints import router as video_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.router import (
     AssistantsTypedDict,
     Deployment,
     LiteLLM_Params,
     ModelGroupInfo,
 )
+from litellm.router_strategy.tag_based_routing import TagRoutingObservation, tag_routing_observation_scope
 from litellm.scheduler import FlowItem, Scheduler
 from litellm.secret_managers.aws_secret_manager import load_aws_kms
 from litellm.secret_managers.google_kms import load_google_kms
@@ -967,6 +1007,7 @@ from litellm.types.realtime import RealtimeQueryParams
 from litellm.types.router import (
     ClassifierPlugin,
     DeploymentTypedDict,
+    RouterErrors,
     RouterGeneralSettings,
     RoutingGroup,
     RoutingPlugin,
@@ -1168,6 +1209,7 @@ def cleanup_router_config_variables():
     user_custom_key_update = None
     user_custom_key_policy = None
     TEAM_METADATA_VALIDATOR_REGISTRY.set(None)
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks())
     TEAM_METADATA_SCHEMA_REGISTRY.set(())
     user_custom_sso = None
     user_custom_ui_sso_sign_in_handler = None
@@ -1204,6 +1246,48 @@ async def _flush_spend_logs_queue_on_shutdown() -> None:
         )
     except Exception as e:  # noqa: BLE001  # shutdown must continue even if the drain fails
         verbose_proxy_logger.exception("Error flushing spend logs queue on shutdown: %s", e)
+
+
+async def _flush_spend_on_shutdown() -> None:
+    from litellm.proxy.utils import update_daily_tag_spend
+
+    await flush_spend_counters_on_shutdown()
+    if prisma_client is not None:
+        await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+    await _flush_spend_logs_queue_on_shutdown()
+
+
+async def _flush_spend_around_logging_drain_on_shutdown(
+    flush_spend: Callable[[], Awaitable[None]] = _flush_spend_on_shutdown,
+    *,
+    worker: LoggingWorker = GLOBAL_LOGGING_WORKER,
+    clock: Callable[[], float] = time.monotonic,
+    drain_tasks: Callable[[float], Awaitable[None]] = drain_logging_tasks,
+) -> None:
+    await flush_spend()
+    remaining: Final = GracefulShutdownManager.remaining(clock=clock)
+    callback_timeout: Final = max(0.0, remaining - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS)
+    verbose_proxy_logger.info(
+        "Draining success callbacks before the final spend flush remaining_s=%.3f callback_timeout_s=%.3f",
+        remaining,
+        callback_timeout,
+    )
+
+    async def drain_callbacks() -> None:
+        await drain_tasks(callback_timeout)
+        await worker.flush()
+
+    try:
+        await asyncio.wait_for(drain_callbacks(), timeout=callback_timeout)
+    except asyncio.TimeoutError:
+        verbose_proxy_logger.warning(
+            "Success callback shutdown budget exhausted with %d unfinished callbacks; accounting may be incomplete",
+            worker.pending_count,
+        )
+    finally:
+        await worker.stop(discard_pending=True, timeout=GracefulShutdownManager.remaining(2.0, clock=clock))
+    await drain_tasks(GracefulShutdownManager.remaining(5.0, clock=clock))
+    await flush_spend()
 
 
 async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = None) -> None:
@@ -1823,9 +1907,7 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
                 except Exception as e:
                     verbose_proxy_logger.error("Error stopping in-flight scheduled jobs: %s", e)
 
-            await flush_spend_counters_on_shutdown()
-
-            await _flush_spend_logs_queue_on_shutdown()
+            await _flush_spend_around_logging_drain_on_shutdown()
 
             await proxy_config.stop_config_sync_subscriber()
 
@@ -1920,7 +2002,7 @@ def ensure_unique_openapi_operation_ids(
     return openapi_schema
 
 
-app = FastAPI(
+app = DrainingFastAPI(
     docs_url=get_docs_url(),
     redoc_url=get_redoc_url(),
     openapi_url=get_openapi_url(),
@@ -2643,11 +2725,6 @@ app.add_middleware(
 )
 
 app.add_middleware(PrometheusAuthMiddleware)
-# Added before InFlightRequestsMiddleware so it nests *inside* it: Starlette
-# makes the last-added middleware outermost. The billable count is recorded
-# after the inner app returns, so if this sat outside the in-flight tracker a
-# request could be counted as drained while its record() had not yet run, and
-# proxy_shutdown_event could flush and stop the exporter underneath it.
 app.add_middleware(
     BillableRequestMetricsMiddleware,
     # Factory, not an instance: the recorder is resolved on the first request so
@@ -4432,16 +4509,8 @@ async def update_cache(
     local_object_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k != global_proxy_spend_key)
     shared_scalar_updates: Final = tuple((k, v) for k, v in values_to_update_in_cache if k == global_proxy_spend_key)
 
-    if local_object_updates:
-        with service_target(AUTH_OBJECTS_TARGET):
-            asyncio.create_task(
-                user_api_key_cache.async_set_cache_pipeline(
-                    cache_list=list(local_object_updates),
-                    ttl=get_management_object_ttl(user_api_key_cache),
-                    litellm_parent_otel_span=parent_otel_span,
-                    local_only=True,
-                )
-            )
+    for key, value in local_object_updates:
+        user_api_key_cache.in_memory_cache.replace_if_unchanged(key, expected=cached_values[key], value=value)
     if shared_scalar_updates:
         with service_target(SPEND_COUNTERS_TARGET):
             asyncio.create_task(
@@ -5198,6 +5267,55 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
     litellm_config_cache.redis_cache = redis_cache
 
 
+# SET EXAT, by which a last good auth entry's Redis copy ends at its deadline, came in Redis 6.2
+_LAST_GOOD_MIN_REDIS_VERSION: Final = (6, 2)
+_REDIS_VERSION_MAJOR_MINOR: Final = re.compile(r"(\d+)\.(\d+)")
+
+
+def _redis_major_minor(version: str) -> tuple[int, int]:
+    """``(7, 2)`` for ``7.2.4``, ``7.2`` or ``7.2.4-rc1``; raises ``ValueError`` when ``version`` does not start with
+    major.minor."""
+    parsed: Final = _REDIS_VERSION_MAJOR_MINOR.match(version)
+    if parsed is None:
+        raise ValueError(f"redis_version {version!r} does not start with major.minor")
+    return int(parsed.group(1)), int(parsed.group(2))
+
+
+async def _last_good_redis_version_ok(cache: UserApiKeyCache) -> bool:
+    """
+    False, with an error naming both versions, when the auth cache's Redis is older than 6.2: a last good entry's Redis
+    copy ends at its deadline by SET EXAT, which an older server rejects, so the caller turns
+    ``serve_last_good_entries`` off. Reads nothing, and is True, when the setting is off or the auth cache has no Redis.
+
+    A version that cannot be read is True, with a warning, since keeping the setting on is safe: a store against a
+    server that rejects EXAT fails, keeps nothing in Redis or in memory, and logs a warning.
+    """
+    redis: Final = cache.redis_cache
+    if not serves_last_good_entries(cache) or redis is None:
+        return True
+    try:
+        version: Final = await redis.async_server_version()
+        found: Final = _redis_major_minor(version)
+    except Exception as e:  # noqa: BLE001  # an unread version must not stop start-up; a failed EXAT SET keeps nothing
+        verbose_proxy_logger.warning(
+            "general_settings.serve_last_good_auth_entries stays on, but the Redis version could not be read from "
+            "INFO (%s): last good auth entries need Redis %s.%s or later for SET EXAT, and on an older Redis each "
+            "store fails with a warning and keeps nothing",
+            e,
+            *_LAST_GOOD_MIN_REDIS_VERSION,
+        )
+        return True
+    if found >= _LAST_GOOD_MIN_REDIS_VERSION:
+        return True
+    verbose_proxy_logger.error(
+        "general_settings.serve_last_good_auth_entries is turned off: Redis %s does not support SET EXAT, which "
+        "last good auth entries need to end at their deadline; it needs Redis %s.%s or later",
+        version,
+        *_LAST_GOOD_MIN_REDIS_VERSION,
+    )
+    return False
+
+
 def resolve_routing_plugins(
     plugin_paths: list,
     config_file_path: str | None,
@@ -5394,10 +5512,10 @@ def resolve_classifier_plugin(
     return resolved
 
 
-def _swap_in_model_cost_map(new_model_cost_map: dict) -> int:
+def _swap_in_model_cost_map(reloaded: "ModelCostMapReloaded") -> int:
     from litellm.litellm_core_utils.get_model_cost_map import adopt_model_cost_map
 
-    return adopt_model_cost_map(new_model_cost_map)
+    return adopt_model_cost_map(reloaded)
 
 
 def _websearch_handler_params(stored: Mapping[str, object]) -> dict[str, object]:
@@ -6969,6 +7087,60 @@ class ProxyConfig:
                     default_redis_ttl=ttl,
                 )
 
+            ### LAST GOOD AUTH ENTRIES (served while the database is unreachable) ###
+            user_api_key_cache.serve_last_good_entries = ConfigGeneralSettings.model_validate(
+                MappingProxyType(
+                    {"serve_last_good_auth_entries": typed_general_settings.get("serve_last_good_auth_entries", False)}
+                )
+            ).serve_last_good_auth_entries
+            # An entry that expires as it is written keeps nothing; one shorter than the auth cache lapses between reads
+            if user_api_key_cache.serve_last_good_entries and LAST_GOOD_ENTRY_TTL_SECONDS <= 0:
+                verbose_proxy_logger.error(
+                    "general_settings.serve_last_good_auth_entries is turned off: LAST_GOOD_ENTRY_TTL_SECONDS=%s, the "
+                    "seconds a last good auth entry may be served after the database read that produced it, must be "
+                    "above 0",
+                    LAST_GOOD_ENTRY_TTL_SECONDS,
+                )
+                user_api_key_cache.serve_last_good_entries = False
+            # A store must complete within the tombstone time less the margin of its read, or it keeps nothing at all
+            if (
+                user_api_key_cache.serve_last_good_entries
+                and LAST_GOOD_TOMBSTONE_TTL_SECONDS <= LAST_GOOD_LATE_STORE_MARGIN_SECONDS
+            ):
+                verbose_proxy_logger.error(
+                    "general_settings.serve_last_good_auth_entries is turned off: LAST_GOOD_TOMBSTONE_TTL_SECONDS=%s "
+                    "must be above LAST_GOOD_LATE_STORE_MARGIN_SECONDS=%s, or every last good auth entry is refused",
+                    LAST_GOOD_TOMBSTONE_TTL_SECONDS,
+                    LAST_GOOD_LATE_STORE_MARGIN_SECONDS,
+                )
+                user_api_key_cache.serve_last_good_entries = False
+            # A last good entry's Redis copy ends at its deadline by SET EXAT, which Redis before 6.2 rejects
+            if not await _last_good_redis_version_ok(user_api_key_cache):
+                user_api_key_cache.serve_last_good_entries = False
+            cached_object_ttl: Final = get_management_object_ttl(user_api_key_cache)
+            if user_api_key_cache.serve_last_good_entries and LAST_GOOD_ENTRY_TTL_SECONDS < cached_object_ttl:
+                verbose_proxy_logger.warning(
+                    "general_settings.serve_last_good_auth_entries: LAST_GOOD_ENTRY_TTL_SECONDS=%s is below "
+                    "user_api_key_cache_ttl=%s, so callers in steady use lose their last good entry between database "
+                    "reads and a database outage then refuses them; set it above user_api_key_cache_ttl plus the "
+                    "longest outage to ride out",
+                    LAST_GOOD_ENTRY_TTL_SECONDS,
+                    cached_object_ttl,
+                )
+            verbose_proxy_logger.info(
+                "general_settings.serve_last_good_auth_entries=%s: the last good team and key entries are %s",
+                user_api_key_cache.serve_last_good_entries,
+                "served while the database is unreachable"
+                if user_api_key_cache.serve_last_good_entries
+                else "not kept, so a database outage refuses every caller whose cached entry has expired",
+            )
+            if user_api_key_cache.serve_last_good_entries and user_api_key_cache.redis_cache is None:
+                verbose_proxy_logger.warning(
+                    "general_settings.serve_last_good_auth_entries is on but the auth cache has no Redis "
+                    "(litellm_settings.enable_redis_auth_cache): each worker keeps its own last good entries, and a "
+                    "delete or block on one worker does not drop the copies another worker holds"
+                )
+
             ### USER API KEY CACHE MAX SIZE (in-memory tier shared by keys, teams, users, end users, ...) ###
             if "user_api_key_cache_max_size" in general_settings:
                 user_api_key_cache.update_in_memory_max_size(
@@ -7031,6 +7203,9 @@ class ProxyConfig:
             warn_once_if_custom_auth_skips_common_checks(
                 custom_auth_configured=custom_auth is not None,
                 run_common_checks=bool(general_settings.get("custom_auth_run_common_checks", False)),
+            )
+            REQUEST_ROUTING_REGISTRY.set(
+                load_request_routing_hooks(general_settings.get("request_routing"), config_file_path)
             )
 
             log_once_if_budget_reservation_disabled(
@@ -7259,6 +7434,9 @@ class ProxyConfig:
             fallback_access_check=router_fallback_access_check,
             fallback_budget_check=router_fallback_budget_check,
             auto_router_capability_limit=_license_check.auto_router_capability_limit,
+        )
+        router.fallback_target_credentials_allowed = (  # rebind-ok: config router_settings must not set this predicate
+            fallback_target_credentials_allowed
         )
 
         if redis_usage_cache is not None and router.cache.redis_cache is None:
@@ -7755,6 +7933,7 @@ class ProxyConfig:
                         fallback_budget_check=router_fallback_budget_check,
                         auto_router_capability_limit=_license_check.auto_router_capability_limit,
                     )
+                    llm_router.fallback_target_credentials_allowed = fallback_target_credentials_allowed
                     verbose_proxy_logger.debug("updated llm_router: %s", llm_router)
             else:
                 verbose_proxy_logger.debug("len new_models: %s", len(models_list))
@@ -8903,7 +9082,7 @@ class ProxyConfig:
                 )
                 return
 
-            models_count = _swap_in_model_cost_map(reload_result.model_cost_map)
+            models_count = _swap_in_model_cost_map(reload_result)
             self.model_cost_map_loaded_at = current_time
             await record_reload_run(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time)
             # Adopted last, so neither a failed fetch nor a failed status write is recorded
@@ -9618,11 +9797,8 @@ async def async_assistants_data_generator(response, user_api_key_dict: UserAPIKe
             # Including it in the SSE response leaks internal details to clients.
             error_msg: Final = str(e)
 
-        proxy_exception: Final = ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
-            code=getattr(e, "status_code", 500),
+        proxy_exception: Final = route_failure_proxy_exception(
+            e, str(attribute_of(e, "message", error_msg)), status.HTTP_500_INTERNAL_SERVER_ERROR
         )
         error_returned: Final = json.dumps({"error": proxy_exception.to_dict()})
         yield f"data: {error_returned}\n\n"
@@ -10354,11 +10530,8 @@ async def async_data_generator(
             # Including it in the SSE response leaks internal details to clients.
             error_msg = str(e)
 
-        proxy_exception: Final = ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
-            code=getattr(e, "status_code", 500),
+        proxy_exception: Final = route_failure_proxy_exception(
+            e, str(attribute_of(e, "message", error_msg)), status.HTTP_500_INTERNAL_SERVER_ERROR
         )
         error_returned: Final = json.dumps({"error": proxy_exception.to_dict()})
         stream_completed = True
@@ -10595,6 +10768,11 @@ class ProxyStartupEvent:
             coordination_redis_cache,
             enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
         )
+        # load_config checked the Redis the auth cache had then; a Redis attached to it only now needs the same check
+        if user_api_key_cache.redis_cache is coordination_redis_cache and not await _last_good_redis_version_ok(
+            user_api_key_cache
+        ):
+            user_api_key_cache.serve_last_good_entries = False
         if llm_router is not None and llm_router.cache.redis_cache is None:
             llm_router.update_redis_cache(cache=coordination_redis_cache)
         verbose_proxy_logger.info(
@@ -11836,16 +12014,31 @@ class ProxyStartupEvent:
 
 
 #### API ENDPOINTS ####
+def _listing_callbacks(
+    user_api_key_dict: UserAPIKeyAuth, surface: ListingSurface, request: Request | None
+) -> ListingCallbacks:
+    capabilities: Final = ProxyLogging.callback_capabilities()
+    if capabilities.context_listing_callbacks:
+        require_routing_context(user_api_key_dict)
+    return ListingCallbacks(
+        ListingContext(user_api_key_dict, surface, listing_shape(request)),
+        capabilities.listing_callbacks,
+        capabilities.listing_filters,
+    )
+
+
 async def _names_hidden_by_listing_callbacks(
-    user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
+    listing_callbacks: ListingCallbacks, model_names: Sequence[str]
 ) -> frozenset[str]:
-    hidden: Final = await proxy_logging_obj.hidden_by_listing_callbacks(user_api_key_dict, model_names)
+    hidden: Final = await listing_callbacks.hidden(model_names)
     if not hidden or llm_router is None:
         return hidden
     aliases: Final = llm_router.model_group_alias
-    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, general_settings_view(), listing_callbacks
+    )
     return hidden | frozenset(
-        alias
+        internal_to_public.get(alias, alias)
         for alias in aliases
         if (target := resolve_model_group_alias(aliases, alias)) is not None
         and internal_to_public.get(target, target) in hidden
@@ -11853,21 +12046,69 @@ async def _names_hidden_by_listing_callbacks(
 
 
 async def _entries_kept_by_listing_callbacks(
-    entries: Sequence[tuple[str, str]], user_api_key_dict: UserAPIKeyAuth
+    entries: Sequence[tuple[str, str]], listing_callbacks: ListingCallbacks
 ) -> tuple[tuple[str, str], ...]:
     hidden: Final = await _names_hidden_by_listing_callbacks(
-        user_api_key_dict, tuple(response_id for response_id, _ in entries)
+        listing_callbacks, tuple(response_id for response_id, _ in entries)
     )
     if not hidden:
         return tuple(entries)
     return tuple(entry for entry in entries if entry[0] not in hidden)
 
 
-async def _deployment_hidden_by_listing_callbacks(deployment: Deployment, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    listed_name: Final = _translate_model_name_for_response(deployment.model_dump(exclude_none=True)).get("model_name")
-    if not isinstance(listed_name, str):
+def _listing_row_name(row: Mapping[str, object], names: Mapping[str, str], *, legacy_team_names: bool) -> str | None:
+    name: Final = row.get("model_name")
+    if not isinstance(name, str):
+        return None
+    if name in names:
+        return names[name]
+    if not legacy_team_names:
+        return name
+    info: Final = row.get("model_info")
+    if not isinstance(info, Mapping):
+        return name
+    team_info: Final = cast(Mapping[str, object], info)  # cast-ok: only known string keys are read
+    return _team_deployment_public_name(name, team_info.get("team_id"), team_info.get("team_public_model_name"))
+
+
+async def _rows_kept_by_listing_callbacks(
+    rows: Sequence[Mapping[str, object]], listing_callbacks: ListingCallbacks
+) -> tuple[Mapping[str, object], ...]:
+    if not listing_callbacks.filters:
+        return tuple(rows)
+    settings: Final = general_settings_view()
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, settings, listing_callbacks
+    )
+    legacy_team_names: Final = not TeamModelNameTranslator.public_team_names_enabled(settings)
+    named_rows: Final = tuple(
+        (row, _listing_row_name(row, internal_to_public, legacy_team_names=legacy_team_names)) for row in rows
+    )
+    listed_names: Final = tuple(dict.fromkeys(name for _, name in named_rows if name is not None))
+    hidden: Final = await _names_hidden_by_listing_callbacks(listing_callbacks, listed_names)
+    return tuple(row for row, name in named_rows if name not in hidden)
+
+
+async def _deployment_hidden_by_listing_callbacks(deployment: Deployment, listing_callbacks: ListingCallbacks) -> bool:
+    if not listing_callbacks.filters:
         return False
-    return listed_name in await _names_hidden_by_listing_callbacks(user_api_key_dict, (listed_name,))
+    listed_name: Final = deployment.model_name
+    settings: Final = general_settings_view()
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, settings, listing_callbacks
+    )
+    legacy_name: Final = (
+        listed_name
+        if TeamModelNameTranslator.public_team_names_enabled(settings)
+        else _team_deployment_public_name(
+            listed_name, deployment.model_info.team_id, deployment.model_info.team_public_model_name
+        )
+    )
+    name: Final = internal_to_public.get(listed_name, legacy_name)
+    return name in await _names_hidden_by_listing_callbacks(listing_callbacks, (name,))
+
+
+register_url_convertor("model_id", ModelIdConvertor())
 
 
 @router.get("/v1/models", dependencies=[Depends(user_api_key_auth)], tags=["model management"])
@@ -11935,9 +12176,8 @@ async def model_list(
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
     http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
-    wants_anthropic_format: Final = (
-        http_request is not None and http_request.headers.get("anthropic-version") is not None
-    )
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "public_list", http_request)
+    wants_anthropic_format: Final = listing_callbacks.context.shape == "anthropic"
     client_headers: Final[Mapping[str, str]] = http_request.headers if http_request is not None else _EMPTY_HEADERS
     view_router_settings: Final = (
         await proxy_config.get_hierarchical_router_settings(user_api_key_dict, prisma_client, proxy_logging_obj)
@@ -12005,7 +12245,8 @@ async def model_list(
         # Get complete model list including wildcard routes if requested
         from litellm.proxy.auth.model_checks import get_complete_model_list
 
-        all_models = get_complete_model_list(
+        all_models = await run_provider_discovery(
+            get_complete_model_list,
             key_models=[],
             team_models=[],
             proxy_model_list=proxy_model_list,
@@ -12029,7 +12270,8 @@ async def model_list(
         # public name is what the client sees as the model id.
         model_data = []
         admin_entries: Final = await _entries_kept_by_listing_callbacks(
-            TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
+            TeamModelNameTranslator.listing_entries(all_models, llm_router, settings, listing_callbacks),
+            listing_callbacks,
         )
         for response_id, lookup_id in admin_entries:
             model_info = create_model_info_response(
@@ -12038,9 +12280,9 @@ async def model_list(
                 include_metadata=include_metadata or False,
                 fallback_type=fallback_type,
                 llm_router=llm_router,
+                listing_callbacks=listing_callbacks,
             )
-            model_info["id"] = response_id
-            model_data.append(model_info)
+            model_data.append({**model_info, "id": response_id})
 
         admin_listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
         if client_version is not None:
@@ -12093,11 +12335,14 @@ async def model_list(
     # The internal routing key drives the metadata/fallback lookup, while the
     # public name is what the client sees as the model id.
     model_data = []
+    translated_entries: Final = TeamModelNameTranslator.listing_entries(
+        all_models, llm_router, settings, listing_callbacks
+    )
+    removed_ids: Final = await _names_hidden_by_listing_callbacks(
+        listing_callbacks, tuple(response_id for response_id, _ in translated_entries)
+    )
     entries: Final = alias_listing_entries(
-        await _entries_kept_by_listing_callbacks(
-            TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
-        ),
-        caller_aliases,
+        tuple(entry for entry in translated_entries if entry[0] not in removed_ids), caller_aliases, removed_ids
     )
     for response_id, lookup_id in entries:
         model_info = create_model_info_response(
@@ -12106,9 +12351,9 @@ async def model_list(
             include_metadata=include_metadata or False,
             fallback_type=fallback_type,
             llm_router=llm_router,
+            listing_callbacks=listing_callbacks,
         )
-        model_info["id"] = response_id
-        model_data.append(model_info)
+        model_data.append({**model_info, "id": response_id})
 
     listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
     if client_version is not None:
@@ -12134,13 +12379,17 @@ async def model_list(
     )
 
 
+def _model_read_not_found(model_id: str) -> HTTPException:
+    return HTTPException(status_code=404, detail=f"Model '{model_id}' not found in router configuration")
+
+
 @router.get(
-    "/v1/models/{model_id}",
+    "/v1/models/{model_id:model_id}",
     dependencies=[Depends(user_api_key_auth)],
     tags=["model management"],
 )
 @router.get(
-    "/models/{model_id}",
+    "/models/{model_id:model_id}",
     dependencies=[Depends(user_api_key_auth)],
     tags=["model management"],
 )
@@ -12149,6 +12398,7 @@ async def model_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     team_id: str | None = None,
     healthy_only: bool | None = False,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Retrieve information about a specific model accessible to your API key.
@@ -12167,11 +12417,7 @@ async def model_info(
 
     settings: Final = cast(dict[str, object], general_settings)  # any-ok: legacy settings
 
-    from litellm.proxy.utils import (
-        create_model_info_response,
-        get_available_models_for_user,
-        validate_model_access,
-    )
+    from litellm.proxy.utils import create_model_info_response, get_available_models_for_user
 
     all_models = await get_available_models_for_user(
         user_api_key_dict=user_api_key_dict,
@@ -12197,16 +12443,21 @@ async def model_info(
         llm_router=llm_router,
     )
     hidden_names: Final = blocked_names | unhealthy_names
-    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, settings)
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "public_list", request)
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, settings, listing_callbacks
+    )
     callback_hidden_names: Final = await _names_hidden_by_listing_callbacks(
-        user_api_key_dict,
+        listing_callbacks,
         tuple(
             response_id
             for response_id, _ in TeamModelNameTranslator.listing_entries(
-                tuple(m for m in all_models if m not in hidden_names), llm_router, settings
+                tuple(m for m in all_models if m not in hidden_names), llm_router, settings, listing_callbacks
             )
         ),
     )
+    if model_id in callback_hidden_names:
+        raise _model_read_not_found(model_id)
     if hidden_names or callback_hidden_names:
         all_models = [
             m for m in all_models if m not in hidden_names and internal_to_public.get(m, m) not in callback_hidden_names
@@ -12215,38 +12466,49 @@ async def model_info(
         all_models, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
     )
 
+    visible_lookup: Final = dict(
+        TeamModelNameTranslator.listing_entries(
+            tuple(name for name in all_models if name not in undiscoverable_names),
+            llm_router,
+            settings,
+            listing_callbacks,
+        )
+    )
     aliased_model_id: Final = alias_target(
         model_id,
         caller_alias_maps(
             user_api_key_dict.aliases, user_api_key_dict.team_model_aliases, user_api_key_dict.team_id, team_id
         ),
-        frozenset(
-            response_id
-            for response_id, _ in TeamModelNameTranslator.listing_entries(
-                tuple(m for m in all_models if m not in undiscoverable_names), llm_router, settings
-            )
-        ),
+        visible_lookup,
     )
-    resolved_model_id: Final = TeamModelNameTranslator.resolve_public_name(
-        model_id=aliased_model_id or model_id,
+    requested_id: Final = aliased_model_id or model_id
+    resolved_model_id: Final = visible_lookup.get(requested_id) or TeamModelNameTranslator.resolve_public_name(
+        model_id=requested_id,
         available_models=all_models,
         llm_router=llm_router,
         general_settings=settings,
+        listing_callbacks=listing_callbacks,
     )
 
-    # Validate that the requested model is accessible
-    validate_model_access(model_id=resolved_model_id, available_models=all_models)
+    if resolved_model_id not in all_models:
+        raise _model_read_not_found(model_id)
+    # Alias selection has already identified the row. Rewriting its key here could check another model.
+    caller_for_grants: Final = (
+        user_api_key_dict.model_copy(update={"aliases": None}) if user_api_key_dict.aliases else user_api_key_dict
+    )
+    await can_key_call_resolved_model(
+        model=resolved_model_id, llm_model_list=llm_model_list, valid_token=caller_for_grants, llm_router=llm_router
+    )
 
     # Get provider information from the router deployment
     if llm_router is None:
         raise HTTPException(status_code=500, detail="Router not initialized")
 
-    deployment: Final = llm_router.get_deployment_by_model_group_name(resolved_model_id)
+    deployment: Final = listing_callbacks.deployment(
+        resolved_model_id, llm_router, llm_router.get_deployment_by_model_group_name(resolved_model_id)
+    )
     if deployment is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model '{model_id}' not found in router configuration",
-        )
+        raise _model_read_not_found(model_id)
 
     # Use the actual litellm model from the deployment to get provider info
     _, provider, _, _ = litellm.get_llm_provider(model=deployment.litellm_params.model)
@@ -12257,6 +12519,7 @@ async def model_info(
         include_metadata=False,
         fallback_type=None,
         llm_router=llm_router,
+        listing_callbacks=listing_callbacks,
     )
     response_id: Final = model_id if aliased_model_id else internal_to_public.get(resolved_model_id, model_id)
     return {**response, "id": response_id}
@@ -12613,14 +12876,12 @@ async def completion(
         log_llm_api_exception(e, litellm_call_id)
         if isinstance(e, ProxyException):
             raise with_litellm_call_id(e, litellm_call_id)
-        error_msg: Final = f"{e}"
-        raise ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
             openai_code=getattr(e, "code", None),
-            code=getattr(e, "status_code", 500),
         )
 
 
@@ -12841,22 +13102,18 @@ async def moderations(
         if isinstance(e, ProxyException):
             raise with_litellm_call_id(e, litellm_call_id)
         if isinstance(e, HTTPException):
-            raise ProxyException(
-                message=getattr(e, "message", str(e)),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
+            raise route_failure_proxy_exception(
+                e,
+                str(attribute_of(e, "message", e)),
+                status.HTTP_400_BAD_REQUEST,
                 headers=litellm_call_id_headers(litellm_call_id),
-                code=getattr(e, "status_code", status.HTTP_400_BAD_REQUEST),
             )
-        else:
-            error_msg: Final = f"{e}"
-            raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
-                headers=litellm_call_id_headers(litellm_call_id),
-                code=getattr(e, "status_code", 500),
-            )
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=litellm_call_id_headers(litellm_call_id),
+        )
 
 
 async def _audio_speech_chunk_generator(
@@ -12994,13 +13251,12 @@ async def audio_speech(
                 detail=e.detail,
                 headers=headers_with_litellm_call_id(e.headers, litellm_call_id),
             )
-        raise ProxyException(
-            message=getattr(e, "message", f"{e}"),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
             openai_code=getattr(e, "code", None),
-            code=getattr(e, "status_code", 500),
         )
 
 
@@ -13136,23 +13392,19 @@ async def audio_transcriptions(
         )
         log_llm_api_exception(e, litellm_call_id)
         if isinstance(e, HTTPException):
-            raise ProxyException(
-                message=getattr(e, "message", str(e.detail)),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
+            raise route_failure_proxy_exception(
+                e,
+                str(attribute_of(e, "message", e.detail)),
+                status.HTTP_400_BAD_REQUEST,
                 headers=litellm_call_id_headers(litellm_call_id),
-                code=getattr(e, "status_code", status.HTTP_400_BAD_REQUEST),
             )
-        else:
-            error_msg: Final = f"{e}"
-            raise ProxyException(
-                message=getattr(e, "message", error_msg),
-                type=getattr(e, "type", "None"),
-                param=getattr(e, "param", "None"),
-                headers=litellm_call_id_headers(litellm_call_id),
-                openai_code=getattr(e, "code", None),
-                code=getattr(e, "status_code", 500),
-            )
+        raise route_failure_proxy_exception(
+            e,
+            str(attribute_of(e, "message", e)),
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=litellm_call_id_headers(litellm_call_id),
+            openai_code=getattr(e, "code", None),
+        )
 
 
 ######################################################################
@@ -14277,6 +14529,7 @@ async def _try_provider_token_count(
             status_code=result.status_code or 500,
             message=result.error_message or "Token counting failed",
             rejected_before_provider_call=result.rejected_before_provider_call,
+            retry_after=result.retry_after,
         )
     return result
 
@@ -14595,13 +14848,33 @@ def _system_message(system: object) -> ChatCompletionSystemMessage | None:
     return message
 
 
+_COUNT_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+async def _token_counter_routing(
+    http_request: Request, user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> TokenCountRouting | None:
+    try:
+        body: Final = _COUNT_REQUEST_FIELDS.validate_python(await read_request_body(request=http_request))
+    except ValidationError:
+        return None
+    model: Final = body.get("model")
+    return await token_count_routing(
+        http_request, body, user_api_key_dict, model=model if isinstance(model, str) else None
+    )
+
+
 @router.post(
     "/utils/token_counter",
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountResponse,
 )
-async def token_counter(request: TokenCountRequest, call_endpoint: bool = False):
+async def token_counter(
+    request: TokenCountRequest,
+    call_endpoint: bool = False,
+    routing: Annotated[TokenCountRouting | None, Depends(_token_counter_routing)] = None,
+):
     """
     Args:
         request: TokenCountRequest
@@ -14610,7 +14883,104 @@ async def token_counter(request: TokenCountRequest, call_endpoint: bool = False)
     Returns:
         TokenCountResponse
     """
-    return await count_request_tokens(request=request, call_endpoint=call_endpoint)
+    return await count_request_tokens(request=request, call_endpoint=call_endpoint, routing=routing)
+
+
+_GENERIC_ROUTER_CALL_TYPES: Final = frozenset(
+    {CallTypes.anthropic_messages, CallTypes.aresponses, CallTypes.agenerate_content}
+)
+
+
+async def _run_count_deployment_hooks(
+    router: Router,
+    deployment: Mapping[str, Any],
+    model_group: str,
+    request: TokenCountRequest,
+    routing: TokenCountRouting,
+    call_endpoint: bool,
+) -> None:
+    """The deployment hooks a model call runs on the deployment the router chose for it (the `client` wrapper awaits
+    async_pre_call_deployment_hook before its provider call), run on the count's deployment with the kwargs the router
+    builds for that deployment, so a hook's refusal answers the count as it answers the model call. The call type is
+    the model call's the count stands in for, which on /utils/token_counter is the call the deployment's mode serves.
+    TOKEN_COUNT_HOOK_MARKER_KEY carries a TokenCountHookMarker, which a JSON body cannot produce, so a hook that tests
+    its type knows a count from a model call, and its call_endpoint says whether the count asks the provider's count
+    endpoint"""
+    generic: Final = routing.call_type in _GENERIC_ROUTER_CALL_TYPES
+    metadata_variable_name: Final = "litellm_metadata" if generic else "metadata"
+    kwargs: Final[dict[str, Any]] = {  # mutable-ok: the router's kwargs steps write into this dict
+        **{key: value for key, value in (routing.request_kwargs or {}).items() if key != "metadata"},
+        metadata_variable_name: dict(routing.caller_metadata),
+        **request.model_dump(include={"messages", "tools", "system", "contents"}, exclude_none=True),
+        **({"specific_deployment": routing.specific_deployment} if routing.specific_deployment is not None else {}),
+    }
+    router._update_kwargs_before_fallbacks(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the router's own model-group step, shared rather than copied; it types kwargs as a bare dict
+        model=model_group, kwargs=kwargs, metadata_variable_name=metadata_variable_name
+    )
+    router._update_kwargs_with_deployment(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the router's own step for a chosen deployment, shared rather than copied; it types kwargs as a bare dict
+        deployment=dict(deployment), kwargs=kwargs, function_name="generic_api_call" if generic else None
+    )
+    litellm_params: Final = dict(deployment.get("litellm_params", {}))
+    provider: Final = provider_for_generic_call(litellm_params) if generic else None
+    hook_kwargs: Final = without_router_only_kwargs(
+        {
+            **litellm_params,
+            **({"custom_llm_provider": provider} if provider is not None else {}),
+            **kwargs,
+            "model": litellm_params.get("model"),
+            TOKEN_COUNT_HOOK_MARKER_KEY: TokenCountHookMarker(call_endpoint=call_endpoint),
+        }
+    )
+    try:
+        await async_pre_call_deployment_hook(hook_kwargs, count_call_type(routing.call_type, deployment).value)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise proxy_exception_from_route_error(error) from error
+
+
+def _pick_found_nothing_available(error: Exception, answer: ProxyException) -> bool:
+    """Whether the pick failed only because nothing was available: anything answered 429 (a cooldown's
+    RouterRateLimitError, a rate limit, a drained group's refusal), or a model the router has no deployment for, which
+    the router's own BadRequestError names as having no healthy deployments. Only then does an unrouted count count
+    locally; a refusal or any unexpected failure answers it as it answers the model call"""
+    unknown_model: Final = isinstance(error, litellm.BadRequestError) and (
+        RouterErrors.no_healthy_deployments.value in str(error)
+    )
+    return answer.code == "429" or unknown_model
+
+
+async def _count_deployment(
+    router: Router | None, model_group: str, routing: TokenCountRouting | None
+) -> dict[str, Any] | None:
+    if router is None:
+        return None
+    request_kwargs: Final = dict(routing.request_kwargs or {}) if routing is not None else {}
+    explicit_route: Final = routing is not None and routing.routed_by_request
+    observation: Final = (
+        TagRoutingObservation()
+        if routing is not None and not explicit_route and routing.caller_metadata.get("user_agent")
+        else None
+    )
+    try:
+        with tag_routing_observation_scope(observation):
+            return await router.async_get_available_deployment(
+                model=model_group,
+                request_kwargs=request_kwargs,
+                specific_deployment=routing.specific_deployment if routing is not None else None,
+            )
+    except Exception as error:
+        answer: Final = proxy_exception_from_route_error(error)
+        if (
+            explicit_route
+            or (observation is not None and observation.user_agent_matched)
+            or not _pick_found_nothing_available(error, answer)
+        ):
+            raise answer from error
+        verbose_proxy_logger.exception(
+            "litellm.proxy.proxy_server.token_counter(): Exception occured while getting deployment"
+        )
+        return None
 
 
 async def count_request_tokens(
@@ -14618,6 +14988,7 @@ async def count_request_tokens(
     call_endpoint: bool = False,
     messages_format: TokenCountMessagesFormat = "openai",
     output_format: JsonValue = None,
+    routing: TokenCountRouting | None = None,
 ) -> TokenCountResponse:
     prompt: Final = request.prompt
     messages: Final = request.messages
@@ -14631,20 +15002,12 @@ async def count_request_tokens(
     if prompt is None and messages is None and contents is None:
         raise HTTPException(status_code=400, detail="prompt or messages or contents must be provided")
 
-    deployment: dict[str, Any] | None = None
+    model_group: Final = (routing.model if routing is not None else None) or request.model
+    deployment: Final = await _count_deployment(llm_router, model_group, routing)
     litellm_model_name = None
     model_info: ModelMapInfo | None = None
-    if llm_router is not None:
-        # get 1 deployment corresponding to the model
-        try:
-            deployment = await llm_router.async_get_available_deployment(
-                model=request.model,
-                request_kwargs={},
-            )
-        except Exception:
-            verbose_proxy_logger.exception(
-                "litellm.proxy.proxy_server.token_counter(): Exception occured while getting deployment"
-            )
+    if deployment is not None and llm_router is not None and routing is not None:
+        await _run_count_deployment_hooks(llm_router, deployment, model_group, request, routing, call_endpoint)
     if deployment is not None:
         litellm_model_name = deployment.get("litellm_params", {}).get("model")
         model_info = deployment.get("model_info", {})
@@ -14654,14 +15017,14 @@ async def count_request_tokens(
             litellm_model_name = litellm_model_name.split("/", 1)[1]
 
     model_to_use: str = (
-        litellm_model_name if isinstance(litellm_model_name, str) and litellm_model_name else request.model
+        litellm_model_name if isinstance(litellm_model_name, str) and litellm_model_name else model_group
     )
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
-        deployment or _model_group_deployment(llm_router, request.model) or {}
+        deployment or _model_group_deployment(llm_router, model_group) or {}
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
-        default=await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model)),
+        default=await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, model_group)),
         deployment_region=partial(_deployment_aws_region, deployment_view),
     )
 
@@ -16045,6 +16408,7 @@ async def model_info_v2(
         False,
         description="Only return wildcard deployments, i.e. those whose `model_name` contains `*`",
     ),
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Paginated model metadata for proxy deployments (pricing, provider, team access).
@@ -16116,7 +16480,7 @@ async def model_info_v2(
 
     # If modelId is provided, search for the specific model
     if modelId is not None:
-        all_models, search_total_count = await _find_model_by_id(
+        all_models, _ = await _find_model_by_id(
             model_id=modelId,
             search=search,
             llm_router=llm_router,
@@ -16135,7 +16499,7 @@ async def model_info_v2(
             all_models = [m for m in all_models if _deployment_matches_allowed_model_names(m, frozenset((model,)))]
 
         # Apply search filter if provided
-        all_models, search_total_count = await _apply_search_filter_to_models(
+        all_models, _ = await _apply_search_filter_to_models(
             all_models=all_models,
             search=search or "",
             prisma_client=prisma_client,
@@ -16181,13 +16545,6 @@ async def model_info_v2(
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
         )
-        # Update search_total_count after teamId filter is applied
-        search_total_count = len(all_models)
-
-    # If modelId was provided, update search_total_count after filters are applied
-    # to ensure pagination reflects the final filtered result (0 or 1)
-    if modelId is not None:
-        search_total_count = len(all_models)
 
     # Apply sorting before pagination
     if sortBy:
@@ -16210,28 +16567,29 @@ async def model_info_v2(
         append_agents_to_model_info,
     )
 
-    all_models = await append_agents_to_model_info(
-        models=all_models,
-        user_api_key_dict=user_api_key_dict,
+    untranslated: Final = cast(  # cast-ok: agent rows and deployments are mappings
+        list[dict[str, object]],
+        await append_agents_to_model_info(models=all_models, user_api_key_dict=user_api_key_dict),
+    )
+    filtered: Final = tuple(
+        row
+        for row in untranslated
+        if _matches_model_info_filters(row, exclude_auto_routers, access_group, wildcard_only)
+    )
+    capabilities: Final = ProxyLogging.callback_capabilities()
+    visible_models: Final = (
+        await _rows_kept_by_listing_callbacks(
+            filtered, _listing_callbacks(user_api_key_dict, "deployment_info", request)
+        )
+        if capabilities.context_listing_callbacks
+        else filtered
     )
 
-    # `is True` because direct-call tests bypass FastAPI, so the Query default arrives as a
-    # truthy sentinel object rather than False.
-    all_models = [
-        m for m in all_models if _matches_model_info_filters(m, exclude_auto_routers, access_group, wildcard_only)
-    ]
-
-    # Update total count to include agents
-    search_total_count = len(all_models)
-
-    # Translate `model_name` to the public name for team-scoped rows.
-    all_models = [_translate_model_name_for_response(m) for m in all_models]
-
     return _paginate_models_response(
-        all_models=all_models,
+        all_models=tuple(_translate_model_name_for_response(row) for row in visible_models),
         page=page,
         size=size,
-        total_count=search_total_count,
+        total_count=len(visible_models),
         search=search,
     )
 
@@ -16254,7 +16612,7 @@ async def model_streaming_metrics(
         raise ProxyException(
             message=CommonProxyErrors.db_not_connected_error.value,
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
@@ -16388,7 +16746,7 @@ async def model_metrics(
         raise ProxyException(
             message="Prisma Client is not initialized",
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
     startTime = startTime or datetime.now() - timedelta(days=DAYS_IN_A_MONTH)
@@ -16503,7 +16861,7 @@ async def model_metrics_slow_responses(
         raise ProxyException(
             message="Prisma Client is not initialized",
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
     if api_key is None or api_key == "undefined":
@@ -16592,7 +16950,7 @@ async def model_metrics_exceptions(
         raise ProxyException(
             message="Prisma Client is not initialized",
             type="internal_error",
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
@@ -16717,7 +17075,19 @@ def _filter_v1_model_info_deployments(
     return [model for model in all_models if _deployment_matches_allowed_model_names(model, allowed_model_names)]
 
 
-def _translate_model_name_for_response(model: dict) -> dict:
+def _team_deployment_public_name(name: str, team_id: object, public_name: object) -> str:
+    if (
+        isinstance(team_id, str)
+        and team_id
+        and isinstance(public_name, str)
+        and public_name
+        and name.startswith(f"model_name_{team_id}_")
+    ):
+        return public_name
+    return name
+
+
+def _translate_model_name_for_response(model: Mapping[str, object]) -> Mapping[str, object]:
     """For team-scoped DB rows, replace `model_name` with the public name
     in `model_info.team_public_model_name` before returning. The DB column
     and the in-memory router index keep the internal mangled name
@@ -16729,23 +17099,22 @@ def _translate_model_name_for_response(model: dict) -> dict:
     non-rename save round-trips the internal name back -- corrupting
     `team_public_model_name` and the team ACL (see issue #28382).
     """
-    if not isinstance(model, dict):
+    model_info: Final = model.get("model_info")
+    if not isinstance(model_info, Mapping):
         return model
-    model_info: Final = model.get("model_info") or {}
-    if not isinstance(model_info, dict):
+    info: Final = cast(Mapping[str, object], model_info)  # cast-ok: only known string keys are read
+    current: Final = model.get("model_name")
+    if not isinstance(current, str):
         return model
-    team_public: Final = model_info.get("team_public_model_name")
-    team_id: Final = model_info.get("team_id")
-    if not team_public or not team_id:
-        return model
-    current: Final = model.get("model_name") or ""
-    if not current.startswith(f"model_name_{team_id}_"):
-        return model
-    return {**model, "model_name": team_public}
+    public: Final = _team_deployment_public_name(current, info.get("team_id"), info.get("team_public_model_name"))
+    return model if public == current else {**model, "model_name": public}
 
 
 def _get_proxy_model_info(model: dict) -> dict:
-    return _translate_model_name_for_response(_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router))
+    return cast(  # cast-ok: enrichment and translation return a deployment dict
+        dict[str, object],
+        _translate_model_name_for_response(_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router)),
+    )
 
 
 def _model_info_json_response(data: Sequence[Mapping[str, object]] | Mapping[str, object]) -> Response:
@@ -16777,6 +17146,7 @@ async def model_info_v1(
         description="Filter models by team ID. Returns models with direct_access=True or teamId in access_via_team_ids",
     ),
     healthy_only: bool | None = False,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Provides more info about each model in /models, including config.yaml descriptions (except api key and api base)
@@ -16831,6 +17201,7 @@ async def model_info_v1(
         include_team_models = False
     if not isinstance(teamId, str):
         teamId = None
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "deployment_info", request)
 
     if user_model is not None:
         # user is trying to get specific model from litellm router
@@ -16877,7 +17248,7 @@ async def model_info_v1(
     if litellm_model_id is not None:
         # user is trying to get specific model from litellm router
         deployment_info: Final = llm_router.get_deployment(model_id=litellm_model_id)
-        if deployment_info is None or await _deployment_hidden_by_listing_callbacks(deployment_info, user_api_key_dict):
+        if deployment_info is None or await _deployment_hidden_by_listing_callbacks(deployment_info, listing_callbacks):
             raise HTTPException(
                 status_code=400,
                 detail={"error": f"Model id = {litellm_model_id} not found on litellm proxy"},
@@ -16911,9 +17282,10 @@ async def model_info_v1(
     alias_models: Final = copy.deepcopy(llm_router.get_model_list_from_model_alias())
     all_models.extend(alias_models)
 
-    all_models = expand_wildcard_deployments_for_model_info(all_models)
+    all_models = await run_provider_discovery(expand_wildcard_deployments_for_model_info, all_models)
 
-    allowed_model_names: Final = _get_v1_model_info_allowed_model_names(
+    allowed_model_names: Final = await run_provider_discovery(
+        _get_v1_model_info_allowed_model_names,
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
     )
@@ -16947,10 +17319,7 @@ async def model_info_v1(
     if include_team_models:
         all_models = _filter_models_to_user_accessible(all_models)
 
-    all_models = [
-        _translate_model_name_for_response(_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router))
-        for model in all_models
-    ]
+    all_models = [_enrich_model_info_with_litellm_data(model=model, llm_router=llm_router) for model in all_models]
 
     if teamId is not None and teamId.strip():
         all_models = await _filter_models_by_team_id(
@@ -16970,16 +17339,10 @@ async def model_info_v1(
         (model for model in all_models if model.get("model_name") not in hidden_names),
         user_api_key_dict,
     )
-    listed_names: Final = tuple(
-        dict.fromkeys(name for model in servable_rows if isinstance(name := model.get("model_name"), str))
-    )
-    callback_hidden_names: Final = await _names_hidden_by_listing_callbacks(user_api_key_dict, listed_names)
-    visible_models: Final = tuple(
-        model for model in servable_rows if model.get("model_name") not in callback_hidden_names
-    )
+    visible_models: Final = await _rows_kept_by_listing_callbacks(servable_rows, listing_callbacks)
 
     verbose_proxy_logger.debug("all_models: %s", visible_models)
-    return _model_info_json_response(visible_models)
+    return _model_info_json_response(tuple(_translate_model_name_for_response(row) for row in visible_models))
 
 
 @router.get(
@@ -17069,6 +17432,7 @@ _get_model_group_info: Final = get_model_group_info
 async def model_group_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model_group: str | None = None,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
 ):
     """
     Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
@@ -17234,7 +17598,8 @@ async def model_group_info(
         LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
     )
     all_models_str: Final = (
-        get_complete_model_list(
+        await run_provider_discovery(
+            get_complete_model_list,
             key_models=(),
             team_models=(),
             proxy_model_list=llm_router.get_model_names(),
@@ -17274,12 +17639,17 @@ async def model_group_info(
         ),
         user_api_key_dict=user_api_key_dict,
     )
-    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+    listing_callbacks: Final = _listing_callbacks(user_api_key_dict, "deployment_info", request)
+    if not listing_callbacks.filters:
+        return {"data": model_groups}
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(
+        llm_router, general_settings_view(), listing_callbacks
+    )
     public_group_names: Final = tuple(
         internal_to_public.get(group.model_group, group.model_group) for group in model_groups
     )
     callback_hidden_names: Final = await _names_hidden_by_listing_callbacks(
-        user_api_key_dict, tuple(dict.fromkeys(public_group_names))
+        listing_callbacks, tuple(dict.fromkeys(public_group_names))
     )
 
     return {
@@ -17763,7 +18133,7 @@ async def login_v2(request: Request):
             raise ProxyException(
                 message=getattr(e, "detail", str(e)),
                 type=ProxyErrorTypes.auth_error,
-                param=getattr(e, "param", "None"),
+                param=openai_error_param(e),
                 code=getattr(e, "status_code", status.HTTP_500_INTERNAL_SERVER_ERROR),
             )
         else:
@@ -17771,7 +18141,7 @@ async def login_v2(request: Request):
             raise ProxyException(
                 message=error_msg,
                 type=ProxyErrorTypes.auth_error,
-                param="None",
+                param=None,
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -17839,7 +18209,7 @@ async def login_v3(request: Request):
             raise ProxyException(
                 message=getattr(e, "detail", str(e)),
                 type=ProxyErrorTypes.auth_error,
-                param=getattr(e, "param", "None"),
+                param=openai_error_param(e),
                 code=getattr(e, "status_code", status.HTTP_500_INTERNAL_SERVER_ERROR),
             )
         else:
@@ -17847,7 +18217,7 @@ async def login_v3(request: Request):
             raise ProxyException(
                 message=error_msg,
                 type=ProxyErrorTypes.auth_error,
-                param="None",
+                param=None,
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -17911,7 +18281,7 @@ async def login_v3_exchange(request: Request):
         raise ProxyException(
             message=str(e),
             type=ProxyErrorTypes.auth_error,
-            param="None",
+            param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
@@ -18132,6 +18502,10 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     This route can only update user password.
     """
     global prisma_client, master_key, general_settings
+    from litellm.proxy.db.routing_prisma_wrapper import pin_reads_to_writer
+
+    # A public route, outside user_api_key_auth, whose password write revokes the user's UI session keys strictly
+    pin_reads_to_writer(serves_last_good_entries(user_api_key_cache))
     ### VALIDATE INVITE LINK ###
     if prisma_client is None:
         raise HTTPException(
@@ -20079,7 +20453,6 @@ async def reload_model_cost_map(
         # Immediately reload the model cost map in the current pod
         from litellm.litellm_core_utils.get_model_cost_map import (
             ModelCostMapReloadUnavailable,
-            get_model_cost_map_provenance,
             refetch_model_cost_map,
         )
 
@@ -20090,10 +20463,9 @@ async def reload_model_cost_map(
                 detail=f"Failed to reload model cost map: {reload_result.reason}. Current pricing data was kept.",
             )
 
-        models_count = _swap_in_model_cost_map(reload_result.model_cost_map)
+        models_count = _swap_in_model_cost_map(reload_result)
         current_time = utc_now()
         proxy_config.model_cost_map_loaded_at = current_time
-        provenance: Final = get_model_cost_map_provenance()
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
@@ -20108,7 +20480,8 @@ async def reload_model_cost_map(
             "status": "success",
             "models_count": models_count,
             "timestamp": current_time.isoformat(),
-            **provenance,
+            "source_revision": reload_result.provenance.revision,
+            "etag": reload_result.provenance.etag,
         }
     except HTTPException:
         raise
@@ -20124,14 +20497,16 @@ async def reload_model_cost_map(
     include_in_schema=False,
 )
 async def schedule_model_cost_map_reload(
-    hours: int,
+    hours: int | None = None,
+    minutes: int | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
     ADMIN ONLY / MASTER KEY Only Endpoint
 
     Schedule periodic reload of the model cost map.
-    This will create a background job that reloads the model cost map every specified hours.
+    This will create a background job that reloads the model cost map every specified hours or minutes.
+    Give exactly one of `hours` and `minutes`.
     """
     # Check if user is admin
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -20140,22 +20515,34 @@ async def schedule_model_cost_map_reload(
             detail=f"Access denied. Admin role required. Current role: {user_api_key_dict.user_role}",
         )
 
-    if hours <= 0:
+    if (hours is None) == (minutes is None):
+        raise HTTPException(status_code=400, detail="Give exactly one of hours and minutes")
+    if hours is not None and hours <= 0:
         raise HTTPException(status_code=400, detail="Hours must be greater than 0")
+    if minutes is not None and minutes <= 0:
+        raise HTTPException(status_code=400, detail="Minutes must be greater than 0")
+    longest_minutes: Final = timedelta.max // timedelta(minutes=1)
+    if hours is not None and hours > longest_minutes // 60:
+        raise HTTPException(status_code=400, detail=f"Hours must be at most {longest_minutes // 60}")
+    if minutes is not None and minutes > longest_minutes:
+        raise HTTPException(status_code=400, detail=f"Minutes must be at most {longest_minutes}")
+    every: Final = f"{hours} hours" if hours is not None else f"{minutes} minutes"
 
     try:
         global prisma_client
         if prisma_client is None:
             raise HTTPException(status_code=500, detail="Database connection not available")
 
-        await write_reload_interval(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, hours)
+        stored: Final = await write_reload_interval(
+            prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, interval_hours=hours, interval_minutes=minutes
+        )
 
-        verbose_proxy_logger.info("Model cost map reload scheduled for every %s hours", hours)
+        verbose_proxy_logger.info("Model cost map reload scheduled for every %s", every)
 
         return {
-            "message": f"Model cost map reload scheduled for every {hours} hours",
+            "message": f"Model cost map reload scheduled for every {every}",
             "status": "success",
-            "interval_hours": hours,
+            **stored,
             "timestamp": utc_now().isoformat(),
         }
     except Exception as e:
