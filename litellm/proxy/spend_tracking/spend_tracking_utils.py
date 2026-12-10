@@ -69,6 +69,7 @@ from litellm.types.utils import (
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
     StandardLoggingVectorStoreRequest,
+    UsageSource,
     VectorStoreSearchResponse,
 )
 from litellm.utils import get_end_user_id_for_cost_tracking
@@ -167,6 +168,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "autorouter_baseline_observation",
         "used_client_oauth_token",
         "litellm_roi_estimator",
+        "usage_source",
     )
 )
 
@@ -181,6 +183,7 @@ def _get_spend_logs_metadata(
     vector_store_request_metadata: list[StandardLoggingVectorStoreRequest] | None = None,
     guardrail_information: list[StandardLoggingGuardrailInformation] | None = None,
     usage_object: dict | None = None,
+    usage_source: UsageSource | None = None,
     model_map_information: StandardLoggingModelInformation | None = None,
     cold_storage_object_key: str | None = None,
     litellm_overhead_time_ms: float | None = None,
@@ -218,6 +221,7 @@ def _get_spend_logs_metadata(
             vector_store_request_metadata=None,
             model_map_information=None,
             usage_object=None,
+            usage_source=usage_source,
             guardrail_information=None,
             internal_call_origin=None,
             litellm_roi_estimator=False,
@@ -254,6 +258,7 @@ def _get_spend_logs_metadata(
         router_metadata=router_metadata,
         azure_spillover=azure_spillover,
         used_client_oauth_token=used_client_oauth_token,
+        usage_source=usage_source,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
@@ -552,7 +557,8 @@ def get_logging_payload(
     # streaming handler may have recovered the usage from the chunks already
     # delivered. Honor that override so the partial usage lands in spend tracking.
     _combined_usage: Final = kwargs.get("combined_usage_object")
-    if not usage and isinstance(_combined_usage, litellm.Usage):
+    _usage_is_combined: Final = not usage and isinstance(_combined_usage, litellm.Usage)
+    if _usage_is_combined and isinstance(_combined_usage, litellm.Usage):
         usage = _combined_usage.model_dump()
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs)
@@ -693,6 +699,18 @@ def get_logging_payload(
             standard_logging_payload["metadata"].get("usage_object", None)
             if standard_logging_payload is not None
             else None
+        ),
+        usage_source=(
+            cast(  # cast-ok: the failure path lifts the source it recorded beside the usage
+                UsageSource | None,
+                cast("Mapping[str, object]", kwargs).get("combined_usage_source"),
+            )
+            if _usage_is_combined
+            else (
+                standard_logging_payload["metadata"].get("usage_source")
+                if standard_logging_payload is not None
+                else None
+            )
         ),
         model_map_information=(
             standard_logging_payload["model_map_information"] if standard_logging_payload is not None else None
