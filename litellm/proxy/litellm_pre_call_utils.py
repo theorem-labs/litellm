@@ -4,7 +4,7 @@ import json
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -26,6 +26,7 @@ from litellm.constants import (
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -35,7 +36,7 @@ from litellm.constants import (
     X_LITELLM_DISABLE_CALLBACKS,
 )
 from litellm.integrations.custom_guardrail import without_server_streaming_classification
-from litellm.litellm_core_utils.core_helpers import is_codex_user_agent
+from litellm.litellm_core_utils.core_helpers import is_codex_user_agent, is_object_dict, is_object_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
@@ -62,6 +63,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.request_routing import require_routing_context
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_utils import (
     decrypt_callback_vars,
@@ -70,6 +72,7 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    resolve_inference_model,
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
@@ -216,6 +219,7 @@ def sanitize_for_log(value: object) -> str:
 
 
 from litellm.router import Router
+from litellm.router_utils.fallback_event_handlers import MID_STREAM_FALLBACK_CONTROLS_KEY, ROUTER_FALLBACKS_KWARG
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.types.services import ServiceTypes
@@ -348,6 +352,12 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     # protection on a real deployment failure or force a false "not caller-controlled"
     # reading that lets its own bad timeout cool down deployments other tenants rely on.
     "client_side_timeout",
+    # Set only by route_request, from the key/team router_settings (a client's own router_settings_override loses its
+    # fallbacks under the server-side-fallback beta). A body value would skip every fallback check.
+    ROUTER_FALLBACKS_KWARG,
+    # Router-internal fallback state, never a caller's to set.
+    "fallback_model_group",
+    MID_STREAM_FALLBACK_CONTROLS_KEY,
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
@@ -371,6 +381,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     "standard_logging_object",
     "litellm_roi_estimator",
@@ -402,23 +413,31 @@ _ALLOW_CLIENT_MESSAGE_REDACTION_OPT_OUT_METADATA_KEY: Final = "allow_client_mess
 _CLIENT_PRICING_CONTROL_FIELDS: Final = frozenset(CustomPricingLiteLLMParams.model_fields.keys()) | {"base_model"}
 # ``model_info`` carries the same pricing fields when read by
 # ``use_custom_pricing_for_model``; strip from metadata for the same reason.
-# ``standard_logging_guardrail_information`` is proxy-written telemetry summed
-# into response_cost and spend; a client seeding it forges (even negative)
-# guardrail cost.
-_CLIENT_PRICING_METADATA_FIELDS: Final = frozenset({"model_info", "standard_logging_guardrail_information"})
-# ``attempted_fallbacks`` and ``original_model_group`` are written by the router
+_CLIENT_PRICING_METADATA_FIELDS: Final = frozenset({"model_info"})
+# ``attempted_fallbacks``, ``original_model_group`` and ``deployment`` are written by the router
 # and read by spend logs as fact; a client value has no legitimate meaning and no
 # key or team setting keeps it, so the strip is never gated.
 _ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
     {
         "attempted_fallbacks",
         "original_model_group",
+        "deployment",
         "previous_models",
         "request_retry_count",
         CLIENT_OUTPUT_CEILING_METADATA_KEY,
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     }
 )
+# The router writes a dispatched call's ``model_info`` and takes ``cooldown_time`` from the deployment it picked;
+# its failure and usage callbacks count against the deployment ``model_info.id`` names and cool it for that time.
+# A client value only points them at a deployment the request never reached, or lengthens a real one's cooldown,
+# so the strip is never gated.
+ROUTER_OWNED_REQUEST_FIELDS: Final = frozenset({"model_info", "cooldown_time"})
+# The SDK spreads the request parameters it does not know over the ``litellm_params`` its failure and usage
+# callbacks read, so a body's root ``litellm_params`` replaces them: a provider error then counts against, and
+# cools, the deployment its ``model_info`` names. Nothing on the proxy reads a caller's copy, so the strip is never
+# gated.
+_CLIENT_LITELLM_PARAMS_FIELD: Final = "litellm_params"
 _ALLOW_CLIENT_PRICING_OVERRIDE_METADATA_KEY: Final = "allow_client_pricing_override"
 
 # Request fields whose value, when URL-valued, becomes the outbound destination
@@ -487,7 +506,7 @@ def _invalid_metadata_type_error(field: str, value: object) -> ProxyException:
     )
 
 
-def _normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
+def normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
     """Return ``value`` as a metadata object or raise a 400 like OpenAI does.
 
     A JSON string that parses to an object is accepted because multipart/form-data
@@ -500,23 +519,6 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     if isinstance(value, str) and isinstance((parsed := safe_json_loads(value)), dict):
         return parsed
     raise _invalid_metadata_type_error(field=field, value=value)
-
-
-def _normalized_metadata_slot(
-    request_data: MutableMapping[str, object], metadata_variable_name: str
-) -> dict[str, object]:
-    """Return the request's metadata slot as a dict, normalising it in place first.
-
-    Metadata can arrive as a JSON string (multipart/form-data, ``extra_body``). Parsing it here keeps
-    existing entries alive through a merge instead of silently overwriting them with an empty dict.
-    """
-    raw: Final = request_data.get(metadata_variable_name)
-    if isinstance(raw, dict):
-        return raw
-    parsed: Final = safe_json_loads(raw) if isinstance(raw, str) else None
-    normalized: Final[dict[str, object]] = parsed if isinstance(parsed, dict) else {}
-    request_data[metadata_variable_name] = normalized
-    return normalized
 
 
 def _strip_untrusted_request_header_controls(
@@ -661,6 +663,19 @@ def _strip_client_pricing_overrides(data: dict[str, object]) -> None:
         )
 
 
+def strip_client_guardrail_information(data: dict[str, object]) -> None:
+    """Guardrail hooks write this field and its cost is billed, so no key or team setting keeps a caller's value."""
+    for metadata_key in ("metadata", "litellm_metadata"):
+        if (
+            isinstance(metadata := data.get(metadata_key), dict)
+            and "standard_logging_guardrail_information" in metadata
+        ):
+            metadata.pop("standard_logging_guardrail_information")
+            verbose_proxy_logger.debug(
+                "Stripped client-supplied guardrail information from request body: %s", metadata_key
+            )
+
+
 def _strip_router_reserved_metadata(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
 ) -> None:
@@ -673,6 +688,76 @@ def _strip_router_reserved_metadata(
             verbose_proxy_logger.debug(
                 "Stripped router-reserved metadata field from request body: %s.%s", metadata_key, field
             )
+
+
+def _strip_router_owned_request_fields(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+) -> None:
+    """Drop the router-owned deployment fields from the root of the client's request body."""
+    for field in ROUTER_OWNED_REQUEST_FIELDS & data.keys():
+        data.pop(field)
+        verbose_proxy_logger.debug("Stripped router-owned field from request body: %s", field)
+
+
+def _strip_client_litellm_params(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+) -> None:
+    """Drop a root ``litellm_params`` from the client's request body."""
+    if _CLIENT_LITELLM_PARAMS_FIELD in data:
+        data.pop(_CLIENT_LITELLM_PARAMS_FIELD)
+        verbose_proxy_logger.debug("Stripped client-supplied field from request body: %s", _CLIENT_LITELLM_PARAMS_FIELD)
+
+
+# The router merges a dict fallback target into the call's parameters when it falls back to it (``kwargs.update`` in
+# ``run_async_fallback``), after this setup ran on the request root: the router-owned fields and a ``litellm_params``
+# would come back, and a metadata bucket would replace the request's own, identity stamp included. A target keeps
+# its other keys; a dict inside a list under one of them (a message, say) is stripped the same way.
+_FALLBACK_TARGET_CLIENT_FIELDS: Final = ROUTER_OWNED_REQUEST_FIELDS | {
+    _CLIENT_LITELLM_PARAMS_FIELD,
+    "metadata",
+    "litellm_metadata",
+}
+_CLIENT_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+
+
+def _strip_fallback_target_overrides(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+) -> None:
+    """Drop the fields a dict fallback target in the client's request body would merge over the call's own."""
+    for source in (data, data.get("router_settings_override")):
+        if isinstance(source, dict):
+            for field in _CLIENT_FALLBACK_FIELDS:
+                _strip_overrides_from_fallback_list(field, source.get(field), depth=0)
+
+
+def _strip_overrides_from_fallback_list(field: str, targets: object, depth: int) -> None:
+    """Strip every dict that is an element of ``targets``, or of a list reachable from it through nested lists and
+    the list values of those dicts, whatever its keys: the router resolves these shapes in more than one way but only
+    ever merges a list element. A dict held as a dict value is a target's own payload (a tool schema, say) and stays.
+    A model group named like one of the stripped fields can no longer key a group map in a request body: the strip
+    removes that key and does not try to tell such a group from the field."""
+    if not isinstance(targets, list):
+        return
+    # The same number is_request_body_safe allows for fallback nesting, but this counts every list level (a list in a
+    # list, a message's content), so it can refuse a body that check accepted.
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_request",
+                "param": field,
+                "message": "Rejected Request: fallback nesting exceeds the allowed validation depth.",
+            },
+        )
+    for item in targets:
+        if isinstance(item, dict):
+            for key in _FALLBACK_TARGET_CLIENT_FIELDS & item.keys():
+                item.pop(key)
+                verbose_proxy_logger.debug("Stripped client-supplied field from a fallback target: %s", key)
+            for value in item.values():
+                _strip_overrides_from_fallback_list(field, value, depth + 1)
+        else:
+            _strip_overrides_from_fallback_list(field, item, depth + 1)
 
 
 def get_metadata_variable_name(request: Request) -> str:
@@ -700,6 +785,123 @@ def metadata_variable_name_for_route(route: str) -> Literal["metadata", "litellm
         return "litellm_metadata"
 
     return "metadata"
+
+
+_CLIENT_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
+
+
+def _strip_session_id_omitted_marker(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+) -> None:
+    """The proxy's own mark of an omitted session id, which a caller's metadata may not carry"""
+    for metadata_key in _CLIENT_METADATA_BUCKETS:
+        if isinstance(client_metadata := data.get(metadata_key), dict):
+            client_metadata.pop(SESSION_ID_OMITTED_METADATA_KEY, None)
+
+
+def _sanitize_client_metadata(
+    data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+    *,
+    allow_client_message_redaction_opt_out: bool,
+    allow_client_pricing_override: bool,
+) -> None:
+    """
+    What the request setup drops from what a caller sent, in its `metadata` and `litellm_metadata` and in the body
+    fields the same strips cover: header controls the caller may not set, `user_api_key*` identity slots (the proxy
+    writes them into one bucket, so a caller's in the other would surface as a forged identity in guardrails, spend
+    tracking and audit logs), pipeline control fields, pricing overrides unless the key or team allows them,
+    guardrail information, the router-owned deployment fields, a root `litellm_params`, what a dict fallback target in
+    the body would merge over the call's own,
+    router-owned fallback stamps, callback credentials, and message-logging opt-outs when the proxy turns message
+    logging off and the key or team does not allow them. The setup runs it on a request body;
+    client_metadata_the_setup_would_change runs it on a copy of a fallback target.
+    """
+    for metadata_key in _CLIENT_METADATA_BUCKETS:
+        if not is_object_dict(user_metadata := data.get(metadata_key)):
+            continue
+        _strip_untrusted_request_header_controls(
+            user_metadata.get("headers"),
+            allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
+        )
+        for field in [
+            key
+            for key in user_metadata
+            if isinstance(key, str) and (key.startswith("user_api_key") or key in _UNTRUSTED_METADATA_CONTROL_FIELDS)
+        ]:
+            user_metadata.pop(field, None)
+    if not allow_client_pricing_override:
+        _strip_client_pricing_overrides(data)
+    strip_client_guardrail_information(data)
+    _strip_router_reserved_metadata(data)
+    _strip_router_owned_request_fields(data)
+    _strip_client_litellm_params(data)
+    _strip_fallback_target_overrides(data)
+    _strip_client_callback_credentials(data)
+    if not allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
+        _strip_client_message_redaction_opt_out(data)
+
+
+# A side of a compared mapping that does not hold the key
+_ABSENT: Final = object()
+
+
+def _changed_paths(before: object, after: object) -> Iterator[str]:
+    """
+    The dotted paths at which ``after`` drops, adds or changes a value of ``before``, mapping by mapping, in key order.
+    A value ``after`` holds as the very object ``before`` holds is unchanged and is not read, so the comparison goes no
+    deeper than the copy it is given made new objects.
+    """
+    pending: Final[list[tuple[object, object, tuple[str, ...]]]] = [  # mutable-ok: the comparison's own stack
+        (before, after, ())
+    ]
+    while pending:
+        old, new, path = pending.pop()
+        if old is new:
+            continue
+        if old is _ABSENT or new is _ABSENT:
+            yield ".".join(path)
+        elif is_object_mapping(old) and is_object_mapping(new):
+            # Pushed last key first, so the paths come out in key order
+            pending.extend(
+                (old.get(key, _ABSENT), new.get(key, _ABSENT), (*path, str(key)))
+                for key in reversed(tuple({**old, **new}))
+            )
+        elif old != new:
+            yield ".".join(path)
+
+
+def _bucket_copy(bucket: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: the strips rewrite this copy
+    """A bucket copied as deep as the strips change one, its own keys and those of its ``headers``, and no deeper"""
+    return {key: dict(value) if key == "headers" and is_object_dict(value) else value for key, value in bucket.items()}
+
+
+def client_metadata_the_setup_would_change(
+    target: Mapping[str, object], metadata_variable_name: str
+) -> tuple[str, ...]:
+    """
+    The paths of a fallback target's metadata buckets that the request setup would drop or change in a request body.
+    Each bucket, parsed as a body's is, goes through the setup's own strips on a copy: the session marker's and
+    _sanitize_client_metadata's. The key's and team's opt-ins are taken as off, since a target is checked before the
+    key is read; the proxy-wide settings are as they are. Only the two buckets are read, and only as deep as the
+    strips change them, so a target nested deeper than the fallback walker reads is refused by the walker; the root
+    fields the same strips drop from a body are in the entry check's own list of root fields. On a route whose
+    metadata is `metadata`, the setup merges a body's `litellm_metadata` into it and drops the bucket, so a target may
+    not bring that bucket there.
+    """
+    before: Final = {
+        name: normalized_metadata_object(name, value)
+        for name in _CLIENT_METADATA_BUCKETS
+        if (value := target.get(name)) is not None
+    }
+    after: Final[dict[str, object]] = {  # mutable-ok: the setup's strips rewrite this copy in place
+        name: _bucket_copy(bucket) for name, bucket in before.items()
+    }
+    _strip_session_id_omitted_marker(after)
+    _sanitize_client_metadata(after, allow_client_message_redaction_opt_out=False, allow_client_pricing_override=False)
+    dropped_bucket: Final = (
+        ("litellm_metadata",) if metadata_variable_name == "metadata" and "litellm_metadata" in target else ()
+    )
+    return (*dropped_bucket, *_changed_paths(before, after))
 
 
 def _promoted_trace_control_fields(
@@ -850,9 +1052,7 @@ def apply_missing_session_id_policy(
     general_settings: Mapping[str, object] | None,
     request: Request,
 ) -> None:
-    for metadata_key in ("metadata", "litellm_metadata"):
-        if isinstance(client_metadata := data.get(metadata_key), dict):
-            client_metadata.pop(SESSION_ID_OMITTED_METADATA_KEY, None)
+    _strip_session_id_omitted_marker(data)
     metadata: Final = data.get(_metadata_variable_name)
     policy: Final = general_settings.get("missing_session_id") if general_settings else None
     if policy is None or not _is_llm_inference_route(request):
@@ -1227,6 +1427,9 @@ def _tenant_service_name(user_api_key_dict: UserAPIKeyAuth) -> str | None:
     )
 
 
+_COMMA_JOINED_REPEATED_HEADERS: Final = frozenset({"anthropic-beta"})
+
+
 def clean_headers(
     headers: Headers,
     litellm_key_header_name: str | None = None,
@@ -1276,7 +1479,11 @@ def clean_headers(
         elif header_lower not in _SPECIAL_HEADERS_CACHE and (
             litellm_key_lower is None or header_lower != litellm_key_lower
         ):
-            clean_headers[header] = value
+            clean_headers[header] = (
+                f"{clean_headers[header]},{value}"
+                if header_lower in _COMMA_JOINED_REPEATED_HEADERS and header in clean_headers
+                else value
+            )
     return clean_headers
 
 
@@ -1571,15 +1778,19 @@ class LiteLLMProxyRequestSetup:
         # A deliberately tiny value can force a 408 on every deployment in a fallback chain,
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source cooldown_handlers._trigger_cooldown_for_failed_deployment needs to
-        # distinguish from a real deployment health signal.
-        if (
-            header_timeout is not None
-            or header_stream_timeout is not None
-            or request_data.get("timeout") is not None
-            or request_data.get("request_timeout") is not None
-            or request_data.get("stream_timeout") is not None
-        ):
-            data["client_side_timeout"] = True
+        # distinguish from a real deployment health signal. It names the caller's own timeouts, so a fallback hop that
+        # clears one can tell whether a timeout of the caller's is still in the call (fallback_target_params_over_call).
+        caller_timeouts: Final = tuple(
+            name
+            for name, header_value in (
+                ("timeout", header_timeout),
+                ("request_timeout", None),
+                ("stream_timeout", header_stream_timeout),
+            )
+            if header_value is not None or request_data.get(name) is not None
+        )
+        if caller_timeouts:
+            data["client_side_timeout"] = caller_timeouts
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)
         if num_retries is not None:
@@ -1722,6 +1933,7 @@ class LiteLLMProxyRequestSetup:
                 user_api_key_dict.budget_reset_at.isoformat() if user_api_key_dict.budget_reset_at else None
             ),
             user_api_key_auth_metadata=auth_metadata,
+            user_api_key_auth_entries=user_api_key_dict.auth_entries,
         )
         return user_api_key_logged_metadata
 
@@ -1737,6 +1949,10 @@ class LiteLLMProxyRequestSetup:
         user_api_key_logged_metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
             user_api_key_dict=user_api_key_dict
         )
+        # A reader trusts requester_ip_address and user_agent in a bucket carrying this stamp, but until
+        # add_litellm_data_to_request writes the proxy's own values they are whatever the caller's metadata sent
+        data[_metadata_variable_name].pop("requester_ip_address", None)
+        data[_metadata_variable_name].pop("user_agent", None)
         data[_metadata_variable_name].update(user_api_key_logged_metadata)
         data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
 
@@ -1818,12 +2034,6 @@ class LiteLLMProxyRequestSetup:
                     if k in SupportedCacheControls:
                         data["cache"][k] = v
 
-        ## KEY-LEVEL SPEND LOGS / TAGS
-        if "tags" in key_metadata and key_metadata["tags"] is not None:
-            data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-                request_tags=data[_metadata_variable_name].get("tags"),
-                tags_to_add=key_metadata["tags"],
-            )
         if "disable_global_guardrails" in key_metadata and isinstance(key_metadata["disable_global_guardrails"], bool):
             data[_metadata_variable_name]["disable_global_guardrails"] = key_metadata["disable_global_guardrails"]
         if "spend_logs_metadata" in key_metadata and isinstance(key_metadata["spend_logs_metadata"], dict):
@@ -1858,25 +2068,13 @@ class LiteLLMProxyRequestSetup:
         user_api_key_dict: UserAPIKeyAuth, metadata: dict[str, object]
     ) -> dict[str, object]:
         team_metadata: Final = user_api_key_dict.team_metadata or MappingProxyType({})
-        project_metadata: Final = user_api_key_dict.project_metadata or MappingProxyType({})
-        request_tags: Final = metadata.get("tags")
-        team_tags: Final = team_metadata.get("tags")
-        project_tags: Final = project_metadata.get("tags")
         disable_global_guardrails: Final = team_metadata.get("disable_global_guardrails")
         opted_out_global_guardrails: Final = team_metadata.get("opted_out_global_guardrails")
         spend_logs_metadata: Final = LiteLLMProxyRequestSetup._merge_spend_logs_metadata(
             team_spend_logs_metadata=team_metadata.get("spend_logs_metadata"),
             request_spend_logs_metadata=metadata.get("spend_logs_metadata"),
         )
-        tags: Final = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=LiteLLMProxyRequestSetup.merge_tags(
-                request_tags=request_tags if isinstance(request_tags, list) else None,
-                tags_to_add=team_tags if isinstance(team_tags, list) else None,
-            ),
-            tags_to_add=project_tags if isinstance(project_tags, list) else None,
-        )
         controls: Final = (
-            ("tags", tags or None),
             ("spend_logs_metadata", spend_logs_metadata),
             (
                 "disable_global_guardrails",
@@ -1899,32 +2097,6 @@ class LiteLLMProxyRequestSetup:
         if team_values is None and request_values is None:
             return None
         return {**(team_values or {}), **(request_values or {})}
-
-    @staticmethod
-    def merge_tags(request_tags: list | None, tags_to_add: list | None) -> list:
-        """
-        Helper function to merge two lists of tags, ensuring no duplicates.
-
-        Args:
-            request_tags (Optional[list]): List of tags from the original request
-            tags_to_add (Optional[list]): List of tags to add
-
-        Returns:
-            list: Combined list of unique tags
-        """
-        final_tags: Final = []
-
-        if request_tags and isinstance(request_tags, list):
-            final_tags.extend(request_tags)
-
-        if tags_to_add and isinstance(tags_to_add, list):
-            for tag in tags_to_add:
-                if tag not in final_tags:
-                    final_tags.append(tag)
-
-        return final_tags
-
-    _merge_tags = merge_tags
 
     @staticmethod
     def add_team_based_callbacks_from_config(
@@ -1953,123 +2125,6 @@ class LiteLLMProxyRequestSetup:
             success_callback=team_config.get("success_callback", None),
             failure_callback=team_config.get("failure_callback", None),
             callback_vars=callback_vars_dict,
-        )
-
-    @staticmethod
-    def add_request_tag_to_metadata(
-        llm_router: Router | None,
-        headers: dict,
-        data: dict,
-    ) -> list[str] | None:
-        tags = None
-
-        # Check request headers for tags
-        if "x-litellm-tags" in headers:
-            if isinstance(headers["x-litellm-tags"], str):
-                _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags]
-            elif isinstance(headers["x-litellm-tags"], list):
-                tags = headers["x-litellm-tags"]
-        # Check request body for tags
-        if "tags" in data and isinstance(data["tags"], list):
-            tags = data["tags"]
-
-        return tags
-
-    @staticmethod
-    def pre_seed_litellm_metadata_for_route(
-        request_data: dict,
-        route: str,
-    ) -> None:
-        """Pre-seed ``litellm_metadata`` for routes that track tags there.
-
-        Routes in ``LITELLM_METADATA_ROUTES`` (e.g. Bedrock, ``/v1/messages``,
-        responses, batches, files) store request-scoped tag metadata in
-        ``litellm_metadata`` rather than the provider-facing ``metadata``
-        field. ``get_metadata_variable_name_from_kwargs`` picks the target
-        based on whether ``litellm_metadata`` is present, so it must be
-        seeded BEFORE any tag merge runs; otherwise header tags from
-        ``apply_client_tag_policy_pre_auth`` land in ``metadata`` while
-        key tags from ``apply_key_tags_pre_auth`` and the read in
-        ``_tag_max_budget_check`` resolve to ``litellm_metadata``, leaving
-        header tags invisible to per-tag budget enforcement.
-        """
-        if any(metadata_route in route for metadata_route in LITELLM_METADATA_ROUTES):
-            request_data.setdefault("litellm_metadata", {})
-
-    @staticmethod
-    def apply_key_tags_pre_auth(
-        request_data: dict,
-        user_api_key_dict: UserAPIKeyAuth,
-    ) -> None:
-        """Merge key metadata tags into request_data before _tag_max_budget_check."""
-        key_metadata: Final = user_api_key_dict.metadata
-        if not key_metadata:
-            return
-
-        key_tags: Final = key_metadata.get("tags")
-        if not key_tags or not isinstance(key_tags, list):
-            return
-
-        _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
-        metadata: Final = _normalized_metadata_slot(request_data, _metadata_variable_name)
-
-        existing_tags: Final = metadata.get("tags")
-        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=key_tags,
-        )
-
-    @staticmethod
-    def apply_client_tag_policy_pre_auth(
-        request: Request,
-        request_data: dict,
-        user_api_key_dict: UserAPIKeyAuth,
-    ) -> None:
-        """
-        Merge ``x-litellm-tags`` header tags into ``request_data`` BEFORE
-        auth budget gates run, so ``_tag_max_budget_check`` (which only
-        inspects ``request_data``) sees them. Without this, header-tagged
-        requests silently bypass per-tag budget enforcement.
-
-        Why: ``add_litellm_data_to_request`` runs the equivalent merge
-        post-auth, after ``_tag_max_budget_check`` has already executed.
-        Header-supplied tags merged there are invisible to that check.
-        Running the merge here closes that gap; the post-auth merge in
-        ``add_litellm_data_to_request`` remains as defense-in-depth.
-
-        How to apply: invoked from the auth chain just before
-        ``common_checks``. Mutates ``request_data`` in place; idempotent
-        when followed by ``add_litellm_data_to_request``.
-        """
-        # No allow_client_tags opt-in: caller-supplied tags always flow
-        # into metadata.tags (see add_litellm_data_to_request). The pre-auth
-        # merge mirrors that so _tag_max_budget_check sees the same tags.
-        headers: Final = safe_get_request_headers(request=request)
-        raw_header_tags: Final = headers.get("x-litellm-tags")
-        if not raw_header_tags:
-            return
-
-        if isinstance(raw_header_tags, str):
-            header_tags: list[str] = [t.strip() for t in raw_header_tags.split(",") if t.strip()]
-        elif isinstance(raw_header_tags, list):
-            header_tags = [t for t in raw_header_tags if isinstance(t, str) and t]
-        else:
-            return
-
-        if not header_tags:
-            return
-
-        # Match the metadata key that get_tags_from_request_body will read
-        # from (litellm_metadata vs metadata) so the merged tags are visible
-        # to _tag_max_budget_check.
-        _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
-        metadata: Final = _normalized_metadata_slot(request_data, _metadata_variable_name)
-
-        existing_tags: Final = metadata.get("tags")
-        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=header_tags,
         )
 
 
@@ -2143,6 +2198,8 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
+    routing: Final = require_routing_context(user_api_key_dict)
+
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
@@ -2159,7 +2216,7 @@ async def add_litellm_data_to_request(
         if data.get(_metadata_field) is not None
     }
     for _metadata_field, _raw_metadata in _raw_metadata_by_field.items():
-        data[_metadata_field] = _normalized_metadata_object(_metadata_field, _raw_metadata)
+        data[_metadata_field] = normalized_metadata_object(_metadata_field, _raw_metadata)
     # Strip spoofable auth metadata from user-supplied metadata dict
     _user_metadata = data.get("metadata")
     if isinstance(_user_metadata, dict):
@@ -2331,47 +2388,15 @@ async def add_litellm_data_to_request(
     # profile_id) don't see attacker-injected admin slots preserved in
     # the deepcopy.
 
-    # Strip internal pipeline state and admin-injection slots from user input.
-    # Runs AFTER the string-to-dict parse above so JSON-string metadata (sent
-    # via multipart/form-data or extra_body) cannot smuggle admin fields past
-    # the isinstance(dict) guard.
-    #
-    # The proxy populates a family of ``user_api_key_*`` fields below
-    # (user_api_key_metadata, user_api_key_user_id, user_api_key_alias,
-    # user_api_key_spend, user_api_key_team_metadata, …) into
-    # data[_metadata_variable_name]. Because the proxy only writes to ONE of
-    # the two metadata dicts, a caller pre-populating any of these keys on
-    # the OTHER metadata dict would have their forged values surface in
-    # guardrails, spend tracking, audit logs, and identity resolution. Strip
-    # by prefix so new ``user_api_key_*`` fields added in the future are
-    # covered without per-key maintenance.
-    for _meta_key in ("metadata", "litellm_metadata"):
-        _user_meta = data.get(_meta_key)
-        if isinstance(_user_meta, dict):
-            _strip_untrusted_request_header_controls(
-                _user_meta.get("headers"),
-                allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
-            )
-            for _k in [
-                k for k in _user_meta if k.startswith("user_api_key_") or k in _UNTRUSTED_METADATA_CONTROL_FIELDS
-            ]:
-                _user_meta.pop(_k, None)
-
-    # Strip pricing overrides AFTER the litellm_metadata string-to-dict parse
-    # above, for the same reason as the user_api_key_* strip — JSON-string
-    # metadata (sent via multipart/form-data or extra_body) wouldn't be a
-    # dict yet at the earlier strip point and the isinstance(dict) guard
-    # would silently skip the field.
-    if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
-        _strip_client_pricing_overrides(data)
-    _strip_router_reserved_metadata(data)
-
-    # Same reason as the strips above: runs after the metadata string-to-dict parse
-    # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
-    _strip_client_callback_credentials(data)
-
-    if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
-        _strip_client_message_redaction_opt_out(data)
+    # Strip internal pipeline state, admin-injection slots, pricing overrides, callback credentials and message-logging
+    # opt-outs from user input. Runs AFTER the string-to-dict parse above so JSON-string metadata (sent via
+    # multipart/form-data or extra_body) cannot smuggle them past the isinstance(dict) guard. A fallback target's
+    # buckets go through the same function (client_metadata_the_setup_would_change).
+    _sanitize_client_metadata(
+        data,
+        allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+        allow_client_pricing_override=_key_or_team_allows_client_pricing_override(user_api_key_dict),
+    )
 
     # Fill in the proxy_server_request body snapshot now that metadata has
     # been parsed. Consumers (standard_logging_payload, lago,
@@ -2412,11 +2437,6 @@ async def add_litellm_data_to_request(
         for key, value in data["litellm_metadata"].items():
             if key not in data[_metadata_variable_name]:
                 data[_metadata_variable_name][key] = value
-        if _metadata_variable_name == "metadata":
-            data["metadata"]["tags"] = LiteLLMProxyRequestSetup._merge_tags(  # pyright: ignore[reportPrivateUsage]  # same-module helper, budget blocks the unsuppressed idiom sibling call sites use
-                request_tags=data["metadata"].get("tags"),
-                tags_to_add=data["litellm_metadata"].get("tags"),
-            )
     if _metadata_variable_name == "metadata":
         data.pop("litellm_metadata", None)
 
@@ -2444,25 +2464,7 @@ async def add_litellm_data_to_request(
         metadata=data[_metadata_variable_name],
     )
     team_metadata: Final = user_api_key_dict.team_metadata or {}
-    project_metadata: Final = user_api_key_dict.project_metadata or {}
-
-    # inherited_tags: every tag key/team/project policy contributed, read
-    # directly from those three sources rather than snapshotted off the shared
-    # "tags" list. A pre-auth pass (apply_client_tag_policy_pre_auth, run from
-    # user_api_key_auth for _tag_max_budget_check) may already have merged the
-    # caller's own header tags into that same list before this function ever
-    # runs, so a snapshot taken here -- at any point in this function -- would
-    # misattribute caller-supplied tags as policy-backed. tag_based_routing.py's
-    # allow_fail_open reads this (rather than subtracting caller_tags from the
-    # final merged set) so a caller can't strip an inherited "!"/"&"
-    # constraint's protection just by resubmitting its exact value alongside a
-    # conflicting one.
-    _key_tags: Final = (key_metadata or MappingProxyType({})).get("tags") or ()
-    _team_tags: Final = team_metadata.get("tags") or ()
-    _project_tags: Final = project_metadata.get("tags") or ()
-    data[_metadata_variable_name]["inherited_tags"] = tuple(  # rebind-ok: matches this file's data[...] mutation idiom
-        dict.fromkeys((*_key_tags, *_team_tags, *_project_tags))
-    )
+    data[_metadata_variable_name]["inherited_tags"] = routing.inherited_tags  # rebind-ok: matches file idiom
 
     ## TEAM-LEVEL METADATA
     data = LiteLLMProxyRequestSetup.add_management_endpoint_metadata_to_request_metadata(
@@ -2564,42 +2566,16 @@ async def add_litellm_data_to_request(
     if should_auto_drop_params_for_agentic_cli(user_agent, data, proxy_config):
         data["drop_params"] = True
 
-    # Merge caller-supplied tags (x-litellm-tags header, data["tags"] root-level)
-    # into request metadata for tag-based routing and spend attribution.
-    tags: Final = LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
-        llm_router=llm_router,
-        headers=_headers,
-        data=data,
-    )
-
-    if tags is not None:
-        data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=data[_metadata_variable_name].get("tags"),
-            tags_to_add=tags,
-        )
-
-    _caller_body_metadata: Final = data.get("metadata") if _metadata_variable_name != "metadata" else None
-    _caller_body_tags: Final = (
-        _caller_body_metadata.get("tags")
-        if isinstance(_caller_body_metadata, dict) and isinstance(_caller_body_metadata.get("tags"), list)
-        else None
-    )
-    if _caller_body_tags:
-        data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(  # rebind-ok: matches file idiom
-            request_tags=data[_metadata_variable_name].get("tags"),
-            tags_to_add=_caller_body_tags,
-        )
-
-    # caller_tags: exactly what this request itself supplied (x-litellm-tags header,
-    # body "tags", or body "metadata.tags" on litellm_metadata routes), never
-    # anything from key/team/project metadata. Read directly from the header and
-    # body values here, the same way inherited_tags above is read directly from
-    # key/team/project metadata -- neither is derived by inspecting the shared
-    # "tags" list, which a pre-auth pass (apply_client_tag_policy_pre_auth) may
-    # have already merged caller header tags into before this function runs.
-    data[_metadata_variable_name]["caller_tags"] = tuple(  # rebind-ok: matches file idiom
-        dict.fromkeys((*(tags or ()), *(_caller_body_tags or ())))
-    )
+    # The tags sign-in prepared once (request_routing): the request's own, the key's, team's and project's. The tag
+    # filter routes by their snapshot, so a later edit of `tags` changes neither the account nor the deployment.
+    if routing.routing_tags:
+        data[_metadata_variable_name]["tags"] = list(routing.routing_tags)  # rebind-ok: matches file idiom
+    else:
+        data[_metadata_variable_name].pop("tags", None)
+    data[_metadata_variable_name][ROUTING_REQUEST_TAGS_METADATA_KEY] = routing.routing_tags  # rebind-ok: file idiom
+    if routing.provider_hint is not None:
+        data[_metadata_variable_name][ROUTING_PROVIDER_HINT_METADATA_KEY] = routing.provider_hint  # rebind-ok: idiom
+    data[_metadata_variable_name]["caller_tags"] = user_api_key_dict.routing_caller_tags  # rebind-ok: file idiom
 
     # Team Callbacks controls
     callback_settings_obj: Final = get_dynamic_logging_metadata(
@@ -2633,16 +2609,9 @@ async def add_litellm_data_to_request(
     # Save pre-alias model name for credential override lookup
     _pre_alias_model: Final = data.get("model")
 
-    # Team Model Aliases
-    _update_model_if_team_alias_exists(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
-
-    # Key Model Aliases
-    _update_model_if_key_alias_exists(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
+    apply_request_setup_model_aliases(
+        cast(dict[str, object], data),  # cast-ok: parsed request object
+        user_api_key_dict,
     )
 
     data[_metadata_variable_name]["litellm_roi_estimator"] = (
@@ -2692,6 +2661,36 @@ def _warn_stale_team_alias_once(warning_key: str, message: str, *args: str) -> N
     while len(_STALE_TEAM_ALIAS_WARNING_KEYS) > _MAX_STALE_ALIAS_WARNING_KEYS:
         _STALE_TEAM_ALIAS_WARNING_KEYS.popitem(last=False)
     verbose_proxy_logger.warning(message, *args)
+
+
+def apply_request_setup_model_aliases(
+    data: dict[str, object],  # mutable-ok: request setup rewrites this payload in place
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    _update_model_if_team_alias_exists(data, user_api_key_dict)
+    _update_model_if_key_alias_exists(data, user_api_key_dict)
+
+
+def resolve_request_dispatch_model(
+    body_model: object,
+    general_settings: Mapping[str, object],
+    user_model: str | None,
+    endpoint_model: object,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    image_edit: bool = False,
+) -> object:
+    resolved: Final = resolve_inference_model(
+        body_model, general_settings, user_model, endpoint_model, kind="image_edit" if image_edit else "completion"
+    )
+    if not isinstance(resolved, str):
+        return resolved
+    dispatch_name: Final = litellm.model_alias_map.get(resolved, resolved)
+    key_aliases: Final[object] = user_api_key_dict.aliases
+    if not isinstance(key_aliases, dict):
+        return dispatch_name
+    alias_map: Final = cast(Mapping[str, object], key_aliases)  # cast-ok: persisted alias table
+    return alias_map.get(dispatch_name, dispatch_name)
 
 
 def _update_model_if_team_alias_exists(
