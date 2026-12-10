@@ -1256,6 +1256,7 @@ async def test_team_update_redis():
             team_table=LiteLLM_TeamTableCachedObj(team_id="1234"),
             user_api_key_cache=DualCache(redis_cache=redis_cache),
             proxy_logging_obj=proxy_logging_obj,
+            keep_last_good=True,
         )
 
         mock_client.assert_called()
@@ -1848,6 +1849,7 @@ async def test_add_callback_via_key_litellm_pre_call_utils(
     from starlette.datastructures import URL
 
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     setattr(litellm.proxy.proxy_server, "prisma_client", mock_prisma_client)
     setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
@@ -1944,7 +1946,9 @@ async def test_add_callback_via_key_litellm_pre_call_utils(
         "version": "0.0.0",
     }
 
-    new_data = await add_litellm_data_to_request(**data)
+    new_data = await add_litellm_data_to_request(
+        **{**data, "user_api_key_dict": await signed_in(data["user_api_key_dict"], request, data["data"])}
+    )
     print("NEW DATA: {}".format(new_data))
 
     assert "langfuse_public_key" in new_data
@@ -2007,6 +2011,7 @@ async def test_add_callback_via_key_litellm_pre_call_utils_gcs_bucket(
     from starlette.datastructures import URL
 
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     setattr(litellm.proxy.proxy_server, "prisma_client", mock_prisma_client)
     setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
@@ -2102,7 +2107,9 @@ async def test_add_callback_via_key_litellm_pre_call_utils_gcs_bucket(
         "version": "0.0.0",
     }
 
-    new_data = await add_litellm_data_to_request(**data)
+    new_data = await add_litellm_data_to_request(
+        **{**data, "user_api_key_dict": await signed_in(data["user_api_key_dict"], request, data["data"])}
+    )
     print("NEW DATA: {}".format(new_data))
 
     assert "gcs_bucket_name" in new_data
@@ -2143,6 +2150,7 @@ async def test_add_callback_via_key_litellm_pre_call_utils_langsmith(
     from starlette.datastructures import URL
 
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     setattr(litellm.proxy.proxy_server, "prisma_client", mock_prisma_client)
     setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
@@ -2239,7 +2247,9 @@ async def test_add_callback_via_key_litellm_pre_call_utils_langsmith(
         "version": "0.0.0",
     }
 
-    new_data = await add_litellm_data_to_request(**data)
+    new_data = await add_litellm_data_to_request(
+        **{**data, "user_api_key_dict": await signed_in(data["user_api_key_dict"], request, data["data"])}
+    )
     print("NEW DATA: {}".format(new_data))
 
     assert "langsmith_api_key" in new_data
@@ -2864,7 +2874,7 @@ def test_get_timeout_from_request():
 
 
 def test_add_litellm_data_for_backend_llm_call_marks_client_side_timeout():
-    """A caller-supplied x-litellm-timeout must be marked with client_side_timeout=True,
+    """A caller-supplied x-litellm-timeout must be named in client_side_timeout,
     so the router's fallback-cooldown trigger can tell it apart from a deployment
     actually timing out (a caller could otherwise force every deployment in a fallback
     chain to look unhealthy with a single near-zero timeout request)."""
@@ -2879,7 +2889,7 @@ def test_add_litellm_data_for_backend_llm_call_marks_client_side_timeout():
         user_api_key_dict=user_api_key_dict,
     )
     assert data["timeout"] == 0.001
-    assert data["client_side_timeout"] is True
+    assert data["client_side_timeout"] == ("timeout",)
 
     data_without_header = LiteLLMProxyRequestSetup.add_litellm_data_for_backend_llm_call(
         headers={},
@@ -2916,7 +2926,7 @@ def test_add_litellm_data_for_backend_llm_call_marks_client_side_timeout_from_bo
         request_data=request_data,
         user_api_key_dict=user_api_key_dict,
     )
-    assert data["client_side_timeout"] is True
+    assert data["client_side_timeout"] == tuple(request_data)
 
 
 def test_add_litellm_data_for_backend_llm_call_ignores_forged_client_side_timeout():
