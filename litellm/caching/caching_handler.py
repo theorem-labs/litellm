@@ -27,7 +27,12 @@ import litellm
 from litellm._internal_context import post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.caching.caching import S3Cache, response_cache_phase
+from litellm.caching.caching import (
+    S3Cache,
+    pop_cached_usage_source,
+    response_cache_phase,
+    serialize_for_cache,
+)
 from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -945,7 +950,14 @@ class LLMCachingHandler:
         Returns:
             Optional[Any]:
         """
+        from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
         from litellm.utils import convert_to_model_response_object
+
+        cached_usage_source: Final = pop_cached_usage_source(cached_result)
+        if cached_usage_source is not None:
+            logging_obj.cached_usage_source = (  # rebind-ok: a cache hit's row reads the stored answer's source here
+                StandardLoggingPayloadSetup.parse_usage_source(cached_usage_source)
+            )
 
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
@@ -1157,7 +1169,7 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    result_json: Final = result.model_dump_json()
+                    result_json: Final = serialize_for_cache(result)
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
                             result_json,

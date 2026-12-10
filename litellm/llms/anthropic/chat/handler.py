@@ -998,8 +998,8 @@ class ModelResponseIterator:
                 start_message: Final = message_start_block["message"]
                 if "model" in start_message:
                     self.served_model = start_message["model"]
-                if "usage" in message_start_block["message"]:
-                    usage = self._handle_usage(anthropic_usage_chunk=message_start_block["message"]["usage"])
+                if "usage" in start_message and (start_usage := start_message["usage"]) is not None:
+                    usage = self._handle_usage(anthropic_usage_chunk=start_usage)
             elif type_chunk == "error":
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
@@ -1100,7 +1100,9 @@ class ModelResponseIterator:
         if self.converted_response_format_tool:
             finish_reason = "stop"
         usage: Final = (
-            self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
+            self._handle_usage(anthropic_usage_chunk=delta_usage)
+            if (delta_usage := message_delta.get("usage")) is not None
+            else None
         )
         container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container
