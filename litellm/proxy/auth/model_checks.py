@@ -246,14 +246,14 @@ def get_complete_model_list(
         team_id=team_id,
     )
 
-    complete_model_list: Final = unique_models + all_wildcard_models
-
-    return complete_model_list
+    return list(dict.fromkeys(unique_models + all_wildcard_models))
 
 
-def _hydrate_litellm_credential_name(
+def hydrate_litellm_credential_name(
     litellm_params: LiteLLM_Params | None,
 ) -> LiteLLM_Params | None:
+    """The params a named credential resolves to, as wildcard discovery reads them: its values fill the fields the
+    params leave unset, and the name is cleared"""
     if litellm_params is None or litellm_params.litellm_credential_name is None:
         return litellm_params
 
@@ -293,7 +293,7 @@ def get_known_models_from_wildcard(wildcard_model: str, litellm_params: LiteLLM_
     else:
         provider = wildcard_provider_prefix
 
-    litellm_params = _hydrate_litellm_credential_name(litellm_params)
+    litellm_params = hydrate_litellm_credential_name(litellm_params)
 
     wildcard_models = get_provider_models(provider=provider, litellm_params=litellm_params)
 
