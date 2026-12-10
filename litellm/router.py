@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, Union, cast
 
 import anyio
 import httpx
@@ -89,7 +89,9 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
+    inferred_provider,
     is_registered_custom_provider,
+    resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR as _HIDDEN_PARAMS_ATTR,
@@ -151,9 +153,14 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.router_strategy.tag_based_routing import (
+    TAG_ROUTING_INPUT_KEYS,
+    carried_tag_routing_inputs,
     get_deployments_for_tag,
+    get_tag_metadata_variable_name_from_kwargs,
     get_tags_from_request_kwargs,
     is_valid_deployment_tag,
+    metadata_defaults_under_routing_inputs,
+    routing_request_tags,
 )
 from litellm.router_utils.access_windows import access_windows_config_error, filter_reserved_deployments
 from litellm.router_utils.add_retry_fallback_headers import (
@@ -345,6 +352,7 @@ from litellm.types.utils import (
     Usage,
     all_litellm_params,
     is_server_derived_pricing_key,
+    reports_a_usage_count,
     shared_backend_model_info,
 )
 from litellm.types.utils import ModelInfo as ModelMapInfo
@@ -468,6 +476,7 @@ _CallbackT = TypeVar("_CallbackT")
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset({"model", "api_base", "api_key", "api_version"})
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_FORWARDED_CREDENTIAL_ISOLATION_PROVIDERS: Final = frozenset({"chatgpt"})
 _CLAUDE_CODE_SESSION_ID_RE: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS: Final = 3600
 CLAUDE_CODE_SESSION_ROUTER_BINDING_TARGET: Final = "claude_code_session_router_binding"
@@ -732,6 +741,35 @@ MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS: Final = 200
 def _retry_policy_ceiling(policy: RetryPolicy) -> int:
     """The most retries any error class under this policy can be granted."""
     return max((retries for retries in policy.model_dump().values() if isinstance(retries, int)), default=0)
+
+
+def _responses_usage_count(usage: object, side: str) -> int:
+    """One side of a Responses usage, a validated model or the raw dict a failed validation left, read as its twin"""
+    from litellm.responses.utils import complete_responses_usage_fields
+
+    count: Final = (
+        complete_responses_usage_fields(usage).get(side) if isinstance(usage, Mapping) else getattr(usage, side, None)
+    )
+    return count if isinstance(count, int) and not isinstance(count, bool) else 0
+
+
+def _reports_a_partial_count(usage: object) -> bool:
+    """Whether a replaced stream's usage reports a count, so its complete twin is a usage the Router sums"""
+    return not isinstance(usage, Mapping) or reports_a_usage_count(usage)
+
+
+def _bill_refused_usage_as_complete_twin(
+    fallback_response: "BaseResponsesAPIStreamingIterator | ResponsesAPIResponse",
+    partial_usage: "ResponseAPIUsage | Mapping[str, object] | None",
+) -> None:
+    """
+    A fallback stream whose usage the Router sums with the usage of the stream it replaced reads a usage that
+    ResponseAPIUsage refuses as its complete twin, so its row is the one the same request writes with that twin
+    """
+    from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+
+    if partial_usage is not None and isinstance(fallback_response, BaseResponsesAPIStreamingIterator):
+        fallback_response.bill_refused_usage_as_complete_twin()
 
 
 def _responses_stream_holds_event(item: object, held_event_count: int) -> bool:
@@ -3219,7 +3257,7 @@ class Router:
     @staticmethod
     def _extract_partial_responses_usage(
         source_iterator: "BaseResponsesAPIStreamingIterator",
-    ) -> Optional["ResponseAPIUsage"]:
+    ) -> "ResponseAPIUsage | Mapping[str, object] | None":
         """
         Best-effort: pull partial token usage from a Responses-API streaming
         iterator that errored mid-stream, normalized to ResponseAPIUsage so
@@ -3286,14 +3324,14 @@ class Router:
         if isinstance(
             completed,
             (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent),
-        ):
+        ) and _reports_a_partial_count(completed.response.usage):
             return completed.response.usage
         return None
 
     @staticmethod
     def _combine_responses_fallback_usage(
         fallback_item: "BaseLiteLLMOpenAIResponseObject",
-        partial_usage: "ResponseAPIUsage",
+        partial_usage: "ResponseAPIUsage | Mapping[str, object]",
     ) -> None:
         """
         Merge partial-stream usage with fallback-stream usage on a
@@ -3303,11 +3341,8 @@ class Router:
         (response.completed / response.failed / response.incomplete). Other
         events pass through unchanged.
 
-        Both inputs are ResponseAPIUsage-shaped (see
-        _extract_partial_responses_usage which normalizes the bridge path),
-        so we can sum input_tokens / output_tokens / total_tokens directly
-        and produce a clean ResponseAPIUsage — no token-naming split, no
-        setattr bypass.
+        Either usage can be the raw dict a failed validation left in place, as a usage that leaves a side out does,
+        so each side is read by key and a side left out sums as 0
         """
         from litellm.types.llms.openai import (
             ResponseAPIUsage,
@@ -3325,11 +3360,15 @@ class Router:
         if response.usage is None:
             return
 
-        fb: Final = response.usage
+        fb: Final[object] = response.usage
+
+        def summed(side: str) -> int:
+            return _responses_usage_count(partial_usage, side) + _responses_usage_count(fb, side)
+
         response.usage = ResponseAPIUsage(
-            input_tokens=(partial_usage.input_tokens or 0) + (fb.input_tokens or 0),
-            output_tokens=(partial_usage.output_tokens or 0) + (fb.output_tokens or 0),
-            total_tokens=(partial_usage.total_tokens or 0) + (fb.total_tokens or 0),
+            input_tokens=summed("input_tokens"),
+            output_tokens=summed("output_tokens"),
+            total_tokens=summed("total_tokens"),
         )
 
     @staticmethod
@@ -3510,6 +3549,9 @@ class Router:
                 self.fallback_headers_adopted = True
                 return prepared
 
+            def bill_refused_usage_as_complete_twin(self) -> None:
+                source_iterator.bill_refused_usage_as_complete_twin()
+
             def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
                 """
                 The event to bill on a client disconnect. After a mid-stream hop the primary
@@ -3672,6 +3714,7 @@ class Router:
                 include_fallback_errors=initial_kwargs.get("include_fallback_errors", False) is True,
             )
             prepared_fallback_hidden_params: Final = adopt_headers(fallback_response)
+            _bill_refused_usage_as_complete_twin(fallback_response, partial_usage)
             if hasattr(fallback_response, "__aiter__"):
                 async for fallback_item in fallback_response:
                     Router._apply_fallback_hidden_params_to_item(fallback_item, prepared_fallback_hidden_params)
@@ -4127,10 +4170,15 @@ class Router:
             kwargs.setdefault(key, value)
 
         # 3) merge in metadata, this handles inserting this as either "metadata" or "litellm_metadata"
-        kwargs.setdefault(metadata_variable_name, {}).update(metadata_defaults)
+        bucket: Final = kwargs.setdefault(metadata_variable_name, {})
+        bucket.update(metadata_defaults_under_routing_inputs(defaults=metadata_defaults, bucket=bucket))
 
     def _handle_clientside_credential(
-        self, deployment: dict, kwargs: dict, function_name: str | None = None
+        self,
+        deployment: dict,
+        kwargs: dict,
+        function_name: str | None = None,
+        identity_excluded_params: frozenset[str] = frozenset(),
     ) -> Deployment:
         """
         Build a per-request Deployment carrying the caller-supplied api_key/api_base,
@@ -4152,7 +4200,10 @@ class Router:
             function_name=function_name,
         )
         model_group: Final = kwargs.get(metadata_variable_name, {}).get("model_group")
-        _model_id: Final = self.generate_model_id(model_group=model_group, litellm_params=dynamic_litellm_params)
+        _model_id: Final = self.generate_model_id(
+            model_group=model_group,
+            litellm_params={**dynamic_litellm_params, **dict.fromkeys(identity_excluded_params)},
+        )
         original_model_id: Final = model_info.get("id")
         model_info["id"] = _model_id
         model_info["original_model_id"] = original_model_id
@@ -4184,6 +4235,15 @@ class Router:
         if "tool_choice" not in kwargs and dep_params.get("tool_choice") is not None:
             kwargs["tool_choice"] = dep_params["tool_choice"]
 
+    @staticmethod
+    def _replace_metadata_keys(
+        bucket: dict[str, object], replacement: Mapping[str, object], keys: tuple[str, ...]
+    ) -> None:
+        """Make `bucket` hold exactly `replacement`'s value for each of `keys`, and no value where it has none"""
+        for key in keys:
+            bucket.pop(key, None)
+        bucket.update({key: replacement[key] for key in keys if key in replacement})
+
     def _update_kwargs_with_deployment(
         self,
         deployment: dict,
@@ -4207,9 +4267,40 @@ class Router:
         deployment_litellm_model_name = deployment["litellm_params"]["model"]
         deployment_api_base = deployment["litellm_params"].get("api_base")
         deployment_model_name: Final = deployment["model_name"]
-        if is_clientside_credential(request_kwargs=kwargs):
+        from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
+
+        request_context: Final = cast(  # cast-ok: the router's legacy request dict has string keys
+            Mapping[str, object], kwargs
+        )
+        raw_deployment_params: Final[object] = deployment["litellm_params"]
+        deployment_context: Final = _LITELLM_PARAMS_ADAPTER.validate_python(
+            raw_deployment_params.model_dump(exclude_none=True)
+            if isinstance(raw_deployment_params, LiteLLM_Params)
+            else raw_deployment_params
+        )
+        declared_provider: Final = deployment_context.get("custom_llm_provider")
+        declared_model: Final = deployment_context.get("model")
+        deployment_provider: Final = (
+            declared_provider
+            if isinstance(declared_provider, str)
+            else inferred_provider(declared_model if isinstance(declared_model, str) else None)
+        )
+        forwarded_authorization: Final = (
+            ProviderSpecificHeaderUtils.forwarded_authorization(
+                request_context.get("provider_specific_header"), deployment_provider
+            )
+            if deployment_provider in _FORWARDED_CREDENTIAL_ISOLATION_PROVIDERS
+            else None
+        )
+        if is_clientside_credential(request_kwargs=kwargs) or forwarded_authorization is not None:
             deployment_pydantic_obj: Final = self._handle_clientside_credential(
-                deployment=deployment, kwargs=kwargs, function_name=function_name
+                deployment=deployment,
+                kwargs={
+                    **kwargs,
+                    **({"api_key": forwarded_authorization} if forwarded_authorization is not None else {}),
+                },
+                function_name=function_name,
+                identity_excluded_params=frozenset({"api_key"}) if forwarded_authorization is not None else frozenset(),
             )
             model_info = deployment_pydantic_obj.model_info.model_dump()
             deployment_litellm_model_name = deployment_pydantic_obj.litellm_params.model
@@ -4238,6 +4329,11 @@ class Router:
         refund_stale_reservation_before_retry(self.cache, kwargs)
         set_io_token_rate_limit_request_kwargs(kwargs, store_in_context=deployment_has_io_token_limits(deployment))
 
+        carried_routing_inputs: Final = carried_tag_routing_inputs(kwargs, target_bucket=metadata_variable_name)
+        if carried_routing_inputs is not None:
+            self._replace_metadata_keys(
+                kwargs[metadata_variable_name], carried_routing_inputs, keys=TAG_ROUTING_INPUT_KEYS
+            )
         kwargs[metadata_variable_name].setdefault(
             ROUTING_REQUEST_TAGS_METADATA_KEY,
             tuple(get_tags_from_request_kwargs(kwargs, metadata_variable_name=metadata_variable_name)),
@@ -10020,6 +10116,10 @@ class Router:
             custom_llm_provider = None
             dynamic_api_key = None
             api_base = None
+        elif declared_authenticating_provider(litellm_model, deployment.litellm_params.custom_llm_provider) is not None:
+            _model, custom_llm_provider = (  # rebind-ok: each branch resolves the deployment provider
+                self._model_group_llm_provider(deployment.litellm_params)
+            )
         else:
             # check if model provider in supported providers
             (
@@ -11363,6 +11463,17 @@ class Router:
             )
         return model_info
 
+    @staticmethod
+    def _model_group_llm_provider(litellm_params: LiteLLM_Params) -> tuple[str, str]:
+        try:
+            return resolve_model_and_provider_for_metadata(
+                model=litellm_params.model,
+                custom_llm_provider=litellm_params.custom_llm_provider,
+            )
+        except litellm.exceptions.BadRequestError as e:
+            verbose_router_logger.error("litellm.router.py::get_model_group_info() - %s", e)
+            return "", ""
+
     def _set_model_group_info(self, model_group: str, user_facing_model_group_name: str) -> ModelGroupInfo | None:
         """
         For a given model group name, return the combined model info
@@ -11445,14 +11556,7 @@ class Router:
             deployment_is_mapped = deployment_is_catalog_mapped(model_info, model_info_dict)
 
             # get llm provider
-            litellm_model, llm_provider = "", ""
-            try:
-                litellm_model, llm_provider, _, _ = litellm.get_llm_provider(
-                    model=litellm_params.model,
-                    custom_llm_provider=litellm_params.custom_llm_provider,
-                )
-            except litellm.exceptions.BadRequestError as e:
-                verbose_router_logger.error("litellm.router.py::get_model_group_info() - %s", e)
+            litellm_model, llm_provider = self._model_group_llm_provider(litellm_params)
 
             if model_info is None:
                 supported_openai_params = litellm.get_supported_openai_params(
@@ -13590,7 +13694,7 @@ class Router:
             model=model,
             request_kwargs=request_kwargs,
             healthy_deployments=healthy_deployments,
-            metadata_variable_name=self._get_metadata_variable_name_from_kwargs(request_kwargs),
+            metadata_variable_name=get_tag_metadata_variable_name_from_kwargs(request_kwargs),
         )
 
         # narrow to whatever `self.routing_plugins` left in candidate_models
@@ -14198,7 +14302,7 @@ class Router:
         if not candidates:
             return None
 
-        request_tags: Final = get_tags_from_request_kwargs(request_kwargs)
+        request_tags: Final = routing_request_tags(request_kwargs)
         if request_tags:
             for tagged in candidates:
                 if tagged.tags and is_valid_deployment_tag(
@@ -14480,7 +14584,7 @@ class Router:
             value=self._consumed_request_tags_stamp(
                 selected_strategy=selected_strategy,
                 pre_routing_hook_response=pre_routing_hook_response,
-                request_tags=get_tags_from_request_kwargs(request_kwargs),
+                request_tags=routing_request_tags(request_kwargs),
             ),
         )
 
@@ -14663,6 +14767,11 @@ class Router:
                     bucket.pop(key, None)
             return
 
+        if key == CONSUMED_REQUEST_TAGS_METADATA_KEY:
+            selected_metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+            if isinstance(selected_metadata, dict):
+                selected_metadata[key] = value
+                return
         _, metadata_bucket = get_or_create_metadata_bucket(request_kwargs)
         metadata_bucket[key] = value
 
