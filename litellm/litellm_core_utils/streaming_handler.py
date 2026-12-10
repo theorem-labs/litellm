@@ -43,7 +43,7 @@ from litellm.types.utils import (
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError
-from .core_helpers import map_finish_reason, process_response_headers
+from .core_helpers import map_finish_reason, mark_router_stream_failure, process_response_headers
 from .exception_mapping_utils import exception_type
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
@@ -2120,6 +2120,7 @@ class CustomStreamWrapper:
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
             if self.logging_obj is not None:
+                mark_router_stream_failure(self.logging_obj, e)
                 self._record_partial_usage_for_failure()
                 ## LOGGING
                 asyncio.create_task(
@@ -2250,6 +2251,7 @@ class CustomStreamWrapper:
     def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         traceback_exception: Final = traceback.format_exc()
         if self.logging_obj is not None:
+            mark_router_stream_failure(self.logging_obj, e)
             self._record_partial_usage_for_failure()
             ## LOGGING
             asyncio.create_task(
