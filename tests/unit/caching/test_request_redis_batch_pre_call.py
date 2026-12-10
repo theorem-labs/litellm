@@ -698,6 +698,44 @@ async def test_simple_shuffle_prefetches_only_its_cooldown_read_into_the_admissi
 
 
 @pytest.mark.asyncio
+async def test_a_wildcard_group_prefetches_the_cooldown_of_the_requested_model_at_each_deployment():
+    cooling_for_claude_x: Final = CooldownCache.get_cooldown_cache_key("dep-a:model:anthropic/claude-x")
+    active: Final = {"exception_received": "429", "status_code": "429", "timestamp": _FAR_FUTURE, "cooldown_time": 60}
+
+    def replies(command: tuple[Any, ...]) -> Any:
+        if command[0] == "MGET":
+            return [json.dumps(active) if key == cooling_for_claude_x else None for key in command[1:]]
+        return _lua_ok_replies(command)
+
+    client: Final = FakeClient(replies)
+    redis_cache: Final = FakeRedisCache(client)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "test", "mock_response": "pong"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("dep-a", "dep-b")
+        ],
+        routing_strategy="simple-shuffle",
+    )
+    router.update_redis_cache(cache=redis_cache)
+
+    with request_redis_batch_scope():
+        router.arm_routing_read_prefetch("anthropic/claude-x", {})
+        deployment: Final = await router.async_get_available_deployment(
+            model="anthropic/claude-x", messages=[{"role": "user", "content": "ping"}], request_kwargs={}
+        )
+
+    assert set(client.pipelines[0].commands[0][1:]) == {
+        CooldownCache.get_cooldown_cache_key(cooldown_id)
+        for cooldown_id in ("dep-a", "dep-b", "dep-a:model:anthropic/claude-x", "dep-b:model:anthropic/claude-x")
+    }
+    assert (deployment["model_info"]["id"], redis_cache.alone) == ("dep-b", [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("routing_strategy", ["simple-shuffle", "usage-based-routing-v2"])
 @pytest.mark.parametrize("with_limiter", [True, False])
 async def test_requests_within_the_cooldown_read_interval_read_cooldowns_from_redis_once(
@@ -1029,7 +1067,7 @@ async def test_a_team_refresh_inside_a_request_sends_its_set_and_alias_del_in_on
     proxy_logging_obj.internal_usage_cache = InternalUsageCache(dual_cache=usage_cache)
     team = LiteLLM_TeamTableCachedObj(team_id="t1", team_alias="alpha")
     with request_redis_batch_scope() as request:
-        await cache_team_object("t1", team, cache, proxy_logging_obj)
+        await cache_team_object("t1", team, cache, proxy_logging_obj, keep_last_good=True)
         assert [c[:2] for c in client.pipelines[0].commands] == [("SET", "team_id:t1"), ("DEL", "team_alias:alpha")], (
             "the alias DEL must reach Redis before the refresh returns, or another request can refill memory from it"
         )
