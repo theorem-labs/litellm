@@ -96,7 +96,12 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -5761,6 +5766,9 @@ def completion(
                 if key in kwargs
             },
         )
+        # Written even when absent: the router reuses one logging object across retries and fallbacks,
+        # and update_environment_variables keeps any key this dict leaves out.
+        requested_litellm_params["anthropic_organization_id"] = kwargs.get("anthropic_organization_id")
         litellm_params: Final = with_control_options(requested_litellm_params, control_options)
         if litellm_params.get("provider_affinity_header") is not None:
             try:
@@ -8956,7 +8964,9 @@ def stream_chunk_builder_text_completion(chunks: list, messages: Sequence | None
             "total_tokens": prompt_tokens + completion_tokens,
         },
     }
-    return TextCompletionResponse(**response)
+    text_completion_response: Final = TextCompletionResponse(**response)
+    set_hidden_param(text_completion_response, "usage_source", "estimated")
+    return text_completion_response
 
 
 _CALCULATOR_PRICED_REPORTED_COST_PROVIDERS: Final = frozenset({LlmProviders.XAI.value})
@@ -9107,15 +9117,17 @@ def stream_chunk_builder(
             if simple_content_parts:
                 response["choices"][0]["message"]["content"] = "".join(simple_content_parts)
             completion_output = get_content_from_model_response(response)
-            usage = processor.calculate_usage(
+            usage, usage_source = processor.calculate_usage_with_source(
                 chunks=chunks,
                 model=model,
                 completion_output=completion_output,
-                messages=messages,
+                messages=processor.messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
             )
             setattr(response, "usage", usage)
+            # the assembled response can share the first chunk's hidden params, and the mark is not the chunk's
+            set_hidden_params(response, {**(get_hidden_params(response) or {}), "usage_source": usage_source})
 
             # Propagate provider_specific_fields from chunk hidden params when present.
             for chunk in reversed(chunks):
@@ -9284,16 +9296,17 @@ def stream_chunk_builder(
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 
-        usage = processor.calculate_usage(
+        chat_usage, chat_usage_source = processor.calculate_usage_with_source(
             chunks=chunks,
             model=model,
             completion_output=completion_output,
-            messages=messages,
+            messages=processor.messages,
             reasoning_tokens=reasoning_tokens,
             count_prompt_tokens=count_prompt_tokens,
         )
 
-        setattr(response, "usage", usage)
+        setattr(response, "usage", chat_usage)
+        set_hidden_params(response, {**(get_hidden_params(response) or {}), "usage_source": chat_usage_source})
 
         # Propagate provider_specific_fields from the last chunk (contains provider
         # metadata like traffic_type set during streaming)
@@ -9308,7 +9321,7 @@ def stream_chunk_builder(
                 )
                 break
 
-        _stamp_streaming_usage_cost(usage, response, logging_obj)
+        _stamp_streaming_usage_cost(chat_usage, response, logging_obj)
         _set_stream_builder_response_cost(response, logging_obj)
 
         processor.apply_provider_assembled_streaming_metadata(response, chunks, logging_obj)

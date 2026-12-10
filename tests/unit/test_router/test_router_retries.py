@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import uuid
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock
 
@@ -13,6 +16,12 @@ import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.router import AllowedFailsPolicy, RetryPolicy
+from litellm.router_utils import cooldown_handlers
+from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    get_deployment_failures_for_current_minute,
+)
+from litellm.utils import Rules, function_setup
 import os
 
 internal_server_error = litellm.InternalServerError(
@@ -933,3 +942,129 @@ timeout_error = litellm.Timeout(
     model="gpt-12",
     llm_provider="azure",
 )
+
+
+_POOL_MESSAGES: Final = [{"role": "user", "content": "hi"}]
+
+
+def _pool_router(deployment_ids: tuple[str, ...], allowed_fails: int, num_retries: int) -> Router:
+    """One model group whose deployments each cool down once they fail more than `allowed_fails` times."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "pool",
+                "litellm_params": {"model": f"openai/{deployment_id}", "api_key": "sk-test"},
+                "model_info": {
+                    "id": deployment_id,
+                    "allowed_fails_policy": {
+                        "RateLimitErrorAllowedFails": allowed_fails,
+                        "InternalServerErrorAllowedFails": allowed_fails,
+                    },
+                },
+            }
+            for deployment_id in deployment_ids
+        ],
+        num_retries=num_retries,
+    )
+
+
+def _proxy_logging_object() -> object:
+    """The proxy builds one Logging object per request and hands it to the router, so every attempt of
+    that request runs its failure callbacks through the same one."""
+    logging_obj, _ = function_setup(
+        "acompletion",
+        Rules(),
+        datetime.datetime.now(),
+        model="pool",
+        messages=_POOL_MESSAGES,
+        litellm_call_id=str(uuid.uuid4()),
+    )
+    return logging_obj
+
+
+async def _every_attempt_fails(router: Router, **request_kwargs: object) -> None:
+    with pytest.raises(litellm.InternalServerError):
+        await router.acompletion(
+            model="pool",
+            messages=_POOL_MESSAGES,
+            mock_response="litellm.InternalServerError",
+            **request_kwargs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_retry_cools_the_deployment_it_ran_on():
+    """A request whose logging object reports one failure still reports every attempt to the cooldown
+    accounting, so the deployment a failed retry ran on cools the way the first attempt's deployment does."""
+    router: Final = _pool_router(("pool-a", "pool-b"), allowed_fails=0, num_retries=1)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert sorted(cooled) == ["pool-a", "pool-b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "proxy_logging", [True, False], ids=["one-logging-object-per-request", "one-logging-object-per-attempt"]
+)
+async def test_each_failed_attempt_is_counted_once(proxy_logging: bool, monkeypatch: pytest.MonkeyPatch):
+    """The failure count decides when a deployment cools, so an attempt counted twice would cool it at half
+    its allowance. Two attempts on one deployment count two failures, whichever logging object they share."""
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=2, num_retries=1)
+    request: Final = {"litellm_logging_obj": _proxy_logging_object()} if proxy_logging else {}
+
+    await _every_attempt_fails(router, **request)
+
+    assert get_deployment_failures_for_current_minute(litellm_router_instance=router, deployment_id="pool-a") == 2
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == []
+
+
+@pytest.mark.asyncio
+async def test_each_cooled_deployment_gets_one_cooldown_event(monkeypatch: pytest.MonkeyPatch):
+    """The cooldown event is scheduled on the running event loop, once for each deployment that cooled: a
+    failed attempt reported from a worker thread schedules none of them."""
+    cooled_by_event: Final[list[str]] = []
+
+    async def _record_event(litellm_router_instance, deployment_id: str, exception_status, cooldown_time) -> None:
+        cooled_by_event.append(deployment_id)
+
+    monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", _record_event)
+    router: Final = _pool_router(("pool-a", "pool-b"), allowed_fails=0, num_retries=1)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+    await asyncio.sleep(0)
+
+    assert sorted(cooled_by_event) == ["pool-a", "pool-b"]
+
+
+class _PoolDeploymentFailureRecorder(CustomLogger):
+    """Records the class of every failed attempt the deployment failure hook is told about."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[type] = []
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        exception: Exception,
+        call_type: object,
+        fallback_depth: int | None = None,
+    ) -> None:
+        self.failures.append(type(exception))
+
+
+@pytest.mark.asyncio
+async def test_the_deployment_failure_hook_hears_each_attempt_once(monkeypatch: pytest.MonkeyPatch):
+    """The wrapped provider call tells the deployment failure hook about every failure it raises, so the
+    retry loop's own report of that attempt must not tell it a second time."""
+    recorder: Final = _PoolDeploymentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _patch_asyncio_sleep(monkeypatch)
+    router: Final = _pool_router(("pool-a",), allowed_fails=2, num_retries=1)
+
+    await _every_attempt_fails(router, litellm_logging_obj=_proxy_logging_object())
+
+    assert recorder.failures == [litellm.InternalServerError, litellm.InternalServerError]
