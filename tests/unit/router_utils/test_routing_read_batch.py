@@ -189,6 +189,41 @@ async def test_batched_read_ignores_an_expired_cooldown():
 
 
 @pytest.mark.asyncio
+async def test_batched_read_excludes_a_wildcard_deployment_only_for_the_model_it_is_cooling_for():
+    redis: Final = _redis_answering(
+        {
+            "dep-a:anthropic/claude-x:tpm": 100,
+            "dep-b:anthropic/claude-x:tpm": 10,
+            "dep-a:anthropic/claude-y:tpm": 100,
+            "dep-b:anthropic/claude-y:tpm": 10,
+            "deployment:dep-b:model:anthropic/claude-x:cooldown": _cooldown(seconds=60),
+        }
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "test", "mock_response": "pong"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("dep-a", "dep-b")
+        ],
+        routing_strategy="usage-based-routing-v2",
+    )
+    router.update_redis_cache(cache=redis)
+
+    picks: Final = [
+        await router.async_get_available_deployment(model=model, request_kwargs={}, messages=_MESSAGES)
+        for model in ("anthropic/claude-x", "anthropic/claude-y")
+    ]
+
+    assert [pick["model_info"]["id"] for pick in picks] == ["dep-a", "dep-b"], (
+        "dep-b has the lowest tpm and is cooling down for claude-x alone"
+    )
+    assert redis.async_batch_get_cache.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_a_failed_batched_read_degrades_like_the_two_failed_reads_did():
     redis = MagicMock(spec=RedisCache)
     redis.async_batch_get_cache = AsyncMock(side_effect=ConnectionError("redis unavailable"))
