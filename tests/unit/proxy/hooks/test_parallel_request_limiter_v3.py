@@ -7763,3 +7763,40 @@ async def test_a2a_url_target_owns_invocation_fee_and_request_limit(
         await _rpm_request(limiter, cache, auth, "a2a/cheap")
     assert denied.value.status_code == 429
     assert "expensive" in str(denied.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "configured_model", "requested_model"),
+    (("named", "anthropic/claude-a", "named"), ("anthropic/*", "anthropic/*", "anthropic/claude-a")),
+)
+async def test_recent_failures_of_the_requested_model_count_at_a_named_or_wildcard_deployment(
+    model_name: str, configured_model: str, requested_model: str
+):
+    from unittest.mock import patch
+
+    from litellm.constants import DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": configured_model, "api_key": "fake", "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, weight in (("dep-1", 1), ("dep-2", 0))
+        ],
+        num_retries=0,
+    )
+    for _ in range(DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE + 1):
+        with pytest.raises(litellm.InternalServerError):
+            await router.acompletion(
+                model=requested_model,
+                messages=[{"role": "user", "content": "hi"}],
+                mock_response=litellm.InternalServerError(message="overloaded", llm_provider="anthropic", model="a"),
+            )
+    await asyncio.sleep(1)
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    with patch("litellm.proxy.proxy_server.llm_router", router):
+        assert await limiter._check_model_has_recent_failures(model=requested_model) is True
