@@ -80,7 +80,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_param
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.internal_call_metadata import (
     MODEL_ACCESS_GROUP_METADATA_KEY,
     is_unbilled_non_inference_call,
@@ -142,6 +142,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.proxy.auth.client_context import VERIFIED_CLIENT_CONTEXT_KEY
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
@@ -178,6 +179,7 @@ from litellm.types.utils import (
     TextCompletionResponse,
     TranscriptionResponse,
     Usage,
+    UsageSource,
 )
 from litellm.types.videos.main import VideoObject
 from litellm.utils import get_base_model_from_metadata, print_verbose
@@ -292,7 +294,9 @@ else:
     _GENERIC_API_LOGGER_CLS: Final = GenericAPILogger
 _in_memory_loggers: Final[list[CustomLogger]] = []
 
-_STANDARD_LOGGING_METADATA_RESOLVED_KEYS: Final[frozenset[str]] = frozenset(("used_client_oauth_token", "usage_object"))
+_STANDARD_LOGGING_METADATA_RESOLVED_KEYS: Final[frozenset[str]] = frozenset(
+    ("used_client_oauth_token", "usage_object", "usage_source")
+)
 _STANDARD_LOGGING_METADATA_KEYS: Final[frozenset[str]] = (
     frozenset(StandardLoggingMetadata.__annotations__.keys()) - _STANDARD_LOGGING_METADATA_RESOLVED_KEYS
 )
@@ -327,7 +331,7 @@ def _get_provider_request_id(original_exception: Exception) -> str | None:
 _CUSTOM_PRICING_KEYS: Final[frozenset[str]] = frozenset(CustomPricingLiteLLMParams.model_fields.keys())
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _UNSERIALIZABLE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
-    ("user_api_key_auth", "user_api_key_budget_reservation")
+    ("user_api_key_auth", "user_api_key_budget_reservation", VERIFIED_CLIENT_CONTEXT_KEY)
 )
 
 sentry_sdk_instance = None
@@ -578,6 +582,10 @@ class Logging(LiteLLMLoggingBaseClass):
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
+    combined_usage_source: "UsageSource | None" = None
+    """Where the usage in model_call_details["combined_usage_object"] came from, once a failure path stashed it."""
+    cached_usage_source: "UsageSource | None" = None
+    """Where the usage of the answer a cache hit replays came from, when LiteLLM filled that usage in."""
 
     @property
     def _defer_async_logging(self) -> bool:
@@ -2246,16 +2254,27 @@ class Logging(LiteLLMLoggingBaseClass):
             **kwargs,
         )
 
-    def record_partial_usage_for_failure(self, usage: Usage, response_cost: float) -> None:
-        """Stash what an interrupted stream already consumed so the failure log bills it instead of zero."""
+    def record_partial_usage_for_failure(
+        self, usage: Usage, response_cost: float, recovered_response: object = None
+    ) -> None:
+        """
+        Stash what an interrupted stream already consumed so the failure log bills it instead of zero, with where
+        those counts came from.
+        """
         self.model_call_details["combined_usage_object"] = usage
+        # a cache hit's answer is a replay LiteLLM rebuilt, so the stored answer's source outranks the replay's own
+        self.combined_usage_source = StandardLoggingPayloadSetup.parse_usage_source(
+            self.cached_usage_source or StandardLoggingPayloadSetup.usage_source_mark(recovered_response)
+        )
         self.model_call_details["response_cost"] = response_cost
 
     def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage, self.response_cost_calculator(result=assembled) or 0.0, assembled
+            )
 
     async def dispatch_failure_handlers(
         self,
@@ -5032,8 +5051,6 @@ def _init_custom_logger_compatible_class(
                 internal_usage_cache=internal_usage_cache
             )
 
-            if llm_router is not None and isinstance(llm_router, litellm.Router):
-                dynamic_rate_limiter_obj_v3.update_variables(llm_router=llm_router)
             _in_memory_loggers.append(dynamic_rate_limiter_obj_v3)
             return dynamic_rate_limiter_obj_v3
         elif logging_integration == "langtrace":
@@ -5871,6 +5888,7 @@ class StandardLoggingPayloadSetup:
         mcp_tool_call_metadata: StandardLoggingMCPToolCall | None = None,
         vector_store_request_metadata: list[StandardLoggingVectorStoreRequest] | None = None,
         usage_object: dict | None = None,
+        usage_source: UsageSource | None = None,
         proxy_server_request: dict | None = None,
         start_time: dt_object | None = None,
         response_id: str | None = None,
@@ -5936,9 +5954,11 @@ class StandardLoggingPayloadSetup:
             vector_store_request_metadata=vector_store_request_metadata,
             routing_decision=None,
             usage_object=usage_object,
+            usage_source=usage_source,
             requester_custom_headers=None,
             cold_storage_object_key=None,
             user_api_key_auth_metadata=None,
+            user_api_key_auth_entries=None,
             team_alias=None,
             team_id=None,
             used_client_oauth_token=resolve_used_client_oauth_token(
@@ -6045,6 +6065,47 @@ class StandardLoggingPayloadSetup:
         if isinstance(_raw, Usage):
             return _raw.model_dump()
         return _empty
+
+    @staticmethod
+    def get_logged_usage_source(
+        logging_obj: "Logging", response: object, *, has_logged_usage: bool, combined_usage_logged: bool
+    ) -> UsageSource:
+        """
+        Where the logged token counts came from: the usage recovered for a failure log, the stored answer of a cache
+        hit, or the response.
+        """
+        if not has_logged_usage:
+            return "none"
+        if combined_usage_logged:
+            return StandardLoggingPayloadSetup.parse_usage_source(logging_obj.combined_usage_source)
+        return StandardLoggingPayloadSetup.parse_usage_source(
+            logging_obj.cached_usage_source or StandardLoggingPayloadSetup.usage_source_mark(response)
+        )
+
+    @staticmethod
+    def get_usage_source(response: object) -> UsageSource:
+        """
+        The source of the usage a response is logged with. Where LiteLLM filled in usage the provider did not send,
+        the response says so in its hidden params; any other usage is the provider's.
+        """
+        return StandardLoggingPayloadSetup.parse_usage_source(StandardLoggingPayloadSetup.usage_source_mark(response))
+
+    @staticmethod
+    def usage_source_mark(response: object) -> object:
+        """The usage source a response carries in its hidden params, or None where it carries none."""
+        hidden_params: Final = get_hidden_params(response)
+        return hidden_params.get("usage_source") if hidden_params is not None else None
+
+    @staticmethod
+    def parse_usage_source(mark: object) -> UsageSource:
+        """A mark LiteLLM left where it filled in usage, or the provider's when there is none."""
+        match mark:
+            case "estimated":
+                return "estimated"
+            case "none":
+                return "none"
+            case _:
+                return "provider"
 
     @staticmethod
     def get_model_cost_information(
@@ -6478,19 +6539,17 @@ class StandardLoggingPayloadSetup:
         litellm_metadata: Final = cast(  # cast-ok: request metadata is caller-provided
             Mapping[str, object], litellm_params.get("litellm_metadata") or {}
         )
-        if metadata.get("tags", []):
-            request_tags = cast(list[str], metadata.get("tags", [])).copy()  # cast-ok: tags are caller-provided
-        elif litellm_metadata.get("tags", []):
-            request_tags = cast(list[str], litellm_metadata.get("tags", [])).copy()  # cast-ok: tags are caller-provided
-        else:
-            request_tags = []
+        request_tags: Final = next(
+            (
+                cast(list[str], tags)  # cast-ok: tags are caller-provided
+                for tags in (metadata.get("tags"), litellm_metadata.get("tags"))
+                if isinstance(tags, list) and tags
+            ),
+            [],
+        )
         user_agent_tags: Final = StandardLoggingPayloadSetup._get_user_agent_tags(proxy_server_request)
         additional_header_tags: Final = StandardLoggingPayloadSetup._get_extra_header_tags(proxy_server_request)
-        if user_agent_tags is not None:
-            request_tags.extend(user_agent_tags)
-        if additional_header_tags is not None:
-            request_tags.extend(additional_header_tags)
-        return request_tags
+        return [*request_tags, *(user_agent_tags or ()), *(additional_header_tags or ())]
 
     _get_request_tags = get_request_tags
 
@@ -6660,9 +6719,10 @@ def get_standard_logging_object_payload(
         call_type: Final = kwargs.get("call_type")
         cache_hit: Final = kwargs.get("cache_hit", False)
         # Extract usage as a plain dict, avoiding Pydantic round-trip
+        combined_usage_object: Final = cast(Usage | None, kwargs.get("combined_usage_object"))
         raw_usage_dict: Final = StandardLoggingPayloadSetup.get_usage_as_dict(
             response_obj=None if is_unbilled_non_inference_call(call_type, metadata, response_obj) else response_obj,
-            combined_usage_object=cast(Usage | None, kwargs.get("combined_usage_object")),
+            combined_usage_object=combined_usage_object,
         )
         usage_dict: Final = (
             {**raw_usage_dict, "output_image_count": len(init_response_obj.data)}
@@ -6706,6 +6766,12 @@ def get_standard_logging_object_payload(
             mcp_tool_call_metadata=kwargs.get("mcp_tool_call_metadata", None),
             vector_store_request_metadata=kwargs.get("vector_store_request_metadata", None),
             usage_object=usage_dict,
+            usage_source=StandardLoggingPayloadSetup.get_logged_usage_source(
+                logging_obj,
+                init_response_obj,
+                has_logged_usage=bool(raw_usage_dict),
+                combined_usage_logged=combined_usage_object is not None,
+            ),
             proxy_server_request=proxy_server_request,
             start_time=start_time,
             response_id=id,
@@ -6982,10 +7048,12 @@ def get_standard_logging_metadata(
         vector_store_request_metadata=None,
         routing_decision=None,
         usage_object=None,
+        usage_source=None,
         requester_custom_headers=None,
         user_api_key_request_route=None,
         cold_storage_object_key=None,
         user_api_key_auth_metadata=None,
+        user_api_key_auth_entries=None,
         team_alias=None,
         team_id=None,
         used_client_oauth_token=None,
