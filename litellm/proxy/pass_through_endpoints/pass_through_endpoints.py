@@ -87,6 +87,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route,
     request_dispatched_to_pass_through_endpoint,
 )
+from litellm.proxy.auth.request_routing import require_routing_context
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -112,11 +113,13 @@ from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
+    ROUTER_OWNED_REQUEST_FIELDS,
     LiteLLMProxyRequestSetup,
     _get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
     _strip_client_pricing_overrides,  # pyright: ignore[reportPrivateUsage]  # sanitize before trusted hooks add guardrail costs
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    strip_client_guardrail_information,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.utils import normalize_route_for_root_path
@@ -126,6 +129,7 @@ from litellm.types import utils as types_utils
 from litellm.types.litellm_params import ProxyRequestState, wire_names
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
@@ -153,7 +157,11 @@ router: Final = APIRouter()
 pass_through_endpoint_logging: Final = PassThroughEndpointLogging()
 
 _METADATA_KEYS: Final = frozenset(("litellm_metadata", "metadata"))
-_KEPT_OUT_OF_LITELLM_PARAMS: Final = _METADATA_KEYS | frozenset(wire_names(ProxyRequestState))
+# Router-owned deployment fields leave the forwarded body like every litellm-owned name, but never reach the logging
+# object, whose success callbacks would count usage against the deployment a body names.
+_KEPT_OUT_OF_LITELLM_PARAMS: Final = (
+    _METADATA_KEYS | frozenset(wire_names(ProxyRequestState)) | ROUTER_OWNED_REQUEST_FIELDS
+)
 
 # Global registry to track registered pass-through routes and prevent memory leaks
 _registered_pass_through_routes: Final[dict[str, dict[str, str | bool | list[str] | Mapping[str, object]]]] = {}
@@ -641,10 +649,11 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 _metadata.update({k: v for k, v in client_metadata.items() if not k.startswith("user_api_key_")})
 
         _metadata = _apply_key_team_project_controls(user_api_key_dict=user_api_key_dict, metadata=_metadata)
-        _metadata = _update_metadata_with_tags_in_header(
-            request=request,
-            metadata=_metadata,
-        )
+        routing_tags: Final = require_routing_context(user_api_key_dict).routing_tags
+        if routing_tags:
+            _metadata["tags"] = list(routing_tags)
+        else:
+            _metadata.pop("tags", None)
 
         # Set internal keys after merging client-supplied metadata so a request
         # body that mirrors them cannot clobber the authenticated key, the real
@@ -1186,10 +1195,11 @@ async def pass_through_request(
             _parsed_body,
         )
 
+        client_body: Final = TypeAdapter(dict[str, object]).validate_python(_parsed_body)
+        strip_client_guardrail_information(client_body)
         if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
-            pricing_body: Final = TypeAdapter(dict[str, object]).validate_python(_parsed_body)
-            _strip_client_pricing_overrides(pricing_body)
-            _parsed_body = pricing_body
+            _strip_client_pricing_overrides(client_body)
+        _parsed_body = client_body
         if custom_llm_provider in ("laya", "bespoke"):
             decision_request: Final = TypeAdapter(Mapping[str, object]).validate_python(_parsed_body)
             checkpoint: Final = validate_oss_request(custom_llm_provider, decision_request)
@@ -1985,34 +1995,6 @@ def _apply_key_team_project_controls(
     )
 
 
-def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> dict:
-    """
-    If tags are in the request headers, add them to the metadata
-
-    Used for google and vertex JS SDKs, and Azure passthrough
-    Checks both 'tags' and 'x-litellm-tags' headers
-    """
-    tags_to_add: Final = []
-
-    # Check for 'tags' header first
-    _tags = request.headers.get("tags")
-    if _tags:
-        tags_to_add.extend([tag.strip() for tag in _tags.split(",")])
-
-    _tags = request.headers.get("x-litellm-tags")
-    if _tags:
-        tags_to_add.extend([tag.strip() for tag in _tags.split(",")])
-
-    # Only add tags key if there are tags to add
-    if tags_to_add:
-        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=metadata.get("tags"),
-            tags_to_add=tags_to_add,
-        )
-
-    return metadata
-
-
 class _PassThroughRequestEnvelope(TypedDict, total=False):
     query_params: Mapping[str, object] | None
     custom_body: Mapping[str, object] | None
@@ -2119,6 +2101,8 @@ def create_pass_through_route(
                 adapter_id=adapter_id,
                 user_api_key_dict=user_api_key_dict,
             )
+
+        setattr(endpoint_func, LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER, True)
 
     except Exception:
         verbose_proxy_logger.debug("Defaulting to target being a url.")
