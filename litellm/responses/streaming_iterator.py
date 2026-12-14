@@ -325,6 +325,7 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._terminal_usage_estimated = False
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -501,18 +502,7 @@ class BaseResponsesAPIStreamingIterator:
                     )
                     _billed_response: Final[ResponsesAPIResponse | None] = _billed_terminal_response(
                         _response_obj,
-                        (
-                            lambda: (
-                                _estimate_usage_safely(
-                                    self.model or "",
-                                    self.request_data.get("input"),
-                                    self.request_data,
-                                    self._generated_content + self._generated_tool_arguments,
-                                )
-                                if _estimate_wanted
-                                else None
-                            )
-                        ),
+                        (lambda: self._estimate_terminal_usage() if _estimate_wanted else None),
                     )
                     _terminal_chunk: Final = (
                         openai_responses_api_chunk
@@ -586,7 +576,7 @@ class BaseResponsesAPIStreamingIterator:
         self._run_post_success_hooks(end_time=end_time)
 
     def _restore_provider_response_headers(self, logging_response: object) -> None:
-        """Re-apply the provider's response headers to the copy handed to logging callbacks.
+        """Re-apply the provider's response headers and usage_source to the copy handed to logging callbacks.
 
         ``model_validate(model_dump())`` in ``_logging_copy`` drops pydantic private attributes, so the
         ``_hidden_params`` the provider transform set on the nested response are lost. Returns early
@@ -608,12 +598,23 @@ class BaseResponsesAPIStreamingIterator:
         headers: Final[Mapping[str, object]] = processed if isinstance(processed, Mapping) else EMPTY_MAPPING
         raw_headers: Final[Mapping[str, object]] = raw if isinstance(raw, Mapping) else EMPTY_MAPPING
         # rebuild by value and let existing keys win: sharing the source dicts would alias what the proxy
-        # splats into the client's HTTP headers, and copying non-header keys would carry response_cost
+        # splats into the client's HTTP headers, and copying other keys would carry response_cost
         target.hidden_params = {
             "additional_headers": {**headers},
             "headers": {**raw_headers},
+            **({"usage_source": "estimated"} if self._terminal_usage_estimated else {}),
             **existing,
         }
+
+    def _estimate_terminal_usage(self) -> ResponseAPIUsage | None:
+        usage: Final = _estimate_usage_safely(
+            self.model or "",
+            self.request_data.get("input"),
+            self.request_data,
+            self._generated_content + self._generated_tool_arguments,
+        )
+        self._terminal_usage_estimated = usage is not None
+        return usage
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses"""
@@ -701,6 +702,7 @@ class BaseResponsesAPIStreamingIterator:
         if getattr(completed_response, "type", None) != openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED:
             return
 
+        from litellm.caching.caching import with_cached_usage_source
         from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
 
         response_obj: Final = self._get_completed_response_object()
@@ -740,9 +742,12 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(response_obj)
-        if cached_response is None:
+        dumped: Final = _dump_json_safely(response_obj)
+        if dumped is None:
             return
+        cached_response: Final = with_cached_usage_source(
+            dumped, "estimated" if self._terminal_usage_estimated else None
+        )
         if is_async:
             cache_write_task: Final = create_cache_write_task(
                 lambda: cache.async_add_cache(
@@ -986,6 +991,8 @@ class BaseResponsesAPIStreamingIterator:
                 "output": _partial_output_items(self._generated_content),
             }
         )
+        # the disconnect bill is logged, never sent to the client, so it carries the mark itself
+        partial.hidden_params = {**partial.hidden_params, "usage_source": "estimated"}
         stamp_responses_usage_cost(partial, self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 

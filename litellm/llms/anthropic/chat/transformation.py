@@ -2762,8 +2762,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             map_finish_reason(completion_response["stop_reason"]),
         )
 
+        provider_sent_usage: Final = "usage" in completion_response and completion_response["usage"] is not None
         usage: Final = self.calculate_usage(
-            usage_object=completion_response["usage"],
+            usage_object=(completion_response["usage"] if provider_sent_usage else None) or {},
             reasoning_content=reasoning_content,
             completion_response=completion_response,
             speed=speed,
@@ -2774,6 +2775,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.model = completion_response["model"]
 
         _hidden_params["provider_specific_fields"] = provider_specific_fields
+        if not provider_sent_usage:
+            _hidden_params["usage_source"] = "none"
         model_response.hidden_params = _hidden_params
         return model_response
 

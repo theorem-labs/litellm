@@ -3275,6 +3275,11 @@ DERIVED_ROUTING_DECISION_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 
+UsageSource: TypeAlias = Literal["provider", "estimated", "none"]
+"""Where a call's logged token counts came from: the provider's answer, LiteLLM's own count of a stream that
+carried none, or nowhere (an answer with no usage, logged with 0 tokens)."""
+
+
 class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     """
     Specific metadata k,v pairs logged to integration for easier cost tracking and prompt management
@@ -3291,6 +3296,7 @@ class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     routing_decision: StandardLoggingRoutingDecision | None
     applied_guardrails: list[str] | None
     usage_object: dict | None
+    usage_source: ReadOnly[UsageSource | None]
     cold_storage_object_key: str | None  # S3/GCS object key for cold storage retrieval
     team_alias: str | None
     team_id: str | None

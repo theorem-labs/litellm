@@ -578,17 +578,36 @@ def test_text_only_streaming_has_index_zero():
             assert parsed.choices[0].index == 0, f"Expected index=0, got {parsed.choices[0].index}"
 
 
-def test_message_delta_without_usage_returns_chunk_with_no_usage():
+@pytest.mark.parametrize(
+    "usage",
+    [{}, {"usage": None}],
+    ids=["usage_absent", "usage_null"],
+)
+def test_message_delta_without_usage_returns_chunk_with_no_usage(usage):
     iterator: Final = ModelResponseIterator(None, sync_stream=True)
 
     model_response: Final = iterator.chunk_parser(
         {
             "type": "message_delta",
             "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            **usage,
         }
     )
 
     assert model_response.choices[0].finish_reason == "stop"
+    assert model_response.usage is None
+
+
+def test_message_start_with_null_usage_returns_chunk_with_no_usage():
+    iterator: Final = ModelResponseIterator(None, sync_stream=True)
+
+    model_response: Final = iterator.chunk_parser(
+        {
+            "type": "message_start",
+            "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "usage": None},
+        }
+    )
+
     assert model_response.usage is None
 
 

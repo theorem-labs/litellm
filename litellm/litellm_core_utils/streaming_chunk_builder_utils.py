@@ -34,6 +34,7 @@ from litellm.types.utils import (
     ServerToolUse,
     StreamingChoices,
     Usage,
+    UsageSource,
 )
 from litellm.utils import print_verbose, token_counter
 
@@ -227,7 +228,7 @@ def apply_grounding_request_counts(
 class ChunkProcessor:
     def __init__(self, chunks: list, messages: Sequence | None = None):
         self.chunks = self._sort_chunks(chunks)
-        self.messages = messages
+        self.messages: Final[Sequence[object] | None] = messages
         self.first_chunk = chunks[0]
 
     def _sort_chunks(self, chunks: list) -> list:
@@ -1066,12 +1067,34 @@ class ChunkProcessor:
         chunks: Sequence["_UsageBearingChunk | ModelResponse"],
         model: str,
         completion_output: str,
-        messages: Sequence | None = None,
+        messages: Sequence[object] | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
     ) -> Usage:
         """
         Calculate usage for the given chunks.
+        """
+        usage, _ = self.calculate_usage_with_source(
+            chunks=chunks,
+            model=model,
+            completion_output=completion_output,
+            messages=messages,
+            reasoning_tokens=reasoning_tokens,
+            count_prompt_tokens=count_prompt_tokens,
+        )
+        return usage
+
+    def calculate_usage_with_source(
+        self,
+        chunks: Sequence["_UsageBearingChunk | ModelResponse"],
+        model: str,
+        completion_output: str,
+        messages: Sequence[object] | None = None,
+        reasoning_tokens: int | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> tuple[Usage, UsageSource]:
+        """
+        Calculate usage for the given chunks, and whether LiteLLM counted a side of it no chunk reported.
         """
         returned_usage = Usage()
         # # Update usage information if needed
@@ -1091,6 +1114,9 @@ class ChunkProcessor:
         ]
         prompt_tokens_details: PromptTokensDetailsWrapper | None = calculated_usage_per_chunk["prompt_tokens_details"]
         cost: Final[float | None] = calculated_usage_per_chunk["cost"]
+        usage_source: Final[UsageSource] = (
+            "provider" if prompt_tokens is not None and completion_tokens is not None else "estimated"
+        )
 
         try:
             returned_usage.prompt_tokens = (
@@ -1176,7 +1202,7 @@ class ChunkProcessor:
 
         returned_usage = Usage(**returned_usage.model_dump(), **provider_pricing_fields)
 
-        return returned_usage
+        return returned_usage, usage_source
 
 
 def concatenate_base64_list(base64_strings: list[str]) -> str:

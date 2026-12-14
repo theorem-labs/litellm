@@ -1401,6 +1401,18 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
         ("first_api_call_start_time", _first_handoff),
         ("call_type", _model_call_details.get("call_type")),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
+        (
+            # where the lifted tokens came from: the source recorded with a recovered usage, else this
+            # function's own prompt estimate
+            "combined_usage_source",
+            None
+            if _usage_to_lift is None
+            else (
+                _model_call_details.get("combined_usage_source")
+                if _model_call_details.get("combined_usage_object") is not None
+                else "estimated"
+            ),
+        ),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
         ("billed_failed_attempts", _earlier_attempts or None),
