@@ -8034,6 +8034,20 @@ class Router:
         )
         return skipped
 
+    def _record_tried_deployment_for_failover(self, kwargs: Mapping[str, object], exception: Exception) -> None:
+        """
+        Add the deployment a failed attempt ran on to the request's `_failover_excluded_ids`, the deployments
+        _maybe_run_weighted_failover leaves out once the retries are spent.
+        """
+        failed_id: Final = getattr(exception, "failed_deployment_id", None)
+        metadata: Final = kwargs.get(get_metadata_variable_name_from_kwargs(kwargs))
+        if not self.enable_weighted_failover or not isinstance(failed_id, str) or not isinstance(metadata, dict):
+            return
+        recorded: Final = metadata.get("_failover_excluded_ids")
+        tried: Final = tuple(recorded) if isinstance(recorded, list) else ()
+        if failed_id not in tried:
+            metadata["_failover_excluded_ids"] = [*tried, failed_id]
+
     @tracer.wrap()
     async def async_function_with_retries(self, *args, **kwargs):
         verbose_router_logger.debug("Inside async function with retries.")
@@ -8076,6 +8090,7 @@ class Router:
                 raise
             current_attempt = None
             original_exception = e
+            self._record_tried_deployment_for_failover(kwargs, e)
             deployment_num_retries: Final = getattr(e, "num_retries", None)
 
             if (
@@ -8173,6 +8188,7 @@ class Router:
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.
                     original_exception = e
+                    self._record_tried_deployment_for_failover(kwargs, e)
 
                     ## LOGGING
                     kwargs = self.log_retry(kwargs=kwargs, e=e)
@@ -8212,14 +8228,16 @@ class Router:
                     )
                     if skipped_ids:
                         kwargs["_retry_skipped_deployment_ids"] = skipped_ids  # rebind-ok: the next attempt reads it
-                    _timeout = self._time_to_sleep_before_retry(
-                        e=e,
-                        remaining_retries=remaining_retries,
-                        num_retries=num_retries,
-                        healthy_deployments=_healthy_deployments,
-                        all_deployments=_all_deployments,
-                    )
-                    await asyncio.sleep(_timeout)
+                    if remaining_retries > 0:
+                        await asyncio.sleep(
+                            self._time_to_sleep_before_retry(
+                                e=e,
+                                remaining_retries=remaining_retries,
+                                num_retries=num_retries,
+                                healthy_deployments=_healthy_deployments,
+                                all_deployments=_all_deployments,
+                            )
+                        )
 
             if type(original_exception) in litellm.LITELLM_EXCEPTION_TYPES:
                 setattr(original_exception, "max_retries", num_retries)
