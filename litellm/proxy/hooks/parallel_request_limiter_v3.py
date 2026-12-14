@@ -3351,6 +3351,7 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
         Returns True if any deployment has failures in the current minute.
         """
         from litellm.proxy.proxy_server import llm_router
+        from litellm.router_utils.cooldown_handlers import outcome_counter_id
         from litellm.router_utils.router_callbacks.track_deployment_metrics import (
             get_deployment_failures_for_current_minute,
         )
@@ -3373,7 +3374,9 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
                 # Use router's existing failure tracking
                 failure_count = get_deployment_failures_for_current_minute(
                     litellm_router_instance=llm_router,
-                    deployment_id=deployment_id,
+                    deployment_id=outcome_counter_id(
+                        llm_router, deployment_id, (deployment.get("litellm_params") or {}).get("model")
+                    ),
                 )
 
                 if failure_count > DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE:

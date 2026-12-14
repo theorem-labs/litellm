@@ -62,6 +62,7 @@ from litellm.router_utils.cooldown_handlers import (
     _async_get_cooldown_deployments,
     async_get_cooldown_deployments,
     get_cooldown_deployments,
+    set_cooldown_deployments,
 )
 from litellm.router_utils.fallback_event_handlers import (
     DISABLE_FALLBACKS_METADATA_KEY,
@@ -15147,6 +15148,43 @@ async def test_anthropic_messages_stream_can_fall_back_weighted_failover_needs_a
     _cool_down(router, *cooling)
 
     assert await router._anthropic_messages_stream_can_fall_back("glm", request_kwargs) is expected
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_can_fall_back_reads_a_wildcard_cooldown_for_the_streamed_model_alone():
+    """A wildcard deployment cooling for one model leaves weighted failover nothing to re-pick for that model,
+    and still a deployment for every other model the wildcard serves."""
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "sk-test"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in _ANTHROPIC_MESSAGES_WEIGHTED_POOL
+        ],
+        enable_weighted_failover=True,
+        num_retries=0,
+    )
+    set_cooldown_deployments(
+        litellm_router_instance=router,
+        original_exception=litellm.RateLimitError(message="limit", llm_provider="anthropic", model="claude-a"),
+        exception_status=429,
+        deployment="dep-b",
+        time_to_cooldown=60,
+        deployment_model="anthropic/claude-a",
+    )
+
+    can_fall_back: Final = tuple(
+        [
+            await router._anthropic_messages_stream_can_fall_back(
+                model, {"model": model, "litellm_metadata": {"model_info": {"id": "dep-a"}}}
+            )
+            for model in ("anthropic/claude-a", "anthropic/claude-b")
+        ]
+    )
+
+    assert can_fall_back == (False, True)
 
 
 @pytest.mark.asyncio
