@@ -24,6 +24,7 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
@@ -688,3 +689,43 @@ def is_caller_timeout_408(
     if not isinstance(timeout, (int, float)) or not isinstance(started, datetime) or not isinstance(finished, datetime):
         return False
     return (finished - started).total_seconds() >= timeout
+
+
+def failure_logging_skipped_attempt(request_kwargs: Mapping[str, object], exception: Exception) -> bool:
+    """Whether the request's logging object reported another attempt's failure in place of this one.
+
+    A ``Logging`` object runs its failure callbacks, the cooldown accounting among them, once: every
+    later attempt of a request that shares one, as a proxy request does, is dropped. A caller that
+    passes no logging object gets a fresh one per attempt, which reports each of them.
+    """
+    details: Final = getattr(request_kwargs.get("litellm_logging_obj"), "model_call_details", None)
+    return isinstance(details, Mapping) and details.get("exception") is not exception
+
+
+def failed_attempt_call_details(
+    litellm_router_instance: LitellmRouter,
+    deployment_id: str,
+    exception: Exception,
+    request_kwargs: Mapping[str, object],
+) -> dict[str, object]:
+    """The call details ``Router.deployment_callback_on_failure`` reads for one failed attempt: the
+    deployment this attempt ran on and the request it ran for, not the attempt the request's logging
+    object reported."""
+    logged: Final = getattr(request_kwargs.get("litellm_logging_obj"), "model_call_details", None)
+    details: Final = dict(logged) if isinstance(logged, Mapping) else {}
+    logged_params: Final = details.get("litellm_params")
+    deployment: Final = litellm_router_instance.get_model_info(id=deployment_id) or {}
+    metadata_key: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
+    return {
+        **details,
+        "exception": exception,
+        "end_time": datetime.now(),  # noqa: DTZ005  # the naive clock the failure logger stamps attempts with
+        "litellm_params": {
+            "timeout": request_kwargs.get("timeout"),
+            "client_side_timeout": request_kwargs.get("client_side_timeout"),
+            "cooldown_time": (deployment.get("litellm_params") or {}).get("cooldown_time"),
+            **(dict(logged_params) if isinstance(logged_params, Mapping) else {}),
+            "model_info": deployment.get("model_info"),
+            metadata_key: request_kwargs.get(metadata_key),
+        },
+    }

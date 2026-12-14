@@ -208,6 +208,8 @@ from litellm.router_utils.cooldown_handlers import (
     _first_present,  # pyright: ignore[reportPrivateUsage] - shared internal helper across router_utils submodules, matching the other cooldown_handlers imports on this line
     async_get_cooldown_deployments,
     async_get_cooldown_deployments_with_debug_info,
+    failed_attempt_call_details,
+    failure_logging_skipped_attempt,
     get_cooldown_deployments,
     is_advisor_orchestration_failure,
     is_background_response_cost_poll_not_found,
@@ -334,6 +336,7 @@ from litellm.types.services import ServiceTypes
 from litellm.types.utils import (
     AUTOROUTER_CLASSIFIER_CALL_ORIGIN,
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
+    CallTypes,
     CustomPricingLiteLLMParams,
     GenericBudgetConfigType,
     LiteLLMBatch,
@@ -354,6 +357,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     ModelResponse,
     Rules,
+    async_post_call_failure_deployment_hook,
     function_setup,
     get_llm_provider,
     get_non_default_completion_params,
@@ -5792,6 +5796,12 @@ class Router:
         )
         if fallback_error is None:
             raise stream_error
+        await self._areport_failed_attempt(
+            exception=_mid_stream_retry_trigger(fallback_error),
+            deployment_id=routed_deployment_id(initial_kwargs),
+            kwargs=initial_kwargs,
+            failure_hook_call_type=CallTypes.aanthropic_messages.value,
+        )
         outcome: Final = await self._aanthropic_messages_retry_same_group(fallback_error, initial_kwargs)
         match outcome:
             case _AnthropicStreamRetryOpened(response=retried, attempted_retries=attempted, max_retries=budget):
@@ -5980,6 +5990,11 @@ class Router:
                 response = await self._ageneric_api_call_with_fallbacks_anthropic_messages_attempt(**retry_kwargs)
             except Exception as retry_error:  # noqa: BLE001  # every failure of a retry before its stream opens is the fallback chain's to judge
                 wrapped = _anthropic_stream_fallback_error_for_raised(retry_error, model_group, False)
+                await self._areport_failed_attempt(
+                    exception=retry_error,
+                    deployment_id=getattr(retry_error, "failed_deployment_id", None),
+                    kwargs=retry_kwargs,
+                )
                 if wrapped is None:
                     return _AnthropicStreamRetriesExhausted(
                         _anthropic_stream_pre_content_error(retry_error, model_group)
@@ -8174,6 +8189,9 @@ class Router:
                     # recent exception instead of the first one.
                     original_exception = e
 
+                    await self._areport_failed_attempt(
+                        exception=e, deployment_id=getattr(e, "failed_deployment_id", None), kwargs=kwargs
+                    )
                     ## LOGGING
                     kwargs = self.log_retry(kwargs=kwargs, e=e)
                     remaining_retries = num_retries - current_attempt - 1
@@ -8599,6 +8617,40 @@ class Router:
             return key
 
         return None
+
+    async def _areport_failed_attempt(
+        self,
+        exception: Exception,
+        deployment_id: str | None,
+        kwargs: Mapping[str, object],
+        failure_hook_call_type: str | None = None,
+    ) -> None:
+        """Report one failed attempt to the per-deployment failure path, which a request whose logging
+        object already reported a failure skips for every attempt after that one.
+
+        ``failure_hook_call_type`` names the call type for the deployment failure hook, for a failure the
+        wrapped provider call never raised and so never reported to it itself: a stream's own error frame
+        arrives after that call returned, and reaches no other failure path.
+        """
+        if deployment_id is None:
+            return
+        if failure_hook_call_type is None and not failure_logging_skipped_attempt(kwargs, exception):
+            return
+        try:
+            if failure_hook_call_type is not None:
+                await async_post_call_failure_deployment_hook(
+                    request_data=kwargs, exception=exception, call_type=failure_hook_call_type
+                )
+            self.deployment_callback_on_failure(
+                failed_attempt_call_details(self, deployment_id, exception, kwargs),
+                completion_response=None,
+                start_time=None,
+                end_time=None,
+            )
+        except Exception as report_error:  # noqa: BLE001  # the attempt's own failure is what the caller must see
+            verbose_router_logger.exception(
+                "Reporting the failed attempt of deployment %s raised: %s", deployment_id, report_error
+            )
 
     def deployment_callback_on_failure(
         self,

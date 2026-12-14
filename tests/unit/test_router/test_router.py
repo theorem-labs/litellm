@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import uuid
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -25105,3 +25106,150 @@ async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_s
     wrapped.adopt_fallback_headers(fallback)
 
     assert wrapped.partial_response_on_disconnect().response.usage.output_tokens == primary_tokens + fallback_tokens
+
+
+# =====================================================================
+# A /v1/messages stream's own error frame is a failed attempt of its deployment
+# =====================================================================
+
+
+def _anthropic_messages_cooldown_pool_router(
+    deployment_ids: tuple[str, ...] = ("pool-a", "pool-b"), num_retries: int = 1
+) -> Router:
+    """A /v1/messages group whose deployments cool down on their first refused or failed answer."""
+    return Router(
+        model_list=[
+            {
+                "model_name": "glm",
+                "litellm_params": {"model": f"anthropic/glm-{deployment_id}", "api_key": "sk-test"},
+                "model_info": {
+                    "id": deployment_id,
+                    "allowed_fails_policy": {
+                        "RateLimitErrorAllowedFails": 0,
+                        "InternalServerErrorAllowedFails": 0,
+                    },
+                },
+            }
+            for deployment_id in deployment_ids
+        ],
+        num_retries=num_retries,
+        fallbacks=[],
+    )
+
+
+def _anthropic_messages_pool_deployment_id(litellm_model: str) -> str:
+    return litellm_model.removeprefix("anthropic/glm-")
+
+
+def _proxy_logging_object_for_pool() -> object:
+    """The proxy builds one Logging object per request and hands it to the router, so every attempt of
+    that request runs its failure callbacks through the same one."""
+    logging_obj, _ = litellm.utils.function_setup(
+        "anthropic_messages",
+        litellm.utils.Rules(),
+        datetime.now(),
+        model="glm",
+        messages=[{"role": "user", "content": "ping"}],
+        litellm_call_id=str(uuid.uuid4()),
+    )
+    return logging_obj
+
+
+def _anthropic_messages_rate_limited_before_content():
+    return _AnthropicMessagesFakeByteStream(
+        [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    )
+
+
+class _AnthropicMessagesDeploymentFailureRecorder(CustomLogger):
+    """Records which deployment each failed attempt was reported for, and what it failed with."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[tuple[object, type]] = []
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        exception: Exception,
+        call_type: object,
+        fallback_depth: int | None = None,
+    ) -> None:
+        metadata: Final = request_data.get("litellm_metadata")
+        model_info: Final = metadata.get("model_info") if isinstance(metadata, Mapping) else None
+        deployment_id: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
+        self.failures.append((deployment_id, type(exception)))
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_before_content_cools_its_own_deployment():
+    """A rate_limit_error frame sent before any content is that deployment's refusal, so it cools and the
+    retry runs on the other deployment of the group, whose stream is the one the client reads."""
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    called: Final = [_anthropic_messages_pool_deployment_id(model) for model, _, _ in provider.calls]
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == [called[0]]
+    assert sorted(called) == ["pool-a", "pool-b"]
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_before_content_reaches_the_deployment_failure_hook(monkeypatch: pytest.MonkeyPatch):
+    """The frame never reaches the wrapped provider call's own failure path, so the stream reports it to the
+    deployment failure hook itself, once, as the class the same answer raises before a stream opens."""
+    recorder: Final = _AnthropicMessagesDeploymentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_retried_stream
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    [chunk async for chunk in stream]
+
+    refused_on: Final = _anthropic_messages_pool_deployment_id(provider.calls[0][0])
+    assert recorder.failures == [(refused_on, litellm.RateLimitError)]
+
+
+@pytest.mark.asyncio
+async def test_an_error_frame_no_attempt_can_take_over_cools_nothing():
+    """With no retry left and no other deployment, the frame reaches the client as the provider sent it, so
+    the stream has no failed attempt to report."""
+    router: Final = _anthropic_messages_cooldown_pool_router(("pool-a",), num_retries=0)
+    provider: Final = _AnthropicMessagesScriptedProvider(_anthropic_messages_rate_limited_before_content)
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_rate_limit_error_chunk()]
+    assert await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None) == []
+    assert len(provider.calls) == 1
+
+
+def _anthropic_messages_pool_internal_server_error():
+    raise litellm.InternalServerError(message="glm is down", model="glm", llm_provider="anthropic")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_retry_of_a_stream_cools_the_deployment_it_ran_on():
+    """The retry a frame opened is an attempt of its own: when it fails before its stream opens, its
+    deployment cools too, so the frame's deployment and the retry's both stop taking calls."""
+    router: Final = _anthropic_messages_cooldown_pool_router()
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_rate_limited_before_content, _anthropic_messages_pool_internal_server_error
+    )
+
+    stream = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_logging_obj=_proxy_logging_object_for_pool()
+    )
+    with pytest.raises(litellm.InternalServerError):
+        [chunk async for chunk in stream]
+
+    cooled: Final = await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+    assert sorted(cooled) == ["pool-a", "pool-b"]
