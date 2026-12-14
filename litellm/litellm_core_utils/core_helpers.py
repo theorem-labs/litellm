@@ -1,6 +1,7 @@
 # What is this?
 ## Helper utilities
 import copy
+import datetime
 import logging
 import re
 from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -367,6 +368,41 @@ def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapp
     if isinstance(litellm_metadata, Mapping) and "used_client_oauth_token" in litellm_metadata:
         return litellm_metadata["used_client_oauth_token"]
     return metadata.get("used_client_oauth_token") if isinstance(metadata, Mapping) else None
+
+
+def mark_router_stream_failure(logging_obj: object, exception: Exception, raw_chunks: object = None) -> None:
+    context: Final = getattr(logging_obj, "_router_stream_failure_context", None)
+    if not isinstance(context, dict) or context.get("active") is not True:
+        return
+    committed: Final = context.get("committed")
+    if raw_chunks is not None and callable(committed) and committed(raw_chunks):
+        return
+    setattr(exception, "_litellm_router_stream_failure", True)  # noqa: B010  # defer stream accounting to the router
+    ended: Final = context.setdefault("ended", datetime.datetime.now())  # noqa: DTZ005  # matches logging timestamps
+    setattr(exception, "_litellm_attempt_end_time", ended)  # noqa: B010  # freeze the provider failure time
+
+
+async def report_router_stream_failure(
+    logging_obj: object, exception: Exception, raw_chunks: object = None, frame: bytes | None = None
+) -> None:
+    context: Final = getattr(logging_obj, "_router_stream_failure_context", None)
+    if not isinstance(context, dict) or context.get("active") is not True:
+        return
+    committed: Final = context.get("committed")
+    if raw_chunks is not None and callable(committed) and committed(raw_chunks):
+        return
+    report: Final = context.get("report")
+    if not callable(report):
+        return
+    ended: Final = context.setdefault("ended", datetime.datetime.now())  # noqa: DTZ005  # matches logging timestamps
+    try:
+        reported: Final = await report(exception, frame)
+    except Exception as report_error:  # noqa: BLE001  # stream logging must preserve the provider failure
+        verbose_logger.exception("Could not report routed stream failure: %s", report_error)
+        return
+    if reported:
+        setattr(exception, "_litellm_router_stream_failure", True)  # noqa: B010  # the router already reported this failure
+        setattr(exception, "_litellm_attempt_end_time", ended)  # noqa: B010  # freeze the provider failure time
 
 
 def get_litellm_metadata_from_kwargs(kwargs: dict):
