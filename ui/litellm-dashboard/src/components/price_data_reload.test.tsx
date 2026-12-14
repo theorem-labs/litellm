@@ -20,10 +20,17 @@ vi.mock("./networking", () => ({
   scheduleModelCostMapReload: vi.fn(),
 }));
 
-const unscheduledStatus = { scheduled: false, interval_hours: null, last_run: null, next_run: null };
+const unscheduledStatus = {
+  scheduled: false,
+  interval_hours: null,
+  interval_minutes: null,
+  last_run: null,
+  next_run: null,
+};
 const scheduledStatus = {
   scheduled: true,
   interval_hours: 6,
+  interval_minutes: null,
   last_run: null,
   next_run: "2026-01-21T00:00:00Z",
 };
@@ -161,5 +168,20 @@ describe("PriceDataReload", () => {
 
     await waitFor(() => expect(cancelModelCostMapReload).toHaveBeenCalledWith("sk-test"));
     expect(toast.success).toHaveBeenCalledWith("Periodic reload cancelled successfully");
+  });
+
+  it("names the interval in the unit the schedule holds", async () => {
+    vi.mocked(getModelCostMapReloadStatus).mockResolvedValue(scheduledStatus);
+    const { unmount } = render(<PriceDataReload accessToken="sk-test" />);
+    expect(await screen.findByText("Scheduled every 6 hours")).toBeInTheDocument();
+    unmount();
+
+    vi.mocked(getModelCostMapReloadStatus).mockResolvedValue({
+      ...scheduledStatus,
+      interval_hours: 1,
+      interval_minutes: 15,
+    });
+    render(<PriceDataReload accessToken="sk-test" />);
+    expect(await screen.findByText("Scheduled every 15 minutes")).toBeInTheDocument();
   });
 });
