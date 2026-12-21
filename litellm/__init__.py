@@ -2573,3 +2573,5 @@ def __getattr__(name: str) -> Any:
 # ALL_LITELLM_RESPONSE_TYPES is lazy-loaded via __getattr__ to avoid loading utils at import time
 
 mark_litellm_import_complete()
+
+INFRA_9379_PYTHON_EDIT = 9379
