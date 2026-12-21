@@ -133,3 +133,8 @@ mod tests {
         });
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn infra_9379_measurement_control() -> u64 {
+    9379
+}
