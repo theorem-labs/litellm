@@ -332,16 +332,35 @@ native_uv = (
 Path("/tmp/native-uv.toml").write_text(native_uv)
 PY
 
+FROM builder-base AS rust-chef
+RUN cargo install --locked --version 0.1.74 --root /opt/cargo-chef cargo-chef
+ENV PATH="/opt/cargo-chef/bin:${PATH}"
+
+FROM rust-chef AS rust-recipe
+COPY .cargo/ /app/.cargo/
+COPY litellm-rust/ /app/litellm-rust/
+WORKDIR /app/litellm-rust
+RUN cargo chef prepare --recipe-path /tmp/rust-recipe.json
+
+FROM rust-chef AS rust-deps
+COPY .cargo/ /app/.cargo/
+COPY --from=rust-recipe /tmp/rust-recipe.json /tmp/rust-recipe.json
+WORKDIR /app/litellm-rust
+RUN PYO3_PYTHON=/usr/bin/python3.13 PYO3_BUILD_EXTENSION_MODULE=1 \
+    cargo chef cook --release --locked --package litellm-python-bridge --features extension-module \
+      --target-dir /app/litellm-rust/target --recipe-path /tmp/rust-recipe.json
+
 FROM builder-base AS rust-native
 COPY --from=rust-config /tmp/native-pyproject.toml /app/pyproject.toml
 COPY --from=rust-config /tmp/native-uv.toml /app/native-uv.toml
 COPY rust-toolchain.toml /app/rust-toolchain.toml
 COPY .cargo/ /app/.cargo/
+COPY --from=rust-deps /app/litellm-rust/target/ /app/litellm-rust/target/
+COPY --from=rust-deps /root/.cargo/registry/ /root/.cargo/registry/
 COPY litellm-rust/ /app/litellm-rust/
 # Cargo fingerprints a package by its newest source path and mtime. Making
 # each manifest uniquely newer keeps that fingerprint stable across copies.
-RUN rm -rf /app/litellm-rust/target && \
-    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
     find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
 # The 3000 s bound is less than three times the 1570.9 s longest healthy
 # build, so one bounded attempt fits within the 90-minute image job.
@@ -364,10 +383,11 @@ RUN fetch() { \
     }; \
     mkdir -p /app/litellm/rust_bridge /tmp/native-wheel && \
     touch /app/litellm/__init__.py /app/litellm/rust_bridge/__init__.py && \
+    rustc --version && cargo --version && \
     fetch 3000 rust-native uvx --config-file /app/native-uv.toml \
       --exclude-newer "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/native-uv.toml", "rb"))["exclude-newer"])')" \
       --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
-      maturin pep517 build-wheel -i /usr/bin/python3.13 --out /tmp/native-wheel
+      maturin pep517 build-wheel -v -i /usr/bin/python3.13 --out /tmp/native-wheel
 
 FROM builder-base AS wheel
 
