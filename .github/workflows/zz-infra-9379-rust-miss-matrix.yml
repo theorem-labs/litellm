@@ -36,13 +36,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Prepare the pinned native build environment
         id: prepare
         run: |
-          [[ "$(git rev-parse HEAD^)" == "$SOURCE" ]]
+          git merge-base --is-ancestor "$SOURCE" HEAD
           git diff --exit-code "$SOURCE" -- docker/Dockerfile.non_root rust-toolchain.toml pyproject.toml litellm-rust .cargo
           mkdir "$RUNNER_TEMP/rust-miss-report"
           {

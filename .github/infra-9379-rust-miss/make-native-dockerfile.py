@@ -14,7 +14,8 @@ print(r'''
 RUN curl --fail --silent --show-error --location --retry 4 --output /tmp/rust-pin.tar.xz \
         https://static.rust-lang.org/dist/rust-1.98.0-x86_64-unknown-linux-gnu.tar.xz && \
     printf '%s  %s\n' ed8ee2df70909c88cbaf87a6cfa3920dac00b537de12a6abe6906641e0f5952f /tmp/rust-pin.tar.xz | sha256sum --check - && \
-    mkdir /tmp/rust-pin && tar -C /tmp/rust-pin --strip-components=1 -xf /tmp/rust-pin.tar.xz && \
+    mkdir /tmp/rust-pin && \
+    bash -o pipefail -c 'xz --decompress --stdout /tmp/rust-pin.tar.xz | tar -C /tmp/rust-pin --strip-components=1 -xf -' && \
     /tmp/rust-pin/install.sh --prefix=/opt/rust-pin --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu && \
     rm -rf /tmp/rust-pin /tmp/rust-pin.tar.xz
 ENV PATH="/opt/rust-pin/bin:${PATH}"
