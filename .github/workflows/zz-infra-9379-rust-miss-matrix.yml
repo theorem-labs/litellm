@@ -1,0 +1,109 @@
+name: infra-9379 Rust miss matrix
+
+on:
+  push:
+    branches: [infra-9379-proto/rust-miss-matrix]
+    paths:
+      - .github/workflows/zz-infra-9379-rust-miss-matrix.yml
+      - .github/infra-9379-rust-miss/**
+
+permissions:
+  contents: read
+
+cache-mode: read
+
+concurrency:
+  group: infra-9379-rust-miss-${{ github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: native (${{ matrix.profile }})
+    if: ${{ github.repository == 'theorem-labs/litellm' && github.ref == 'refs/heads/infra-9379-proto/rust-miss-matrix' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [fat, thin]
+    env:
+      PROFILE: ${{ matrix.profile }}
+      SOURCE: cc556956cbfed4d49f4acaec3155cd85d1ffb29b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Prepare the pinned native build environment
+        id: prepare
+        run: |
+          [[ "$(git rev-parse HEAD^)" == "$SOURCE" ]]
+          git diff --exit-code "$SOURCE" -- docker/Dockerfile.non_root rust-toolchain.toml pyproject.toml litellm-rust .cargo
+          mkdir "$RUNNER_TEMP/rust-miss-report"
+          {
+            git show -s --format='source=%H tree=%T %s' "$SOURCE"
+            date -u '+prepare_utc=%Y-%m-%dT%H:%M:%SZ'
+            printf 'host_logical_cpus=%s\n' "$(nproc)"
+            lscpu
+            free -h
+            df -h /
+            docker version
+            docker buildx version
+          } | tee "$RUNNER_TEMP/rust-miss-report/environment.log"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/android
+          python3 .github/infra-9379-rust-miss/make-native-dockerfile.py docker/Dockerfile.non_root > "$RUNNER_TEMP/Dockerfile.native"
+          cp "$RUNNER_TEMP/Dockerfile.native" "$RUNNER_TEMP/rust-miss-report/Dockerfile.native"
+          /usr/bin/time -f 'native environment seconds=%e' docker buildx build --load --provenance=false \
+            --platform linux/amd64 --progress plain --file "$RUNNER_TEMP/Dockerfile.native" \
+            --target rust-native --tag "c3-rust-miss:$PROFILE" . 2>&1 | tee "$RUNNER_TEMP/rust-miss-report/prepare.log"
+          cpus=$(python3 -c 'import os; c=sorted(os.sched_getaffinity(0)); assert len(c)>=2,c; print(",".join(map(str,c[:2])))')
+          docker run -d --init --name c3-rust-miss --cpuset-cpus "$cpus" --memory 8g --memory-swap 8g \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/.github/infra-9379-rust-miss,dst=/probe,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/rust-miss-report,dst=/report" \
+            "c3-rust-miss:$PROFILE" sleep infinity
+          docker inspect --format 'cpuset={{.HostConfig.CpusetCpus}} memory={{.HostConfig.Memory}}' c3-rust-miss
+          docker exec c3-rust-miss nproc
+
+      - name: Cold baseline and original binary
+        run: docker exec c3-rust-miss bash /probe/measure-native.sh "$PROFILE" cold
+
+      - name: Edited bridge with a clean target
+        run: docker exec c3-rust-miss bash /probe/measure-native.sh "$PROFILE" edited-clean
+
+      - name: Edited bridge with restored dependencies
+        run: docker exec c3-rust-miss bash /probe/measure-native.sh "$PROFILE" edited-reused
+
+      - name: Upload timing records and native binaries
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-miss-results-${{ matrix.profile }}
+          path: |
+            ${{ runner.temp }}/rust-miss-report/*.json
+            ${{ runner.temp }}/rust-miss-report/*.log
+            ${{ runner.temp }}/rust-miss-report/*.sha256
+            ${{ runner.temp }}/rust-miss-report/*.whl
+            ${{ runner.temp }}/rust-miss-report/*.so
+            ${{ runner.temp }}/rust-miss-report/Dockerfile.native
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload the unedited thin dependency seed
+        if: ${{ matrix.profile == 'thin' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-miss-thin-seed
+          path: ${{ runner.temp }}/rust-miss-report/thin-*.tar
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 3
+
+      - name: Remove the scratch container
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: docker rm --force c3-rust-miss
