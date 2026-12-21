@@ -117,9 +117,9 @@ async def test_settle_not_committed_when_ledger_row_absent() -> None:
 
 @pytest.mark.asyncio
 async def test_settle_ledger_read_connect_error_does_not_requeue() -> None:
-    """RED FIRST (Upstream60060 probe): when the ledger read fails with ConnectError
-    during a restart, the outcome is unknown. The batch must NOT be requeued (would
-    double-count if the COMMIT applied). It raises RollupBatchUnconfirmed."""
+    """When the ledger read fails with ConnectError during a restart, the outcome is
+    unknown. The batch must NOT be requeued (would double-count if the COMMIT applied).
+    It raises RollupBatchUnconfirmed."""
     prisma: Final = MagicMock()
     prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(
         side_effect=httpx.ConnectError("db down")
@@ -143,23 +143,36 @@ async def test_settle_ledger_read_generic_error_does_not_requeue() -> None:
 # --- model usage flush with ledger ---
 
 def _p1017_engine_error() -> Exception:
-    """The error prisma raises for a P1017 (ConnectionClosed) reply with meta: null.
-    handle_response_errors (prisma/engine/utils.py:200) falls through to DataError
-    because P1017 is not in ERROR_MAPPING."""
-    import prisma.errors
+    """Capture the real exception prisma raises for a P1017 (ConnectionClosed) reply with
+    meta: null by calling handle_response_errors. At prisma 0.15.0 this is AttributeError
+    because line 184 calls .get on a None meta."""
+    from prisma.engine.utils import handle_response_errors
 
-    return prisma.errors.DataError(
-        {"error": "Error in connector: db error: ERROR: connection closed",
-         "user_facing_error": {"error_code": "P1017", "is_panic": False,
-                               "message": "Server has closed the connection.", "meta": None}}
-    )
+    resp: Final = MagicMock()
+    resp.status = 500
+    data: Final = [{"error": "Error in connector: connection closed",
+                    "user_facing_error": {"error_code": "P1017", "is_panic": False,
+                                          "message": "Server has closed the connection.", "meta": None}}]
+    try:
+        handle_response_errors(resp, data)
+    except Exception as e:
+        return e
+    raise AssertionError("handle_response_errors did not raise for P1017 meta=null")
 
 
 def _malformed_reply_error() -> Exception:
-    """The error from handle_response_errors when user_facing_error is None in the
-    engine reply: AttributeError on user_facing.get('error_code') (utils.py:160)."""
-    return AttributeError("'NoneType' object has no attribute 'get'")
+    """Capture the real exception prisma raises when user_facing_error is None in the
+    engine reply by calling handle_response_errors."""
+    from prisma.engine.utils import handle_response_errors
 
+    resp: Final = MagicMock()
+    resp.status = 500
+    data: Final = [{"error": "some error", "user_facing_error": None}]
+    try:
+        handle_response_errors(resp, data)
+    except Exception as e:
+        return e
+    raise AssertionError("handle_response_errors did not raise for malformed reply")
 
 
 @pytest.mark.asyncio
@@ -174,7 +187,7 @@ async def test_model_flush_writes_ledger_via_execute_raw() -> None:
 
 @pytest.mark.asyncio
 async def test_model_flush_returns_on_committed_ambiguous_error() -> None:
-    batcher: Final = _FakeBatcher(commit_error=httpx.ReadTimeout("P1017 connection closed"))
+    batcher: Final = _FakeBatcher(commit_error=httpx.ReadTimeout("connection lost"))
     prisma: Final = _prisma_with_batcher(batcher)
     prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=MagicMock())
     result: Final = await flush_model_usage_transactions(prisma, [_model_transaction()], n_retry_times=0)
@@ -183,7 +196,7 @@ async def test_model_flush_returns_on_committed_ambiguous_error() -> None:
 
 @pytest.mark.asyncio
 async def test_model_flush_raises_not_committed_on_absent_ledger() -> None:
-    batcher: Final = _FakeBatcher(commit_error=httpx.ReadTimeout("P1017 connection closed"))
+    batcher: Final = _FakeBatcher(commit_error=httpx.ReadTimeout("connection lost"))
     prisma: Final = _prisma_with_batcher(batcher)
     prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=None)
     with pytest.raises(RollupBatchNotCommitted):
@@ -192,7 +205,7 @@ async def test_model_flush_raises_not_committed_on_absent_ledger() -> None:
 
 @pytest.mark.asyncio
 async def test_model_flush_unconfirmed_on_ledger_read_error() -> None:
-    batcher: Final = _FakeBatcher(commit_error=httpx.ReadTimeout("P1017"))
+    batcher: Final = _FakeBatcher(commit_error=httpx.ReadTimeout("connection lost"))
     prisma: Final = _prisma_with_batcher(batcher)
     prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(
         side_effect=httpx.ConnectError("db down")
@@ -202,21 +215,30 @@ async def test_model_flush_unconfirmed_on_ledger_read_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_model_flush_p1017_data_error_is_not_settled() -> None:
-    """A P1017 (ConnectionClosed) through handle_response_errors produces a DataError.
-    The DataError guard re-raises it directly without settlement."""
-    from prisma.errors import DataError
-
+async def test_model_flush_p1017_settles_via_ledger() -> None:
+    """A real P1017 (ConnectionClosed) with meta=null through handle_response_errors
+    raises AttributeError, which goes through settlement (not caught by the DataError
+    guard). When the ledger row is present, the batch committed."""
     batcher: Final = _FakeBatcher(commit_error=_p1017_engine_error())
     prisma_mock: Final = _prisma_with_batcher(batcher)
-    with pytest.raises(DataError):
+    prisma_mock.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=MagicMock())
+    result: Final = await flush_model_usage_transactions(prisma_mock, [_model_transaction()], n_retry_times=0)
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_model_flush_p1017_absent_ledger_requeues() -> None:
+    """A real P1017 with absent ledger row is requeued."""
+    batcher: Final = _FakeBatcher(commit_error=_p1017_engine_error())
+    prisma_mock: Final = _prisma_with_batcher(batcher)
+    prisma_mock.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=None)
+    with pytest.raises(RollupBatchNotCommitted):
         await flush_model_usage_transactions(prisma_mock, [_model_transaction()], n_retry_times=0)
 
 
 @pytest.mark.asyncio
 async def test_model_flush_malformed_reply_settles_via_ledger() -> None:
-    """The malformed-reply AttributeError goes through settlement because it is not a
-    DataError, ConnectError, or lock_timeout."""
+    """The malformed-reply AttributeError goes through settlement."""
     batcher: Final = _FakeBatcher(commit_error=_malformed_reply_error())
     prisma_mock: Final = _prisma_with_batcher(batcher)
     prisma_mock.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=MagicMock())
