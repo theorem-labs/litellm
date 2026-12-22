@@ -9,6 +9,7 @@ ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516
 # Checksum from https://www.pgbouncer.org/downloads/ (the Wolfi repo only carries 1.24.x)
 ARG PGBOUNCER_VERSION=1.26.0
 ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
+ARG C3_RUST_SEED_IMAGE=c3-empty-rust-seed
 
 # Retries of network fetches. Each RUN that fetches from the network defines
 # the same shell function, fetch, at its start, and runs each fetching command
@@ -332,6 +333,10 @@ native_uv = (
 Path("/tmp/native-uv.toml").write_text(native_uv)
 PY
 
+FROM scratch AS c3-empty-rust-seed
+COPY docker/c3-native-seed.py /empty-seed
+FROM ${C3_RUST_SEED_IMAGE} AS c3-rust-seed
+
 FROM builder-base AS rust-native
 COPY --from=rust-config /tmp/native-pyproject.toml /app/pyproject.toml
 COPY --from=rust-config /tmp/native-uv.toml /app/native-uv.toml
@@ -340,9 +345,15 @@ COPY .cargo/ /app/.cargo/
 COPY litellm-rust/ /app/litellm-rust/
 # Cargo fingerprints a package by its newest source path and mtime. Making
 # each manifest uniquely newer keeps that fingerprint stable across copies.
-RUN rm -rf /app/litellm-rust/target && \
-    find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
+RUN find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -exec touch -d @946684800 {} + && \
     find /app/litellm-rust -path /app/litellm-rust/target -prune -o -type f -name Cargo.toml -exec touch -d @946684801 {} +
+COPY docker/c3-native-seed.py /tmp/c3-native-seed.py
+ARG C3_REQUIRE_SEED=0
+RUN --mount=type=bind,from=c3-rust-seed,target=/c3-seed \
+    python3.13 /tmp/c3-native-seed.py restore && \
+    if [ "$C3_REQUIRE_SEED" = 1 ]; then \
+      test -d /app/litellm-rust/target/release || { echo 'Required native seed did not install; stop before cold compilation' >&2; exit 1; }; \
+    fi
 # The 3000 s bound is less than three times the 1570.9 s longest healthy
 # build, so one bounded attempt fits within the 90-minute image job.
 # Cargo keeps completed target units across attempts. A stopped download can
@@ -362,12 +373,36 @@ RUN fetch() { \
         sleep "$w"; n=$((n + 1)); \
       done; \
     }; \
+    native_host() { \
+      printf 'native_host_boundary=%s nproc=%s\n' "$1" "$(nproc)"; \
+      awk -F: '/^model name/ { print "cpu_model=" $2; exit }' /proc/cpuinfo; \
+      grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; \
+      if [ -r /proc/pressure/cpu ]; then cat /proc/pressure/cpu; fi; \
+    }; \
+    native_host before; \
+    trap 'native_host after' EXIT; \
     mkdir -p /app/litellm/rust_bridge /tmp/native-wheel && \
     touch /app/litellm/__init__.py /app/litellm/rust_bridge/__init__.py && \
+    rustc --version && cargo --version && \
     fetch 3000 rust-native uvx --config-file /app/native-uv.toml \
       --exclude-newer "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/native-uv.toml", "rb"))["exclude-newer"])')" \
       --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
-      maturin pep517 build-wheel -i /usr/bin/python3.13 --out /tmp/native-wheel
+      maturin pep517 build-wheel -v -i /usr/bin/python3.13 --out /tmp/native-wheel
+
+FROM rust-native AS c3-native-seed-key
+RUN python3.13 /tmp/c3-native-seed.py inputs > /tmp/c3-native-seed-inputs.json
+
+FROM scratch AS c3-native-seed-export
+COPY --from=c3-native-seed-key /tmp/c3-native-seed-inputs.json /inputs.json
+COPY --from=c3-native-seed-key /app/litellm-rust/ /litellm-rust/
+COPY --from=rust-native /root/.cargo/registry/ /cargo-registry/
+
+FROM rust-native AS c3-native-verified
+COPY docker/c3-native-wheel-check.py /tmp/c3-native-wheel-check.py
+RUN --network=none python3.13 /tmp/c3-native-wheel-check.py
+
+FROM scratch AS c3-native-result
+COPY --from=c3-native-verified /tmp/c3-native.sha256 /native.sha256
 
 FROM builder-base AS wheel
 
