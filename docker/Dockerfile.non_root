@@ -387,7 +387,10 @@ RUN fetch() { \
     fetch 3000 rust-native uvx --config-file /app/native-uv.toml \
       --exclude-newer "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/native-uv.toml", "rb"))["exclude-newer"])')" \
       --from "$(python3.13 -c 'import tomllib; print(tomllib.load(open("/app/pyproject.toml", "rb"))["build-system"]["requires"][0])')" \
-      maturin pep517 build-wheel -v -i /usr/bin/python3.13 --out /tmp/native-wheel
+      maturin pep517 build-wheel --timings -v -i /usr/bin/python3.13 --out /tmp/native-wheel
+
+FROM scratch AS c3-rust-timings
+COPY --from=rust-native /app/litellm-rust/target/cargo-timings/cargo-timing.html /cargo-timing.html
 
 FROM rust-native AS c3-native-seed-key
 RUN python3.13 /tmp/c3-native-seed.py inputs > /tmp/c3-native-seed-inputs.json
