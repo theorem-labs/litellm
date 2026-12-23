@@ -13370,16 +13370,9 @@ class Router:
 
     @staticmethod
     def _request_routing_caller(kwargs: Mapping[str, object] | None) -> "UserAPIKeyAuth | None":
-        if kwargs is None:
-            return None
-        from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy imports the router
+        from litellm.proxy.auth.request_routing import request_routing_caller  # noqa: PLC0415  # proxy imports the router
 
-        metadata: Final = kwargs.get(get_tag_metadata_variable_name_from_kwargs(kwargs))
-        if not isinstance(metadata, Mapping):
-            return None
-        fields: Final = cast(Mapping[str, object], metadata)  # cast-ok: proxy metadata is keyed by field name
-        caller: Final = fields.get("user_api_key_auth")
-        return caller if isinstance(caller, UserAPIKeyAuth) else None
+        return request_routing_caller(kwargs)
 
     @staticmethod
     def _account_candidate_policy(
