@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from typing import Final
 
 import httpx
@@ -26,10 +26,12 @@ from fastapi import FastAPI
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LitellmUserRoles
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.router import LiteLLM_Params
 from litellm.utils import _model_cache, get_valid_models
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 _ANTHROPIC_MODELS_URL: Final = "https://api.anthropic.com/v1/models"
 _DISCOVERED_MODEL_ID: Final = "claude-discovered-model"
@@ -81,6 +83,20 @@ def _anthropic_models_page(model_id: str) -> dict[str, object]:
         "first_id": model_id,
         "last_id": model_id,
     }
+
+
+@contextmanager
+def _signed_in_as(app: FastAPI, caller: UserAPIKeyAuth) -> Generator[None]:
+    """``user_api_key_auth`` overridden to return ``caller`` as sign-in does, for each request and its body"""
+    previous: Final = app.dependency_overrides.get(user_api_key_auth)
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(caller)
+    try:
+        yield
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(user_api_key_auth, None)
+        else:
+            app.dependency_overrides[user_api_key_auth] = previous
 
 
 @pytest.mark.parametrize(
@@ -232,7 +248,6 @@ def test_provider_discovery_for_independent_cache_keys_runs_concurrently(
 )
 def test_file_and_batch_requests_keep_serving_while_team_credential_discovery_is_held(
     app: FastAPI,
-    auth_as: Callable[..., AbstractContextManager[object]],
     discovering_proxy: DiscoveryCacheClock,
     monkeypatch: pytest.MonkeyPatch,
     method: str,
@@ -331,7 +346,8 @@ def test_file_and_batch_requests_keep_serving_while_team_credential_discovery_is
         assert provider_route.calls.last.request.headers["authorization"] == "Bearer sk-test"
         return probe, models_route.call_count, provider_route.call_count
 
-    with respx.mock(assert_all_called=True) as upstream, auth_as(LitellmUserRoles.PROXY_ADMIN):
+    admin: Final = UserAPIKeyAuth(api_key="sk-test-key", user_id="test-user-id", user_role=LitellmUserRoles.PROXY_ADMIN)
+    with respx.mock(assert_all_called=True) as upstream, _signed_in_as(app, admin):
         probe, discovery_calls, provider_calls = asyncio.run(scenario(upstream))
 
     assert probe.status_code == 200, probe.text

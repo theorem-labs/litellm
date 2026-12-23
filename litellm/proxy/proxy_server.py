@@ -416,6 +416,7 @@ from litellm.proxy.auth.model_checks import (
     run_provider_discovery,
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
+from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY, load_request_routing_hooks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     _fetch_global_spend_with_event_coordination,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     fetch_global_spend_with_event_coordination,
@@ -786,6 +787,7 @@ from litellm.proxy.spend_tracking.spend_event_producer import (
     SpendEventProducer,
     build_spend_event_producer,
 )
+from litellm.types.proxy.request_routing import RequestRoutingHooks
 
 try:
     from litellm.proxy.enterprise_billing.billing_metrics import (
@@ -1183,6 +1185,7 @@ def cleanup_router_config_variables():
     user_custom_key_update = None
     user_custom_key_policy = None
     TEAM_METADATA_VALIDATOR_REGISTRY.set(None)
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks())
     TEAM_METADATA_SCHEMA_REGISTRY.set(())
     user_custom_sso = None
     user_custom_ui_sso_sign_in_handler = None
@@ -7176,6 +7179,9 @@ class ProxyConfig:
             warn_once_if_custom_auth_skips_common_checks(
                 custom_auth_configured=custom_auth is not None,
                 run_common_checks=bool(general_settings.get("custom_auth_run_common_checks", False)),
+            )
+            REQUEST_ROUTING_REGISTRY.set(
+                load_request_routing_hooks(general_settings.get("request_routing"), config_file_path)
             )
 
             log_once_if_budget_reservation_disabled(

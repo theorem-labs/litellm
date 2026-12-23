@@ -13,7 +13,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload
 
 from litellm._logging import verbose_logger
-from litellm.constants import CONSUMED_REQUEST_TAGS_METADATA_KEY, ROUTING_REQUEST_TAGS_METADATA_KEY
+from litellm.constants import (
+    CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+)
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.types.router import ConsumedRequestTagsStamp, DeploymentTypedDict, RouterErrors
 
@@ -713,7 +717,12 @@ def get_tag_metadata_variable_name_from_kwargs(
     return metadata_variable_name
 
 
-ROUTING_ONLY_INPUT_KEYS: Final = ("inherited_tags", "user_agent", ROUTING_REQUEST_TAGS_METADATA_KEY)
+ROUTING_ONLY_INPUT_KEYS: Final = (
+    "inherited_tags",
+    "user_agent",
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
+)
 TAG_ROUTING_INPUT_KEYS: Final = ("tags", *ROUTING_ONLY_INPUT_KEYS)
 
 
@@ -733,6 +742,13 @@ def routing_request_tags(request_kwargs: Mapping[str, object]) -> list[str]:
         typed_metadata: Final[Mapping[str, object]] = metadata
         return _routing_tags_in_metadata(typed_metadata)
     return get_tags_from_request_kwargs(request_kwargs)
+
+
+def routing_provider_hint(request_kwargs: Mapping[str, object]) -> str | None:
+    """The provider sign-in resolved for a bare model name of this request, read where the tag filter reads"""
+    metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+    hint: Final = metadata.get(ROUTING_PROVIDER_HINT_METADATA_KEY) if isinstance(metadata, Mapping) else None
+    return hint if isinstance(hint, str) else None
 
 
 def carried_tag_routing_inputs(request_kwargs: Mapping[str, object], target_bucket: str) -> Mapping[str, object] | None:
@@ -755,7 +771,11 @@ def carried_tag_routing_inputs(request_kwargs: Mapping[str, object], target_buck
     return MappingProxyType(
         {
             **carried_tags,
-            **{key: typed_source[key] for key in ("inherited_tags", "user_agent") if key in typed_source},
+            **{
+                key: typed_source[key]
+                for key in ("inherited_tags", "user_agent", ROUTING_PROVIDER_HINT_METADATA_KEY)
+                if key in typed_source
+            },
             ROUTING_REQUEST_TAGS_METADATA_KEY: tuple(_routing_tags_in_metadata(typed_source)),
         }
     )

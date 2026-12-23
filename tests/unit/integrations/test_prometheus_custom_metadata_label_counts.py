@@ -523,8 +523,11 @@ async def test_client_failure_ip_and_agent_labels_ignore_the_body_when_the_reque
     bucket, and the hook trusts a stamped bucket, so the caller's strings must not still be in it."""
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
     from litellm.proxy.utils import proxy_stamped_metadata_bucket
+    from tests.unit.proxy.auth.signed_in import signed_in
 
     data: Final = _body_forging_client_context()
+    request: Final = _authenticated_request(path)
+    signed_in_auth: Final = await signed_in(UserAPIKeyAuth(token="hashed-key"), request, data)
     with (
         patch(
             "litellm.proxy.litellm_pre_call_utils._add_otel_traceparent_to_data",
@@ -534,8 +537,8 @@ async def test_client_failure_ip_and_agent_labels_ignore_the_body_when_the_reque
     ):
         await add_litellm_data_to_request(
             data=data,
-            request=_authenticated_request(path),
-            user_api_key_dict=UserAPIKeyAuth(token="hashed-key"),
+            request=request,
+            user_api_key_dict=signed_in_auth,
             proxy_config=MagicMock(),
             general_settings={},
         )
@@ -568,11 +571,14 @@ async def test_client_failure_ip_and_agent_labels_are_the_proxy_values_once_the_
     """Clearing the caller's strings at the stamp leaves the finished bucket as before: it holds the proxy's own
     address and User-Agent, and a failure after that is labelled with them."""
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from tests.unit.proxy.auth.signed_in import signed_in
 
+    body: Final = _body_forging_client_context()
+    request: Final = _authenticated_request(path)
     data: Final = await add_litellm_data_to_request(
-        data=_body_forging_client_context(),
-        request=_authenticated_request(path),
-        user_api_key_dict=UserAPIKeyAuth(token="hashed-key"),
+        data=body,
+        request=request,
+        user_api_key_dict=await signed_in(UserAPIKeyAuth(token="hashed-key"), request, body),
         proxy_config=MagicMock(),
         general_settings={},
     )

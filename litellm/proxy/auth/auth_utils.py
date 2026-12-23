@@ -62,6 +62,7 @@ from litellm.router_utils.fallback_event_handlers import (
     walk_fallback_lists,
 )
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
 from litellm.types.router import CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, Deployment, server_owned_wif_fields_present
@@ -1261,14 +1262,14 @@ def _reject_setup_stripped_fields(target: Mapping[str, object], metadata_variabl
 
 def _reject_unreadable_metadata(target: Mapping[str, object]) -> None:
     """A target's metadata gets the request setup's own type check of a body's, with its 400"""
-    from litellm.proxy.litellm_pre_call_utils import (  # the setup module imports this one
-        _normalized_metadata_object,  # pyright: ignore[reportPrivateUsage]  # the setup's own check
+    from litellm.proxy.litellm_pre_call_utils import (  # noqa: PLC0415  # the setup module imports this one
+        normalized_metadata_object,
     )
 
     for bucket in _NESTED_METADATA_KEYS:
         value = target.get(bucket)
         if value is not None:
-            _normalized_metadata_object(bucket, value)
+            normalized_metadata_object(bucket, value)
 
 
 def _reject_url_valued_fallback_target(value: str) -> None:
@@ -2928,6 +2929,13 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
     # child mocks) from being misread as a pass-through dispatch.
     return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+def request_dispatched_to_adapter_pass_through(request: Request | None) -> bool:
+    """Whether the user-defined pass-through handler serving this request runs an adapter through the chat setup"""
+    scope: Final = getattr(request, "scope", None) if request is not None else None
+    endpoint: Final = scope.get("endpoint") if isinstance(scope, dict) else None
+    return getattr(endpoint, LITELLM_ADAPTER_PASS_THROUGH_ENDPOINT_MARKER, False) is True
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:

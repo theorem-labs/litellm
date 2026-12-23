@@ -43,6 +43,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGr
 from litellm.proxy.auth.auth_utils import key_fallback_model_names
 from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
 from litellm.types.agents import AgentCaller, AgentResponse
+from tests.unit.proxy.auth.signed_in import signed_in
 
 
 def _fallback_model_names(fallbacks):
@@ -744,6 +745,7 @@ class _Gateway:
         }.items():
             self._monkeypatch.setattr(proxy_server, name, value)
         self._monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        self._monkeypatch.setattr(app, "dependency_overrides", {})
         payload = {
             "model": "requested",
             "max_tokens": 5,
@@ -5265,10 +5267,11 @@ async def test_the_setup_and_the_target_check_change_the_same_metadata(
     request.client.host = "127.0.0.1"
     body: Final = {"model": "requested", "messages": [{"role": "user", "content": "hi"}]}
     hashed_key: Final = "-".join(("hashed", "key"))
+    request_body: Final = {**body, "metadata": copy.deepcopy(dict(metadata))}
     data: Final = await setup.add_litellm_data_to_request(
-        data={**body, "metadata": copy.deepcopy(dict(metadata))},
+        data=request_body,
         request=request,
-        user_api_key_dict=UserAPIKeyAuth(api_key=hashed_key),
+        user_api_key_dict=await signed_in(UserAPIKeyAuth(api_key=hashed_key), request, request_body),
         proxy_config=_MagicMock(),
         general_settings={},
         version="test",
@@ -5719,6 +5722,7 @@ async def _chat_served_by_litellm(
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(app, "dependency_overrides", {})
     monkeypatch.setenv("OPENAI_API_KEY", _DEPLOYMENT_KEY)
     called: Final[list[str]] = []
 
@@ -7190,10 +7194,11 @@ async def test_probe_exfil_router_fallbacks_api_base_never_gets_the_deployment_k
         request.headers = {"anthropic-beta": _SERVER_SIDE_FALLBACK_BETA}
         request.client = _MagicMock()
         request.client.host = "127.0.0.1"
+        request_body: Final = dict(body)
         data = await add_litellm_data_to_request(
-            data=dict(body),
+            data=request_body,
             request=request,
-            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            user_api_key_dict=await signed_in(UserAPIKeyAuth(api_key="hashed-key"), request, request_body),
             proxy_config=_MagicMock(),
             general_settings={},
             version="test",

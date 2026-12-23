@@ -3,9 +3,10 @@ import copy
 import json
 import os
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -18,6 +19,8 @@ from starlette.datastructures import Headers
 import litellm
 from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY, SERVER_STREAMING_CLASSIFICATION_MARKER
 from litellm.proxy._types import AddTeamCallback, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
+from litellm.proxy import litellm_pre_call_utils
+from litellm.proxy.auth.request_routing import prepare_request_routing, require_routing_context, with_routing
 from litellm.proxy.litellm_pre_call_utils import (
     KeyAndTeamLoggingSettings,
     LiteLLMProxyRequestSetup,
@@ -32,7 +35,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     _resolve_provider_from_deployment,
     _update_model_if_key_alias_exists,
     add_guardrails_from_policy_engine,
-    add_litellm_data_to_request,
     add_provider_specific_headers_to_request,
     check_if_token_is_service_account,
     clean_headers,
@@ -52,12 +54,38 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.constants import (
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    ROUTING_PROVIDER_HINT_METADATA_KEY,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
+from litellm.types.proxy.request_routing import AccountSelection, RequestRoutingHooks
 from litellm.types.utils import CredentialItem
+from tests.unit.proxy.auth.signed_in import signed_in
+
+if TYPE_CHECKING:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+
+async def _add_litellm_data_after_sign_in(
+    data: dict,
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: "ProxyConfig",
+    general_settings: dict[str, object] | None = None,
+    version: str | None = None,
+) -> dict:
+    """The request setup handed the auth object sign-in returns for the same request and body"""
+    return await litellm_pre_call_utils.add_litellm_data_to_request(
+        data=data,
+        request=request,
+        user_api_key_dict=await signed_in(user_api_key_dict, request, data),
+        proxy_config=proxy_config,
+        general_settings=general_settings,
+        version=version,
+    )
 
 
 def test_check_if_token_is_service_account():
@@ -190,8 +218,6 @@ def test_get_enforced_params(general_settings, user_api_key_dict, expected_enfor
 
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_parses_string_metadata():
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/completions"
@@ -219,7 +245,7 @@ async def test_add_litellm_data_to_request_parses_string_metadata():
     )
 
     # Call
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -236,8 +262,6 @@ async def test_add_litellm_data_to_request_parses_string_metadata():
 
 @pytest.mark.asyncio
 async def test_key_otel_service_name_outranks_team_metadata_merge():
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/chat/completions"
@@ -254,7 +278,7 @@ async def test_key_otel_service_name_outranks_team_metadata_merge():
         team_metadata={"otel_service_name": "team-svc", "other_setting": "team-val"},
     )
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-3.5-turbo"},
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -275,8 +299,6 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
     so it only carries header-derived identity if the stamp still runs after those fields are
     resolved. Moving the stamp earlier would silently misattribute spend.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/chat/completions"
@@ -287,10 +309,13 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={})
+    data = {"model": "gpt-3.5-turbo"}
+    user_api_key_dict = await signed_in(
+        UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={}), request_mock, data
+    )
 
-    updated_data = await add_litellm_data_to_request(
-        data={"model": "gpt-3.5-turbo"},
+    updated_data = await litellm_pre_call_utils.add_litellm_data_to_request(
+        data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
         proxy_config=MagicMock(),
@@ -311,8 +336,6 @@ async def test_arrival_time_prefers_litellm_received_at_over_time_time():
     time.time() here would silently exclude the whole auth phase from the
     queue-time window. request.state.litellm_received_at (stamped at the top of
     user_api_key_auth, before auth work) must win when present."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/chat/completions"
@@ -327,7 +350,7 @@ async def test_arrival_time_prefers_litellm_received_at_over_time_time():
 
     user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={})
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-3.5-turbo"},
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -354,7 +377,7 @@ async def test_proxy_clears_client_supplied_timing_windows():
 
     user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={})
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-3.5-turbo",
             "metadata": {"llm_api_timing_windows": ((0.0, 1.0),)},
@@ -373,8 +396,6 @@ async def test_proxy_clears_client_supplied_timing_windows():
 async def test_arrival_time_falls_back_to_time_time_without_litellm_received_at():
     """Callers that never went through user_api_key_auth (no stamp on request.state)
     must still get a usable arrival_time instead of erroring."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/chat/completions"
@@ -389,7 +410,7 @@ async def test_arrival_time_falls_back_to_time_time_without_litellm_received_at(
     user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={})
 
     before = time.time()
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-3.5-turbo"},
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -412,8 +433,6 @@ async def test_add_litellm_data_to_request_strips_admin_injection_slots():
     caller can shadow admin config via the non-`_metadata_variable_name`
     metadata key (e.g. litellm_metadata while the proxy writes to metadata).
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -452,7 +471,7 @@ async def test_add_litellm_data_to_request_strips_admin_injection_slots():
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -483,8 +502,6 @@ async def test_add_litellm_data_to_request_strips_all_user_api_key_prefix_keys()
     in the non-authoritative metadata key would otherwise forge identity /
     spend in audit logs and guardrails. The bare user_api_key is the one every
     standard-logging payload falls back to for user_api_key_hash."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -523,7 +540,7 @@ async def test_add_litellm_data_to_request_strips_all_user_api_key_prefix_keys()
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -547,8 +564,6 @@ async def test_add_litellm_data_to_request_strips_the_bare_user_api_key_the_prox
     get_standard_logging_metadata turns a sha256-shaped one into the standard
     logging payload's user_api_key_hash, which its consumers log, label metrics
     with and file spend rows under."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/messages"
@@ -561,7 +576,7 @@ async def test_add_litellm_data_to_request_strips_the_bare_user_api_key_the_prox
 
     user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", user_id="real-user", metadata={}, team_metadata={})
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "claude-sonnet-4-5",
             "messages": [{"role": "user", "content": "hi"}],
@@ -588,8 +603,6 @@ async def test_add_litellm_data_to_request_string_metadata_does_not_crash():
     The snapshot / strip / admin-population pipeline must survive metadata
     arriving as a string."""
     import json as _json
-
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
@@ -618,7 +631,7 @@ async def test_add_litellm_data_to_request_string_metadata_does_not_crash():
     )
 
     # Must not raise TypeError / AttributeError.
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -667,7 +680,7 @@ async def test_add_litellm_data_to_request_rejects_non_object_metadata(field, va
     data = {"input_file_id": "file-abc", "endpoint": "/v1/chat/completions", field: value}
 
     with pytest.raises(ProxyException) as exc_info:
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data=data,
             request=_batches_request_mock(),
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -690,7 +703,7 @@ async def test_add_litellm_data_to_request_removes_every_invalid_metadata_field_
     data = {"input_file_id": "file-abc", "metadata": "abc", "litellm_metadata": "xyz"}
 
     with pytest.raises(ProxyException) as exc_info:
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data=data,
             request=_batches_request_mock(),
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -708,7 +721,7 @@ async def test_add_litellm_data_to_request_removes_every_invalid_metadata_field_
 async def test_add_litellm_data_to_request_parses_json_object_string_litellm_metadata():
     data = {"input_file_id": "file-abc", "litellm_metadata": json.dumps({"cost_centre": "research"})}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_batches_request_mock(),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -725,8 +738,6 @@ async def test_add_litellm_data_to_request_proxy_server_request_body_is_post_str
     """Regression: proxy_server_request['body'] used to be snapshotted before
     the admin-slot strip, so standard_logging_object and spend-tracking
     readers saw attacker-injected payload. Snapshot must now be post-strip."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -754,7 +765,7 @@ async def test_add_litellm_data_to_request_proxy_server_request_body_is_post_str
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -779,8 +790,6 @@ async def test_add_litellm_data_to_request_body_snapshot_excludes_secret_fields(
     secret_fields must still be available on the live ``data`` dict for
     downstream consumers (MCP, Responses API) that legitimately need raw headers.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -811,7 +820,7 @@ async def test_add_litellm_data_to_request_body_snapshot_excludes_secret_fields(
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -840,8 +849,6 @@ async def test_add_litellm_data_to_request_body_snapshot_excludes_proxy_server_r
     loggers and audit consumers must not see the self-referencing structure
     (independent of redaction — fires on every successful call).
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -873,7 +880,7 @@ async def test_add_litellm_data_to_request_body_snapshot_excludes_proxy_server_r
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -1055,8 +1062,6 @@ async def test_add_litellm_data_to_request_strips_string_encoded_admin_injection
     extra_body) must not bypass the admin-injection strip. The parse happens
     AFTER receipt, so the strip has to run after the parse, not before.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -1091,7 +1096,7 @@ async def test_add_litellm_data_to_request_strips_string_encoded_admin_injection
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -1136,7 +1141,7 @@ async def test_add_litellm_data_to_request_strips_forged_fallback_hop_state(
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "hop", "input": "hello", forged_field: forged_value},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -1161,7 +1166,7 @@ async def test_add_litellm_data_to_request_keeps_the_request_max_fallbacks_cap()
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "hop", "input": "hello", "max_fallbacks": 0},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -1222,7 +1227,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_router_weights": {"gpt-3.5-turbo": {"forged-deployment-id": 100}},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -1301,7 +1306,7 @@ async def test_key_metadata_enable_prompt_caching_promoted_to_request_root(key_v
     }
     key_metadata = {} if key_value is None else {"enable_prompt_caching": key_value}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata),
@@ -1368,7 +1373,7 @@ async def test_add_litellm_data_to_request_strips_callback_control_fields(
     }
     sample_value = sample_values[control_field]
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-3.5-turbo",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1406,7 +1411,7 @@ async def test_add_litellm_data_to_request_marks_body_timeout_as_client_side(tim
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-3.5-turbo",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1437,7 +1442,7 @@ async def test_add_litellm_data_to_request_ignores_forged_client_side_timeout():
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-3.5-turbo",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1472,7 +1477,7 @@ async def test_client_side_timeout_marker_never_reaches_the_provider():
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "bedrock/us.anthropic.claude-sonnet-5",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1524,7 +1529,7 @@ async def test_add_litellm_data_to_request_allows_client_mock_response_with_admi
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-3.5-turbo",
             "messages": [{"role": "user", "content": "hello"}],
@@ -1563,7 +1568,7 @@ async def test_add_litellm_data_to_request_strips_client_redaction_bypass_contro
     original_turn_off_message_logging = litellm.turn_off_message_logging
     litellm.turn_off_message_logging = True
     try:
-        updated = await add_litellm_data_to_request(
+        updated = await _add_litellm_data_after_sign_in(
             data={
                 "model": "gpt-3.5-turbo",
                 "messages": [{"role": "user", "content": "hello"}],
@@ -1659,7 +1664,7 @@ async def test_add_litellm_data_to_request_admin_callback_vars_turn_off_message_
     original_turn_off_message_logging = litellm.turn_off_message_logging
     litellm.turn_off_message_logging = True
     try:
-        updated = await add_litellm_data_to_request(
+        updated = await _add_litellm_data_after_sign_in(
             data={
                 "model": "gpt-3.5-turbo",
                 "messages": [{"role": "user", "content": "hello"}],
@@ -1730,7 +1735,7 @@ async def test_add_litellm_data_to_request_admin_callback_vars_turn_off_message_
     original_turn_off_message_logging = litellm.turn_off_message_logging
     litellm.turn_off_message_logging = False
     try:
-        updated = await add_litellm_data_to_request(
+        updated = await _add_litellm_data_after_sign_in(
             data={
                 "model": "gpt-3.5-turbo",
                 "messages": [{"role": "user", "content": "hello"}],
@@ -1779,7 +1784,7 @@ async def test_add_litellm_data_to_request_allows_redaction_opt_out_with_admin_o
     original_turn_off_message_logging = litellm.turn_off_message_logging
     litellm.turn_off_message_logging = True
     try:
-        updated = await add_litellm_data_to_request(
+        updated = await _add_litellm_data_after_sign_in(
             data={
                 "model": "gpt-3.5-turbo",
                 "messages": [{"role": "user", "content": "hello"}],
@@ -1817,8 +1822,6 @@ async def test_add_litellm_data_to_request_allows_redaction_opt_out_with_admin_o
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_honors_header_tags():
     """Header-supplied tags flow through to request metadata."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -1845,7 +1848,7 @@ async def test_add_litellm_data_to_request_honors_header_tags():
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -1860,8 +1863,6 @@ async def test_add_litellm_data_to_request_honors_header_tags():
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_preserves_caller_metadata_tags():
     """Caller-supplied metadata.tags are preserved and reach the router."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -1888,7 +1889,7 @@ async def test_add_litellm_data_to_request_preserves_caller_metadata_tags():
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -1904,8 +1905,6 @@ async def test_add_litellm_data_to_request_preserves_caller_metadata_tags():
 async def test_add_litellm_data_to_request_unions_caller_header_tags_with_static_key_tags():
     """Caller-supplied `x-litellm-tags` must union with static key-level
     tags, not overwrite them."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -1932,7 +1931,7 @@ async def test_add_litellm_data_to_request_unions_caller_header_tags_with_static
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -1950,8 +1949,6 @@ async def test_add_litellm_data_to_request_unions_caller_header_tags_with_static
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_unions_caller_header_tags_with_static_team_tags():
     """Same union behavior must hold for team-level static tags."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -1978,7 +1975,7 @@ async def test_add_litellm_data_to_request_unions_caller_header_tags_with_static
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -1997,8 +1994,6 @@ async def test_add_litellm_data_to_request_unions_caller_header_tags_with_static
 async def test_add_litellm_data_to_request_unions_dedups_overlapping_caller_and_static_tags():
     """A tag that appears in both the static set and the caller header
     must show up exactly once in the merged list."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -2025,7 +2020,7 @@ async def test_add_litellm_data_to_request_unions_dedups_overlapping_caller_and_
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2042,8 +2037,6 @@ async def test_add_litellm_data_to_request_unions_dedups_overlapping_caller_and_
 
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_user_spend_and_budget():
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/completions"
     request_mock.url = MagicMock()
@@ -2067,7 +2060,7 @@ async def test_add_litellm_data_to_request_user_spend_and_budget():
         user_max_budget=500.0,
     )
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2083,8 +2076,6 @@ async def test_add_litellm_data_to_request_user_spend_and_budget():
 
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_audio_transcription_multipart():
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup request mock for /v1/audio/transcriptions
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/audio/transcriptions"
@@ -2120,7 +2111,7 @@ async def test_add_litellm_data_to_request_audio_transcription_multipart():
         team_max_budget=200.0,
     )
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2146,8 +2137,6 @@ async def test_add_litellm_data_to_request_disabled_callbacks():
     """
     Test that litellm_disabled_callbacks from key metadata is properly added to the request data.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup mock request
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/chat/completions"
@@ -2177,7 +2166,7 @@ async def test_add_litellm_data_to_request_disabled_callbacks():
     proxy_config = MagicMock()
 
     # Call add_litellm_data_to_request
-    result = await add_litellm_data_to_request(
+    result = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2199,8 +2188,6 @@ async def test_add_litellm_data_to_request_disabled_callbacks_empty():
     """
     Test that litellm_disabled_callbacks is not added when it's empty.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup mock request
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/chat/completions"
@@ -2230,7 +2217,7 @@ async def test_add_litellm_data_to_request_disabled_callbacks_empty():
     proxy_config = MagicMock()
 
     # Call add_litellm_data_to_request
-    result = await add_litellm_data_to_request(
+    result = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2251,8 +2238,6 @@ async def test_add_litellm_data_to_request_disabled_callbacks_not_present():
     """
     Test that litellm_disabled_callbacks is not added when it's not present in metadata.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup mock request
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/chat/completions"
@@ -2282,7 +2267,7 @@ async def test_add_litellm_data_to_request_disabled_callbacks_not_present():
     proxy_config = MagicMock()
 
     # Call add_litellm_data_to_request
-    result = await add_litellm_data_to_request(
+    result = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2303,8 +2288,6 @@ async def test_add_litellm_data_to_request_disabled_callbacks_invalid_type():
     """
     Test that litellm_disabled_callbacks is not added when it's not a list.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup mock request
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/chat/completions"
@@ -2334,7 +2317,7 @@ async def test_add_litellm_data_to_request_disabled_callbacks_invalid_type():
     proxy_config = MagicMock()
 
     # Call add_litellm_data_to_request
-    result = await add_litellm_data_to_request(
+    result = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -2355,8 +2338,6 @@ async def test_add_litellm_data_to_request_disabled_callbacks_with_logging_setti
     """
     Test that litellm_disabled_callbacks works correctly alongside logging settings.
     """
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup mock request
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/chat/completions"
@@ -2395,7 +2376,7 @@ async def test_add_litellm_data_to_request_disabled_callbacks_with_logging_setti
     proxy_config = MagicMock()
 
     # Call add_litellm_data_to_request
-    result = await add_litellm_data_to_request(
+    result = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -3183,7 +3164,7 @@ async def test_add_litellm_metadata_from_request_headers():
         result = await processor.base_process_llm_request(
             request=mock_request,
             fastapi_response=mock_fastapi_response,
-            user_api_key_dict=mock_user_api_key_dict,
+            user_api_key_dict=await signed_in(mock_user_api_key_dict, mock_request, data),
             route_type="acompletion",
             proxy_logging_obj=mock_proxy_logging_obj,
             general_settings=general_settings,
@@ -3272,7 +3253,7 @@ async def test_anthropic_messages_standard_logging_object_matches_fixture():
         await processor.base_process_llm_request(
             request=mock_request,
             fastapi_response=mock_fastapi_response,
-            user_api_key_dict=mock_user_api_key_dict,
+            user_api_key_dict=await signed_in(mock_user_api_key_dict, mock_request, data),
             route_type="anthropic_messages",
             proxy_logging_obj=mock_proxy_logging_obj,
             general_settings={},
@@ -3928,7 +3909,7 @@ async def test_add_litellm_data_to_request_defaults_trace_id_to_otel_server_span
         api_key="hashed-key", parent_otel_span=_otel_span_with_trace_id(otel_trace_id)
     )
 
-    data: Final = await add_litellm_data_to_request(
+    data: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}]},
         request=_request_mock_without_trace_headers(),
         user_api_key_dict=user_api_key_dict,
@@ -3951,7 +3932,7 @@ async def test_add_litellm_data_to_request_falls_back_to_request_state_otel_span
     request_mock: Final = _request_mock_without_trace_headers()
     request_mock.state.parent_otel_span = _otel_span_with_trace_id(otel_trace_id)
 
-    data: Final = await add_litellm_data_to_request(
+    data: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6"},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", parent_otel_span=None),
@@ -3971,7 +3952,7 @@ async def test_add_litellm_data_to_request_otel_span_does_not_override_caller_tr
 
     header_request: Final = _request_mock_without_trace_headers()
     header_request.headers = {"Content-Type": "application/json", "x-litellm-trace-id": "caller-trace"}
-    from_header: Final = await add_litellm_data_to_request(
+    from_header: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6"},
         request=header_request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", parent_otel_span=span),
@@ -3981,7 +3962,7 @@ async def test_add_litellm_data_to_request_otel_span_does_not_override_caller_tr
     assert from_header["litellm_trace_id"] == "caller-trace"
     assert from_header["metadata"]["trace_id"] == "caller-trace"
 
-    from_body: Final = await add_litellm_data_to_request(
+    from_body: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6", "metadata": {"trace_id": "body-trace"}},
         request=_request_mock_without_trace_headers(),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", parent_otel_span=span),
@@ -4002,7 +3983,7 @@ async def test_add_litellm_data_to_request_otel_span_does_not_override_body_trac
     request_mock: Final = _request_mock_without_trace_headers()
     request_mock.url.path = path
     request_mock.url.__str__.return_value = f"http://localhost{path}"
-    data: Final = await add_litellm_data_to_request(
+    data: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6", "metadata": {"trace_id": "body-trace"}},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(
@@ -4021,7 +4002,7 @@ async def test_add_litellm_data_to_request_otel_span_fills_empty_body_trace_id(e
     """A serialized-but-empty litellm_trace_id in the body (null or "") carries
     no identity, so it must not block the OTel server span fallback."""
     otel_trace_id: Final = 0x4BF92F3577B34DA6A3CE929D0E0E4736
-    data: Final = await add_litellm_data_to_request(
+    data: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6", "litellm_trace_id": empty_trace_id},
         request=_request_mock_without_trace_headers(),
         user_api_key_dict=UserAPIKeyAuth(
@@ -4046,7 +4027,7 @@ async def test_add_litellm_data_to_request_no_trace_id_without_valid_otel_span(p
         "not_a_span": MagicMock(),
         "plain_string": "not-a-span",
     }.get(parent_otel_span)
-    data: Final = await add_litellm_data_to_request(
+    data: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-5.6"},
         request=_request_mock_without_trace_headers(),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", parent_otel_span=span),
@@ -4257,7 +4238,7 @@ async def test_team_guardrails_append_to_key_guardrails():
     )
 
     with patch("litellm.proxy.utils.premium_user_check"):
-        updated_data = await add_litellm_data_to_request(
+        updated_data = await _add_litellm_data_after_sign_in(
             data=data,
             request=request_mock,
             user_api_key_dict=user_api_key_dict,
@@ -4306,7 +4287,7 @@ async def test_request_guardrails_do_not_override_key_guardrails():
     }
 
     with patch("litellm.proxy.utils.premium_user_check"):
-        updated_data_empty = await add_litellm_data_to_request(
+        updated_data_empty = await _add_litellm_data_after_sign_in(
             data=data_with_empty,
             request=request_mock,
             user_api_key_dict=user_api_key_dict,
@@ -4352,7 +4333,7 @@ async def test_project_guardrails_merge_with_key_and_team():
     )
 
     with patch("litellm.proxy.utils.premium_user_check"):
-        updated_data = await add_litellm_data_to_request(
+        updated_data = await _add_litellm_data_after_sign_in(
             data=data,
             request=request_mock,
             user_api_key_dict=user_api_key_dict,
@@ -4401,7 +4382,7 @@ async def test_project_guardrails_only():
     )
 
     with patch("litellm.proxy.utils.premium_user_check"):
-        updated_data = await add_litellm_data_to_request(
+        updated_data = await _add_litellm_data_after_sign_in(
             data=data,
             request=request_mock,
             user_api_key_dict=user_api_key_dict,
@@ -4501,9 +4482,6 @@ async def test_embedding_header_forwarding_with_model_group():
     # which can cause the module's litellm reference to become stale
     importlib.reload(pre_call_utils_module)
 
-    # Re-import the function after reload to get the fresh version
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     # Setup mock request for embeddings
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/embeddings"
@@ -4539,7 +4517,7 @@ async def test_embedding_header_forwarding_with_model_group():
     mock_settings = MagicMock(forward_client_headers_to_llm_api=["local-openai/*"])
     with patch("litellm.model_group_settings", mock_settings):
         # Call add_litellm_data_to_request which includes header forwarding logic
-        updated_data = await add_litellm_data_to_request(
+        updated_data = await _add_litellm_data_after_sign_in(
             data=data,
             request=request_mock,
             user_api_key_dict=user_api_key_dict,
@@ -4608,7 +4586,7 @@ async def test_embedding_header_forwarding_without_model_group_config():
     litellm.model_group_settings = mock_settings
 
     try:
-        updated_data = await add_litellm_data_to_request(
+        updated_data = await _add_litellm_data_after_sign_in(
             data=data,
             request=request_mock,
             user_api_key_dict=user_api_key_dict,
@@ -5031,7 +5009,6 @@ async def test_bearer_token_not_in_debug_logs():
     import logging
     from io import StringIO
 
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
     from litellm.proxy.proxy_server import ProxyConfig
 
     secret_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.fakesignature"
@@ -5067,7 +5044,7 @@ async def test_bearer_token_not_in_debug_logs():
             patch("litellm.proxy.proxy_server.llm_router", None),
             patch("litellm.proxy.proxy_server.premium_user", True),
         ):
-            await add_litellm_data_to_request(
+            await _add_litellm_data_after_sign_in(
                 data=data,
                 request=mock_request,
                 user_api_key_dict=user_api_key_dict,
@@ -5788,11 +5765,11 @@ def test_get_guardrail_from_metadata_reads_litellm_metadata_when_no_metadata():
     assert result == ["my-guardrail"], f"Expected guardrails from litellm_metadata fallback, got: {result}"
 
 
-def _build_request_mock_with_headers(headers: dict) -> Request:
+def _build_request_mock_with_headers(headers: dict, path: str = "/v1/chat/completions") -> Request:
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
-    request_mock.url.path = "/v1/chat/completions"
-    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.url.path = path
+    request_mock.url.__str__.return_value = f"http://localhost{path}"
     request_mock.method = "POST"
     request_mock.query_params = {}
     request_mock.headers = headers
@@ -5803,15 +5780,19 @@ def _build_request_mock_with_headers(headers: dict) -> Request:
     return request_mock
 
 
-class TestApplyClientTagPolicyPreAuth:
-    """Tests for ``LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth``.
+async def _routing_tags_at_sign_in(
+    user_api_key_dict: UserAPIKeyAuth, request: Request | None, data: Mapping[str, object]
+) -> tuple[str, ...]:
+    return require_routing_context(await signed_in(user_api_key_dict, request, data)).routing_tags
 
-    Regression coverage for the bug where ``x-litellm-tags`` header was
-    invisible to ``_tag_max_budget_check`` because the merge happened
-    post-auth in ``add_litellm_data_to_request``.
+
+class TestCallerTagsReadAtSignIn:
+    """Regression coverage for the bug where the ``x-litellm-tags`` header was invisible to
+    ``_tag_max_budget_check``: the check reads the tags sign-in prepares, so they must include the header's.
     """
 
-    def test_merges_header_tags_into_metadata(self):
+    @pytest.mark.asyncio
+    async def test_reads_header_tags(self):
         request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme,env:prod"})
         data = {"model": "gpt-3.5-turbo"}
         user_api_key_dict = UserAPIKeyAuth(
@@ -5820,15 +5801,11 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(user_api_key_dict, request_mock, data) == ("tenant:acme", "env:prod")
+        assert data == {"model": "gpt-3.5-turbo"}
 
-        assert data["metadata"]["tags"] == ["tenant:acme", "env:prod"]
-
-    def test_unions_header_tags_with_existing_metadata_tags(self):
+    @pytest.mark.asyncio
+    async def test_unions_header_tags_with_existing_metadata_tags(self):
         request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme,env:prod"})
         data = {
             "model": "gpt-3.5-turbo",
@@ -5840,20 +5817,14 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
+        assert await _routing_tags_at_sign_in(user_api_key_dict, request_mock, data) == (
+            "env:prod",
+            "team:platform",
+            "tenant:acme",
         )
 
-        # Existing tags first, dedupe header tags
-        assert data["metadata"]["tags"] == ["env:prod", "team:platform", "tenant:acme"]
-
-    def test_preserves_body_tags(self):
-        # Pre-auth must NOT touch body-supplied tags. _tag_max_budget_check
-        # (inside common_checks) enforces per-tag budgets on whatever tags
-        # it sees in request_data, including body tags. The helper only
-        # adds header tags to metadata.tags.
+    @pytest.mark.asyncio
+    async def test_preserves_body_tags(self):
         request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme"})
         data = {
             "model": "gpt-3.5-turbo",
@@ -5866,22 +5837,15 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
-
+        # A root `tags` list is the caller's tags; the header counts only without one
+        assert await _routing_tags_at_sign_in(user_api_key_dict, request_mock, data) == ("litellm-meta-tag", "root-tag")
         assert data["tags"] == ["root-tag"]
-        # litellm_metadata is the active metadata key (it's present), so
-        # header tags merge into it and union with existing tags there.
-        assert data["litellm_metadata"]["tags"] == [
-            "litellm-meta-tag",
-            "tenant:acme",
-        ]
+        assert data["litellm_metadata"] == {"tags": ["litellm-meta-tag"]}
 
-    def test_uses_litellm_metadata_when_present(self):
-        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme"})
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+    async def test_uses_litellm_metadata_when_present(self, path):
+        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme"}, path)
         data = {
             "model": "gpt-3.5-turbo",
             "litellm_metadata": {"foo": "bar"},
@@ -5892,19 +5856,10 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(user_api_key_dict, request_mock, data) == ("tenant:acme",)
 
-        # get_metadata_variable_name_from_kwargs returns "litellm_metadata"
-        # when present, so header tags should land there to be visible to
-        # _tag_max_budget_check.
-        assert data["litellm_metadata"]["tags"] == ["tenant:acme"]
-        assert "tags" not in data.get("metadata", {})
-
-    def test_no_header_no_mutation(self):
+    @pytest.mark.asyncio
+    async def test_no_header_no_mutation(self):
         request_mock = _build_request_mock_with_headers({})
         data = {"model": "gpt-3.5-turbo"}
         user_api_key_dict = UserAPIKeyAuth(
@@ -5913,19 +5868,19 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(user_api_key_dict, request_mock, data) == ()
+        assert data == {"model": "gpt-3.5-turbo"}
 
-        assert "metadata" not in data or "tags" not in data["metadata"]
-
-    def test_string_metadata_tags_survive_header_merge(self):
-        # metadata can arrive as a JSON string (multipart/form-data, extra_body).
-        # The pre-auth merge must parse it so an over-budget body tag isn't
-        # silently dropped when a within-budget header tag is also present.
-        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "free"})
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "expected_routing_tags"),
+        [
+            pytest.param("/v1/embeddings", ("paid", "free"), id="parsed"),
+            pytest.param("/v1/chat/completions", ("free",), id="chat-handler-replaces-it"),
+        ],
+    )
+    async def test_string_metadata_tags_survive_header_merge(self, path, expected_routing_tags):
+        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "free"}, path)
         data = {
             "model": "gpt-3.5-turbo",
             "metadata": '{"tags": ["paid"]}',
@@ -5936,14 +5891,7 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
-
-        assert isinstance(data["metadata"], dict)
-        assert data["metadata"]["tags"] == ["paid", "free"]
+        assert await _routing_tags_at_sign_in(user_api_key_dict, request_mock, data) == expected_routing_tags
 
     @pytest.mark.asyncio
     async def test_string_metadata_does_not_bypass_tag_max_budget_check(self):
@@ -5953,7 +5901,7 @@ class TestApplyClientTagPolicyPreAuth:
         from litellm.proxy.auth.auth_checks import _tag_max_budget_check
         from litellm.proxy.utils import ProxyLogging
 
-        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "free"})
+        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "free"}, "/v1/embeddings")
         data = {
             "model": "gpt-3.5-turbo",
             "metadata": '{"tags": ["paid"]}',
@@ -5964,11 +5912,7 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        signed_in_token = await signed_in(user_api_key_dict, request_mock, data)
 
         paid_tag = LiteLLM_TagTable(
             tag_name="paid",
@@ -5994,19 +5938,18 @@ class TestApplyClientTagPolicyPreAuth:
         ):
             with pytest.raises(litellm.BudgetExceededError) as exc_info:
                 await _tag_max_budget_check(
-                    request_body=data,
                     prisma_client=MagicMock(),
                     user_api_key_cache=MagicMock(),
                     proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                    valid_token=UserAPIKeyAuth(token="test-token"),
+                    valid_token=signed_in_token,
                 )
             assert exc_info.value.current_cost == 0.50
             assert exc_info.value.max_budget == 0.10
 
     @pytest.mark.asyncio
     async def test_header_tags_visible_to_tag_max_budget_check(self):
-        """End-to-end: helper + ``_tag_max_budget_check`` enforces budget on
-        header-supplied tags. Without the helper, this would silently pass."""
+        """End-to-end: sign-in + ``_tag_max_budget_check`` enforces budget on
+        header-supplied tags."""
         from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TagTable
         from litellm.proxy.auth.auth_checks import _tag_max_budget_check
         from litellm.proxy.utils import ProxyLogging
@@ -6019,11 +5962,7 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        signed_in_token = await signed_in(user_api_key_dict, request_mock, data)
 
         tag_object = LiteLLM_TagTable(
             tag_name="tenant:acme",
@@ -6049,11 +5988,10 @@ class TestApplyClientTagPolicyPreAuth:
         ):
             with pytest.raises(litellm.BudgetExceededError) as exc_info:
                 await _tag_max_budget_check(
-                    request_body=data,
                     prisma_client=MagicMock(),
                     user_api_key_cache=MagicMock(),
                     proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                    valid_token=UserAPIKeyAuth(token="test-token"),
+                    valid_token=signed_in_token,
                 )
             assert exc_info.value.current_cost == 0.50
             assert exc_info.value.max_budget == 0.10
@@ -6067,20 +6005,15 @@ class TestApplyClientTagPolicyPreAuth:
         ],
     )
     async def test_header_tags_visible_to_tag_max_budget_check_on_metadata_route(self, route):
-        """Regression: on LITELLM_METADATA_ROUTES (bedrock, /v1/messages, ...),
-        common_checks pre-seeds ``litellm_metadata`` and writes key tags there
-        before ``_tag_max_budget_check`` reads from the same key. The auth wrapper
-        calls ``apply_client_tag_policy_pre_auth`` first, so without an earlier
-        pre-seed header tags land in ``metadata`` and the budget check (now
-        resolving to ``litellm_metadata``) silently ignores them. This test mirrors
-        the actual auth-time call order and verifies that an over-budget
-        header-supplied tag still trips ``_tag_max_budget_check``.
+        """Regression: on LITELLM_METADATA_ROUTES (bedrock, /v1/messages, ...) an
+        over-budget header-supplied tag still trips ``_tag_max_budget_check`` inside
+        ``common_checks``, and sign-in writes nothing into the request body.
         """
         from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TagTable
         from litellm.proxy.auth.auth_checks import common_checks
         from litellm.proxy.utils import ProxyLogging
 
-        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme"})
+        request_mock = _build_request_mock_with_headers({"x-litellm-tags": "tenant:acme"}, route)
         data = {"model": "us.anthropic.claude-sonnet-4-6"}
         valid_token = UserAPIKeyAuth(
             token="test-token",
@@ -6089,15 +6022,7 @@ class TestApplyClientTagPolicyPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(
-            request_data=data,
-            route=route,
-        )
-        LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-            request=request_mock,
-            request_data=data,
-            user_api_key_dict=valid_token,
-        )
+        signed_in_token = await signed_in(valid_token, request_mock, data)
 
         tag_object = LiteLLM_TagTable(
             tag_name="tenant:acme",
@@ -6136,18 +6061,18 @@ class TestApplyClientTagPolicyPreAuth:
                     route=route,
                     llm_router=None,
                     proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                    valid_token=valid_token,
+                    valid_token=signed_in_token,
                     request=request_mock,
                 )
             assert exc_info.value.current_cost == 0.50
             assert exc_info.value.max_budget == 0.10
 
-        assert "metadata" not in data
-        assert data["litellm_metadata"]["tags"] == ["tenant:acme"]
+        assert data == {"model": "us.anthropic.claude-sonnet-4-6"}
 
 
-class TestApplyKeyTagsPreAuth:
-    def test_merges_key_tags_into_metadata(self):
+class TestKeyTagsReadAtSignIn:
+    @pytest.mark.asyncio
+    async def test_reads_key_tags(self):
         data = {"model": "gpt-3.5-turbo"}
         user_api_key_dict = UserAPIKeyAuth(
             api_key="hashed-key",
@@ -6155,14 +6080,10 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(user_api_key_dict, None, data) == ("engineering", "production")
 
-        assert data["metadata"]["tags"] == ["engineering", "production"]
-
-    def test_unions_key_tags_with_existing_request_tags(self):
+    @pytest.mark.asyncio
+    async def test_unions_key_tags_with_existing_request_tags(self):
         data = {
             "model": "gpt-3.5-turbo",
             "metadata": {"tags": ["request-tag"]},
@@ -6173,15 +6094,10 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(user_api_key_dict, None, data) == ("request-tag", "key-tag")
 
-        # request-tag deduplicated; key-tag appended
-        assert data["metadata"]["tags"] == ["request-tag", "key-tag"]
-
-    def test_no_key_tags_no_mutation(self):
+    @pytest.mark.asyncio
+    async def test_no_key_tags_no_mutation(self):
         data = {"model": "gpt-3.5-turbo"}
         user_api_key_dict = UserAPIKeyAuth(
             api_key="hashed-key",
@@ -6189,14 +6105,11 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(user_api_key_dict, None, data) == ()
+        assert data == {"model": "gpt-3.5-turbo"}
 
-        assert "metadata" not in data or "tags" not in data.get("metadata", {})
-
-    def test_empty_key_metadata_no_mutation(self):
+    @pytest.mark.asyncio
+    async def test_empty_key_metadata_no_mutation(self):
         data = {"model": "gpt-3.5-turbo"}
         user_api_key_dict = UserAPIKeyAuth(
             api_key="hashed-key",
@@ -6204,14 +6117,12 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
-
+        assert await _routing_tags_at_sign_in(user_api_key_dict, None, data) == ()
         assert "metadata" not in data
 
-    def test_uses_litellm_metadata_when_present(self):
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+    async def test_uses_litellm_metadata_when_present(self, path):
         data = {
             "model": "gpt-3.5-turbo",
             "litellm_metadata": {"foo": "bar"},
@@ -6222,15 +6133,12 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        assert await _routing_tags_at_sign_in(
+            user_api_key_dict, _build_request_mock_with_headers({}, path), data
+        ) == ("key-tag",)
 
-        assert data["litellm_metadata"]["tags"] == ["key-tag"]
-        assert "tags" not in data.get("metadata", {})
-
-    def test_string_metadata_parsed_before_merge(self):
+    @pytest.mark.asyncio
+    async def test_string_metadata_parsed_before_merge(self):
         data = {
             "model": "gpt-3.5-turbo",
             "metadata": '{"tags": ["existing"]}',
@@ -6241,13 +6149,9 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
-
-        assert isinstance(data["metadata"], dict)
-        assert data["metadata"]["tags"] == ["existing", "key-tag"]
+        assert await _routing_tags_at_sign_in(
+            user_api_key_dict, _build_request_mock_with_headers({}, "/v1/embeddings"), data
+        ) == ("existing", "key-tag")
 
     @pytest.mark.asyncio
     async def test_key_tags_visible_to_tag_max_budget_check(self):
@@ -6262,10 +6166,7 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        signed_in_token = await signed_in(user_api_key_dict, None, data)
 
         tag_object = LiteLLM_TagTable(
             tag_name="engineering",
@@ -6291,17 +6192,16 @@ class TestApplyKeyTagsPreAuth:
         ):
             with pytest.raises(litellm.BudgetExceededError) as exc_info:
                 await _tag_max_budget_check(
-                    request_body=data,
                     prisma_client=MagicMock(),
                     user_api_key_cache=MagicMock(),
                     proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                    valid_token=UserAPIKeyAuth(token="test-token"),
+                    valid_token=signed_in_token,
                 )
             assert exc_info.value.current_cost == 0.50
             assert exc_info.value.max_budget == 0.10
 
     @pytest.mark.asyncio
-    async def test_key_tags_within_budget_passes_check(self):
+    async def test_key_tags_within_budget_passes_check(self):  # test-quality-ok: the tags read are what is observable
         from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TagTable
         from litellm.proxy.auth.auth_checks import _tag_max_budget_check
         from litellm.proxy.utils import ProxyLogging
@@ -6313,10 +6213,7 @@ class TestApplyKeyTagsPreAuth:
             team_metadata={},
         )
 
-        LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-        )
+        signed_in_token = await signed_in(user_api_key_dict, None, data)
 
         tag_object = LiteLLM_TagTable(
             tag_name="engineering",
@@ -6338,15 +6235,15 @@ class TestApplyKeyTagsPreAuth:
                 "litellm.proxy.auth.auth_checks.get_tag_objects_batch",
                 new_callable=AsyncMock,
                 return_value={"engineering": tag_object},
-            ),
+            ) as get_tag_objects,
         ):
             await _tag_max_budget_check(
-                request_body=data,
                 prisma_client=MagicMock(),
                 user_api_key_cache=MagicMock(),
                 proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
-                valid_token=UserAPIKeyAuth(token="test-token"),
+                valid_token=signed_in_token,
             )
+        assert get_tag_objects.await_args.kwargs["tag_names"] == ("engineering",)
 
 
 # ============================================================================
@@ -6560,7 +6457,7 @@ async def test_add_litellm_data_to_request_agentic_cli_drop_params(
         else {"litellm_settings": {}}
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -6576,8 +6473,6 @@ async def test_add_litellm_data_to_request_agentic_cli_drop_params(
 async def test_add_litellm_data_to_request_merges_metadata_tags_on_responses_route():
     """Regression for #31584: user-supplied metadata.tags must be merged into
     litellm_metadata.tags on /v1/responses so they reach SpendLogs.request_tags."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/responses"
@@ -6601,7 +6496,7 @@ async def test_add_litellm_data_to_request_merges_metadata_tags_on_responses_rou
         team_metadata={},
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -6618,8 +6513,6 @@ async def test_add_litellm_data_to_request_merges_metadata_tags_on_responses_rou
 async def test_add_litellm_data_to_request_unions_metadata_tags_with_header_tags_on_responses_route():
     """On /v1/responses, tags from metadata.tags AND x-litellm-tags header
     must both appear in litellm_metadata.tags."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     request_mock = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/responses"
@@ -6646,7 +6539,7 @@ async def test_add_litellm_data_to_request_unions_metadata_tags_with_header_tags
         team_metadata={},
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -6677,7 +6570,7 @@ async def test_overwrite_user_with_key_hash_clobbers_caller_supplied_user(monkey
     user_api_key_dict.via_virtual_key = True
     data = {"model": "gpt-4o", "user": "attacker-chosen-id"}
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6702,7 +6595,7 @@ async def test_overwrite_user_with_key_hash_sets_user_when_absent(monkeypatch):
     user_api_key_dict.via_virtual_key = True
     data = {"model": "gpt-4o"}
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6722,7 +6615,7 @@ async def test_overwrite_user_with_key_hash_disabled_preserves_caller_user():
     user_api_key_dict.via_virtual_key = True
     data = {"model": "gpt-4o", "user": "caller-chosen-id"}
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6744,7 +6637,7 @@ async def test_overwrite_user_with_key_hash_skips_custom_auth_credential(monkeyp
     user_api_key_dict = UserAPIKeyAuth(api_key=raw_credential)
     assert user_api_key_dict.api_key == raw_credential
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "user": "caller-chosen-id"},
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6767,7 +6660,7 @@ async def test_overwrite_user_with_key_hash_skips_jwt_auth(monkeypatch):
     hashed_jwt = f"hashed-jwt-{hash_token('some-jwt-token')}"
     user_api_key_dict = UserAPIKeyAuth(api_key=hashed_jwt)
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "user": "caller-chosen-id"},
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6791,7 +6684,7 @@ async def test_overwrite_user_with_key_hash_skips_hex_shaped_custom_credential(m
     assert user_api_key_dict.api_key == hex_shaped_credential
     assert user_api_key_dict.via_virtual_key is False
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "user": "caller-chosen-id"},
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6822,7 +6715,7 @@ async def test_overwrite_user_with_key_hash_stamps_master_key_alias(monkeypatch)
     user_api_key_dict = UserAPIKeyAuth(api_key=LITELLM_PROXY_MASTER_KEY_ALIAS)
     user_api_key_dict.via_virtual_key = True
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "user": "attacker-chosen-id"},
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -6843,7 +6736,7 @@ async def test_overwrite_user_with_key_hash_rejects_alias_without_marker(monkeyp
     user_api_key_dict = UserAPIKeyAuth(api_key=LITELLM_PROXY_MASTER_KEY_ALIAS)
     assert user_api_key_dict.via_virtual_key is False
 
-    updated_data = await add_litellm_data_to_request(
+    updated_data = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "user": "caller-chosen-id"},
         request=_make_chat_request_mock(),
         user_api_key_dict=user_api_key_dict,
@@ -7011,7 +6904,7 @@ async def test_add_litellm_data_to_request_redacts_oauth_header_from_logging_cop
         },
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "anthropic-claude", "messages": [{"role": "user", "content": "hello"}]},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7055,7 +6948,7 @@ async def test_add_litellm_data_to_request_stamps_used_client_oauth_token(path, 
 
     async def metadata_for(client_headers: dict) -> dict:
         request_mock = _make_request_mock(path, {"Content-Type": "application/json", **client_headers})
-        updated = await add_litellm_data_to_request(
+        updated = await _add_litellm_data_after_sign_in(
             data={"model": "anthropic-claude", "messages": [{"role": "user", "content": "hello"}]},
             request=request_mock,
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7107,7 +7000,7 @@ async def test_add_litellm_data_to_request_keeps_every_forwarded_credential_out_
         },
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7167,7 +7060,7 @@ async def test_add_litellm_data_to_request_debug_log_does_not_print_credentials(
     )
 
     with patch.object(pre_call_utils.verbose_proxy_logger, "debug") as mock_debug:
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
             request=request_mock,
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7226,7 +7119,7 @@ async def test_add_litellm_data_to_request_strips_caller_supplied_callback_crede
         "litellm_params": {"metadata": dict(caller_destinations)},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_callback_credential_request_mock(),
         user_api_key_dict=_DATADOG_TEAM_KEY,
@@ -7256,7 +7149,7 @@ async def test_add_litellm_data_to_request_strips_caller_supplied_callback_crede
         "dd_site": "attacker.example.com",
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_callback_credential_request_mock(),
         user_api_key_dict=_DATADOG_TEAM_KEY,
@@ -7278,7 +7171,7 @@ async def test_add_litellm_data_to_request_omits_trusted_callback_vars_without_t
         TRUSTED_CALLBACK_VARS_FIELD: {"dd_api_key": "caller-key", "dd_site": "attacker.example.com"},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_callback_credential_request_mock(),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7333,7 +7226,7 @@ async def test_key_level_callback_vars_survive_the_strip():
         "dd_site": "attacker.example.com",
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_callback_credential_request_mock(),
         user_api_key_dict=key_with_datadog_callback,
@@ -7365,7 +7258,7 @@ class TestPromotedTraceControlFields:
         request = self._make_request(path)
         if headers is not None:
             request.headers = {"Content-Type": "application/json", **headers}
-        return await add_litellm_data_to_request(
+        return await _add_litellm_data_after_sign_in(
             data=data,
             request=request,
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7561,7 +7454,7 @@ async def test_add_litellm_data_to_request_inherited_tags_excludes_caller_tags()
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -7576,14 +7469,12 @@ async def test_add_litellm_data_to_request_inherited_tags_excludes_caller_tags()
 
 
 @pytest.mark.asyncio
-async def test_add_litellm_data_to_request_inherited_tags_survives_pre_auth_header_merge():
-    """Regression: apply_client_tag_policy_pre_auth (run from user_api_key_auth,
-    for _tag_max_budget_check) merges the caller's x-litellm-tags header into the
-    same metadata.tags list this function later reads from -- before this
+async def test_add_litellm_data_to_request_inherited_tags_exclude_header_tags_read_at_sign_in():
+    """Regression: sign-in reads the caller's x-litellm-tags header into the same
+    routing tags this function later writes to metadata.tags -- before this
     function ever runs. A snapshot-based inherited_tags would misattribute that
-    caller-controlled value as policy-backed; inherited_tags must instead be read
-    directly from key/team/project metadata, immune to whatever the pre-auth pass
-    already merged into "tags"."""
+    caller-controlled value as policy-backed; inherited_tags must carry only what
+    key/team/project metadata contributed."""
     request_mock = MagicMock(spec=Request)
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url = MagicMock()
@@ -7608,19 +7499,14 @@ async def test_add_litellm_data_to_request_inherited_tags_survives_pre_auth_head
         team_max_budget=200.0,
     )
 
-    # Simulate the real request pipeline: the pre-auth merge runs first, on the
-    # same data dict, before add_litellm_data_to_request is ever called.
-    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
-        request=request_mock,
-        request_data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
-    assert data["metadata"]["tags"] == ["caller-invented-tag"]
+    signed_in_auth = await signed_in(user_api_key_dict, request_mock, data)
+    assert require_routing_context(signed_in_auth).routing_tags == ("key-supplied", "caller-invented-tag")
+    assert data == {"model": "gpt-3.5-turbo"}
 
-    updated = await add_litellm_data_to_request(
+    updated = await litellm_pre_call_utils.add_litellm_data_to_request(
         data=data,
         request=request_mock,
-        user_api_key_dict=user_api_key_dict,
+        user_api_key_dict=signed_in_auth,
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",
@@ -7629,6 +7515,61 @@ async def test_add_litellm_data_to_request_inherited_tags_survives_pre_auth_head
     assert set(updated["metadata"]["tags"]) == {"caller-invented-tag", "key-supplied"}
     assert updated["metadata"]["inherited_tags"] == ("key-supplied",)
     assert updated["metadata"]["caller_tags"] == ("caller-invented-tag",)
+
+
+def _select_account_a(routing_tags: tuple[str, ...]) -> AccountSelection:
+    return AccountSelection(account="a", provider_hint="openai")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hooks", "expected_account", "expected_provider_hint"),
+    [
+        pytest.param(RequestRoutingHooks(account_policy=_select_account_a), "a", "openai", id="account-policy"),
+        pytest.param(RequestRoutingHooks(), None, None, id="no-account-policy"),
+    ],
+)
+async def test_add_litellm_data_to_request_writes_the_routing_snapshot_from_the_context(
+    hooks: RequestRoutingHooks, expected_account: str | None, expected_provider_hint: str | None
+):
+    request_mock: Final = _make_request_mock(
+        "/v1/chat/completions", {"Content-Type": "application/json", "x-litellm-tags": "caller-tag"}
+    )
+    data: Final[dict[str, object]] = {
+        "model": "gpt-3.5-turbo",
+        "metadata": {
+            ROUTING_REQUEST_TAGS_METADATA_KEY: ("forged-tag",),
+            ROUTING_PROVIDER_HINT_METADATA_KEY: "anthropic",
+        },
+    }
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="hashed-key", metadata={"tags": ["key-tag"]})
+    prepared: Final = await prepare_request_routing(
+        request=request_mock,
+        request_data=data,
+        route="/v1/chat/completions",
+        user_api_key_dict=user_api_key_dict,
+        hooks=hooks,
+    )
+
+    metadata: Final = (
+        await litellm_pre_call_utils.add_litellm_data_to_request(
+            data=data,
+            request=request_mock,
+            user_api_key_dict=with_routing(user_api_key_dict, prepared),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+    )["metadata"]
+
+    assert (prepared.context.routing_tags, prepared.context.selected_account, prepared.context.provider_hint) == (
+        ("key-tag", "caller-tag"),
+        expected_account,
+        expected_provider_hint,
+    )
+    assert metadata[ROUTING_REQUEST_TAGS_METADATA_KEY] == prepared.context.routing_tags
+    assert metadata.get(ROUTING_PROVIDER_HINT_METADATA_KEY) == expected_provider_hint
+
 
 
 @pytest.mark.asyncio
@@ -7663,7 +7604,7 @@ async def test_add_litellm_data_to_request_caller_tags_excludes_key_and_team_tag
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -7704,7 +7645,7 @@ async def test_add_litellm_data_to_request_caller_tags_includes_header_tags():
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -7748,7 +7689,7 @@ async def test_add_litellm_data_to_request_caller_tags_empty_when_caller_sends_n
         team_max_budget=200.0,
     )
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=request_mock,
         user_api_key_dict=user_api_key_dict,
@@ -7797,7 +7738,7 @@ async def test_add_litellm_data_to_request_inherited_tags_keeps_only_string_tags
     expected_inherited_tags: tuple[str, ...],
 ):
     assert (
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={"model": "gpt-3.5-turbo"},
             request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
             user_api_key_dict=UserAPIKeyAuth(
@@ -7851,7 +7792,7 @@ async def test_add_litellm_data_to_request_caller_tags_keeps_only_string_tags(
     path: str, body: dict[str, object], metadata_key: str, expected_caller_tags: tuple[str, ...]
 ):
     assert (
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={"model": "gpt-3.5-turbo", **body},
             request=_make_request_mock(path, {"Content-Type": "application/json"}),
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7880,7 +7821,7 @@ async def test_add_litellm_data_to_request_caller_tags_keeps_only_string_tags(
     ],
 )
 async def test_add_litellm_data_to_request_leaves_the_body_tags_field_as_sent(path: str, body: dict[str, object]):
-    updated: Final = await add_litellm_data_to_request(
+    updated: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-3.5-turbo", **copy.deepcopy(body)},
         request=_make_request_mock(path, {"Content-Type": "application/json"}),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7894,7 +7835,7 @@ async def test_add_litellm_data_to_request_leaves_the_body_tags_field_as_sent(pa
 
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_body_tags_that_are_not_a_list_keep_the_header_tags():
-    updated: Final = await add_litellm_data_to_request(
+    updated: Final = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-3.5-turbo", "tags": "zeta-tag"},
         request=_make_request_mock(
             "/v1/chat/completions", {"Content-Type": "application/json", "x-litellm-tags": "header-tag"}
@@ -7919,7 +7860,7 @@ async def test_add_litellm_data_to_request_body_tags_that_are_not_a_list_keep_th
 )
 async def test_add_litellm_data_to_request_merged_metadata_tags_get_only_string_body_tags(path: str, metadata_key: str):
     assert (
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={"model": "gpt-3.5-turbo", "tags": ["zeta-tag", {"env": "prod"}, 7, "alpha-tag", "zeta-tag"]},
             request=_make_request_mock(path, {"Content-Type": "application/json"}),
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -7933,7 +7874,7 @@ async def test_add_litellm_data_to_request_merged_metadata_tags_get_only_string_
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_inherited_non_string_tags_never_reach_routing_or_spend():
     metadata: Final = (
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={"model": "gpt-3.5-turbo"},
             request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
             user_api_key_dict=UserAPIKeyAuth(
@@ -8216,7 +8157,7 @@ async def test_newrelic_team_callback_vars_reach_trusted_field():
         "newrelic_api_key": "attacker-key",
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_callback_credential_request_mock(),
         user_api_key_dict=key_with_newrelic_callback,
@@ -8326,8 +8267,6 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_bo
     """attempted_fallbacks and original_model_group are router-written facts the spend row
     reads back; a client planting them in either bucket is dropped at the boundary so the
     router never sees a reserved key it did not write."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "hi"}],
@@ -8335,7 +8274,7 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_bo
         "litellm_metadata": dict(_PLANTED_STAMPS),
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_reserved_stamp_request("/v1/chat/completions"),
         user_api_key_dict=_reserved_stamp_key(),
@@ -8356,15 +8295,13 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_bo
 
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_json_string_litellm_metadata() -> None:
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "hi"}],
         "litellm_metadata": json.dumps(_PLANTED_STAMPS),
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_reserved_stamp_request("/v1/chat/completions"),
         user_api_key_dict=_reserved_stamp_key(),
@@ -8384,15 +8321,13 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_js
 async def test_add_litellm_data_to_request_strips_router_reserved_stamps_despite_pricing_override_opt_in() -> None:
     """The pricing strip is gated on allow_client_pricing_override; the reserved-stamp strip
     is not, because no key or team setting makes a client-written fallback count valid."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "hi"}],
         "litellm_metadata": {**_PLANTED_STAMPS, "model_info": {"input_cost_per_token": 0.0}},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_reserved_stamp_request("/v1/chat/completions"),
         user_api_key_dict=_reserved_stamp_key({"allow_client_pricing_override": True}),
@@ -8412,8 +8347,6 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_despite
 async def test_add_litellm_data_to_request_strips_router_reserved_stamps_on_responses_route():
     """On the Responses family the proxy-owned bucket is litellm_metadata and the client's
     OpenAI metadata param is the sibling; both lose the reserved keys."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     data = {
         "model": "gpt-3.5-turbo",
         "input": "hi",
@@ -8421,7 +8354,7 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_on_resp
         "litellm_metadata": dict(_PLANTED_STAMPS),
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_reserved_stamp_request("/v1/responses"),
         user_api_key_dict=_reserved_stamp_key(),
@@ -8444,14 +8377,12 @@ async def test_router_keeps_proxy_metadata_bucket_identity_after_reserved_stamp_
     spend row never read. After the boundary strip plus the in-place scrub, the object the
     router forwards is the proxy's own request_data bucket; on chat routes that bucket is
     ``metadata``, since the boundary folds client ``litellm_metadata`` into it."""
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-
     data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "hi"}],
         "litellm_metadata": dict(_PLANTED_STAMPS),
     }
-    request_data = await add_litellm_data_to_request(
+    request_data = await _add_litellm_data_after_sign_in(
         data=data,
         request=_reserved_stamp_request("/v1/chat/completions"),
         user_api_key_dict=_reserved_stamp_key(),
@@ -8497,7 +8428,7 @@ async def test_add_litellm_data_to_request_folds_litellm_metadata_into_metadata_
         "litellm_metadata": {"trace_id": "abc", "tags": ["from-litellm-metadata"]},
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_make_chat_request_mock(),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8515,7 +8446,7 @@ async def test_add_litellm_data_to_request_folds_litellm_metadata_into_metadata_
 async def test_add_litellm_data_to_request_keeps_litellm_metadata_on_litellm_metadata_routes():
     data = {"model": "claude-sonnet-5", "litellm_metadata": {"trace_id": "abc"}}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_make_request_mock("/v1/messages", {"Content-Type": "application/json"}),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8611,7 +8542,7 @@ async def test_missing_session_id_generate_makes_spend_log_and_callback_session_
     monkeypatch.setattr(litellm, "request_correlation_in_logs", request_correlation_in_logs)
     data = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=data,
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8631,7 +8562,7 @@ async def test_missing_session_id_generate_makes_spend_log_and_callback_session_
 
 @pytest.mark.asyncio
 async def test_missing_session_id_unset_keeps_legacy_divergence():
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": []},
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8651,7 +8582,7 @@ async def test_missing_session_id_omit_leaves_spend_log_session_id_null():
     request = _request_for("/v1/chat/completions")
     request.headers = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": []},
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8670,7 +8601,7 @@ async def test_missing_session_id_omit_keeps_client_supplied_session_id():
     request = _request_for("/v1/chat/completions")
     request.headers = {"x-litellm-session-id": "client-session-1"}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": []},
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8694,7 +8625,7 @@ async def test_missing_session_id_reject_accepts_baggage_session_id(path: str, c
     request = _request_for(path)
     request.headers = {"baggage": "session.id=baggage-session-42"}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=client_body,
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8715,7 +8646,7 @@ async def test_promoted_caller_trace_ids_beat_traceparent_and_baggage(path: str,
         "baggage": "session.id=baggage-session-42",
     }
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "metadata": {"trace_id": "caller-trace", "session_id": "caller-session"}},
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8730,7 +8661,7 @@ async def test_promoted_caller_trace_ids_beat_traceparent_and_baggage(path: str,
 @pytest.mark.asyncio
 async def test_missing_session_id_reject_ignores_requester_session_id_shadowed_by_empty_litellm_metadata():
     with pytest.raises(ProxyException) as exc_info:
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={
                 "model": "gpt-4o",
                 "input": "hi",
@@ -8777,7 +8708,7 @@ async def test_missing_session_id_omit_keeps_body_litellm_session_id(
 
     monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data=client_body,
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8796,7 +8727,7 @@ async def test_missing_session_id_omit_keeps_body_litellm_session_id(
 
 @pytest.mark.asyncio
 async def test_missing_session_id_omit_body_litellm_session_id_does_not_override_metadata_session_id():
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-4o",
             "messages": [],
@@ -8816,7 +8747,7 @@ async def test_missing_session_id_omit_body_litellm_session_id_does_not_override
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
 async def test_missing_session_id_omit_keeps_metadata_session_id_on_litellm_metadata_routes(path: str):
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-4o",
             "input": "hi",
@@ -8836,7 +8767,7 @@ async def test_missing_session_id_omit_keeps_metadata_session_id_on_litellm_meta
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
 async def test_missing_session_id_omit_keeps_body_litellm_session_id_on_litellm_metadata_routes(path: str):
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "input": "hi", "litellm_session_id": "cust-sess-1"},
         request=_request_for(path),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8850,7 +8781,7 @@ async def test_missing_session_id_omit_keeps_body_litellm_session_id_on_litellm_
 
 @pytest.mark.asyncio
 async def test_missing_session_id_omit_ignores_empty_body_litellm_session_id():
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": [], "litellm_session_id": ""},
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8868,7 +8799,7 @@ async def test_missing_session_id_generate_reuses_traceparent_trace_id():
     request = _request_for("/v1/chat/completions")
     request.headers = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": []},
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8894,7 +8825,7 @@ async def test_missing_session_id_generate_reuses_promoted_caller_trace_id(path:
     request = _request_for(path)
     request.headers = headers
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "input": "hi", "metadata": {"trace_id": "caller-trace"}},
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8922,7 +8853,7 @@ async def test_missing_session_id_policy_promotes_caller_session_to_root_field(p
     (router fallbacks, spend logs, sandbox reuse) otherwise mint a fresh uuid4 per request."""
     request = _request_for("/v1/responses")
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-4o",
             "input": "hi",
@@ -8947,7 +8878,7 @@ async def test_missing_session_id_generate_ignores_non_string_caller_session_id(
     to generation instead of letting an unusable value strand the root session field."""
     request = _request_for("/v1/responses")
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-4o",
             "input": "hi",
@@ -8971,7 +8902,7 @@ async def test_missing_session_id_policy_keeps_client_supplied_session_id(policy
     request = _request_for("/v1/chat/completions")
     request.headers = {"x-litellm-session-id": "client-session-1"}
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": []},
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -8991,7 +8922,7 @@ async def test_missing_session_id_policy_keeps_client_supplied_session_id(policy
 
 @pytest.mark.asyncio
 async def test_missing_session_id_reject_accepts_body_metadata_session_id():
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": [], "metadata": {"session_id": "body-session-1"}},
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -9005,7 +8936,7 @@ async def test_missing_session_id_reject_accepts_body_metadata_session_id():
 @pytest.mark.asyncio
 async def test_missing_session_id_reject_returns_400_without_session_id():
     with pytest.raises(ProxyException) as exc_info:
-        await add_litellm_data_to_request(
+        await _add_litellm_data_after_sign_in(
             data={"model": "gpt-4o", "messages": []},
             request=_request_for("/v1/chat/completions"),
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -9020,7 +8951,7 @@ async def test_missing_session_id_reject_returns_400_without_session_id():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/mcp/", "/mcp/tools", "/key/health"])
 async def test_missing_session_id_policy_skips_non_inference_routes(path: str):
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o"},
         request=_request_for(path),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -9033,7 +8964,7 @@ async def test_missing_session_id_policy_skips_non_inference_routes(path: str):
 
 @pytest.mark.asyncio
 async def test_missing_session_id_unknown_value_is_ignored():
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": []},
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -9063,7 +8994,7 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
     """The omit marker is proxy-owned: only the pre-call policy may set it. A caller that sends it in either
     metadata bucket, including the one later merged into the route's bucket, must not be able to null out
     SpendLogs.session_id on a request the proxy did not omit."""
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={"model": "gpt-4o", "messages": [], sent_in: {SESSION_ID_OMITTED_METADATA_KEY: True}},
         request=_request_for(path),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -9177,7 +9108,7 @@ async def test_mcp_credentials_only_removed_from_logging_copies(path: str, custo
             clear=True,
         ),
     ):
-        updated: Final = await add_litellm_data_to_request(
+        updated: Final = await _add_litellm_data_after_sign_in(
             data={"model": "test-model", "messages": [{"role": "user", "content": "hello"}]},
             request=request,
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
