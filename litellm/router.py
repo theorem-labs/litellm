@@ -206,6 +206,7 @@ from litellm.router_utils.common_utils import (
     get_request_team_id,
     is_proxy_admin_request,
     provider_for_generic_call,
+    request_routing_caller,
     resolve_model_group_alias,
     truncate_fallback_error_detail,
     warn_on_provider_credential_mismatch,
@@ -13369,12 +13370,6 @@ class Router:
         ]
 
     @staticmethod
-    def _request_routing_caller(kwargs: Mapping[str, object] | None) -> "UserAPIKeyAuth | None":
-        from litellm.proxy.auth.request_routing import request_routing_caller  # noqa: PLC0415  # proxy imports the router
-
-        return request_routing_caller(kwargs)
-
-    @staticmethod
     def _account_candidate_policy(
         caller: "UserAPIKeyAuth | None",
     ) -> Callable[[str, DeploymentTypedDict], bool] | None:
@@ -13499,7 +13494,7 @@ class Router:
         - Dict, if specific model chosen
         """
         kwargs: Final = cast(dict[str, object] | None, request_kwargs)  # cast-ok: router request kwargs
-        policy: Final = admission or self._account_candidate_policy(self._request_routing_caller(kwargs))
+        policy: Final = admission or self._account_candidate_policy(request_routing_caller(kwargs))
         provider_hint: Final = routing_provider_hint(kwargs) if kwargs is not None else None
         resolve: Final = self._available_deployments_for_model
         if provider_hint is None:
@@ -13549,7 +13544,7 @@ class Router:
                 list[DeploymentTypedDict], self._get_deployment_by_litellm_model(model=model)
             )
             kwargs: Final = cast(Mapping[str, object] | None, request_kwargs)  # cast-ok: router request kwargs
-            if specific and self._request_routing_caller(kwargs) is not None:
+            if specific and request_routing_caller(kwargs) is not None:
                 _, eligible = self._available_deployments_for_model(model, False, request_kwargs, admission)
                 pool: Final = cast(  # cast-ok: the shared resolver returns router deployment dictionaries
                     Sequence[DeploymentTypedDict], (eligible,) if isinstance(eligible, dict) else eligible
@@ -13757,7 +13752,7 @@ class Router:
             return healthy_deployments
 
         kwargs: Final = cast(Mapping[str, object], request_kwargs)  # cast-ok: router request kwargs
-        caller: Final = self._request_routing_caller(kwargs)
+        caller: Final = request_routing_caller(kwargs)
         if caller is None:
             return healthy_deployments
 

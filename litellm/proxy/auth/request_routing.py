@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import product
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final
 
 from fastapi import Request, status
 from pydantic import ConfigDict, TypeAdapter
@@ -133,21 +133,6 @@ class RoutingContextMissing(ProxyException):
 
     def to_dict(self) -> dict[str, str]:
         return {"type": self.type, "code": self.code, "message": self.message}
-
-
-def request_routing_caller(kwargs: Mapping[str, object] | None) -> UserAPIKeyAuth | None:
-    """Read the signed-in caller independently of the metadata bucket carrying routing tags."""
-    if kwargs is None:
-        return None
-    for name in ("metadata", "litellm_metadata"):
-        metadata: Final = kwargs.get(name)
-        if not isinstance(metadata, Mapping):
-            continue
-        fields: Final = cast(Mapping[str, object], metadata)  # cast-ok: proxy metadata is keyed by field name
-        caller: Final = fields.get("user_api_key_auth")
-        if isinstance(caller, UserAPIKeyAuth):
-            return caller
-    return None
 
 
 def require_routing_context(user_api_key_dict: UserAPIKeyAuth) -> RequestRoutingContext:
