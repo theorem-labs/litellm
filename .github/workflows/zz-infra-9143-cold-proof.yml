@@ -1,0 +1,154 @@
+name: INFRA-9143 cold image proof
+on:
+  push:
+    branches: [INFRA-9143/cold-image-proof]
+permissions:
+  contents: read
+cache-mode: none
+concurrency:
+  group: infra-9143-cold-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  cold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [release-a, release-b, validation]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out only the exact candidate tree
+        run: |
+          set -euo pipefail
+          candidate=$(git rev-parse HEAD^)
+          tree=$(git rev-parse "$candidate^{tree}")
+          test "$tree" = cedcf7540fbb9929b69a94cfffd95f59e15bd967
+          mkdir "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proof"
+          git archive "$candidate" | tar -xf - -C "$RUNNER_TEMP/candidate"
+          printf '%s %s\n' "$candidate" "$tree" | tee "$RUNNER_TEMP/proof/source.txt"
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/android
+          df -h /
+      - name: Build from an empty builder and check each image stage
+        env:
+          LEG: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/candidate"
+          out="$RUNNER_TEMP/proof"
+          profile=release
+          if [[ "$LEG" = validation ]]; then profile=validation; fi
+          docker buildx create --name infra9143-cold --driver docker-container
+          trap 'docker buildx rm infra9143-cold' EXIT
+          for stage in runtime builder pgbouncer-builder; do
+            docker buildx build --builder infra9143-cold --progress plain --platform linux/amd64 \
+              --target "$stage" --file "$dir/docker/Dockerfile.non_root" --load --provenance=false \
+              --build-arg LITELLM_RELEASE_TAG=proof --build-arg "LITELLM_RUST_PROFILE=$profile" \
+              --tag "infra9143-$stage" "$dir" 2>&1 | tee "$out/$stage.log"
+            id=$(docker create --entrypoint /bin/true "infra9143-$stage")
+            docker cp "$id:/usr/lib/apk/db/installed" "$out/$stage.installed"
+            if [[ "$stage" = runtime ]]; then
+              docker cp "$id:/app/.venv/lib/python3.13/site-packages/litellm/rust_bridge/_native.abi3.so" "$out/_native.abi3.so"
+            fi
+            docker rm "$id"
+          done
+          stock=$(awk -F= '/^ARG LITELLM_BUILD_IMAGE=/{print $2}' "$dir/docker/Dockerfile.non_root")
+          docker pull --quiet --platform linux/amd64 "$stock"
+          id=$(docker create --entrypoint /bin/true "$stock")
+          docker cp "$id:/usr/lib/apk/db/installed" "$out/stock.installed"
+          docker rm "$id"
+          python3 - "$dir/docker/Dockerfile.non_root" "$out" <<'PY'
+          import re, sys
+          from pathlib import Path
+          dockerfile, out = map(Path, sys.argv[1:])
+          def versions(path):
+              entries = {}
+              for stanza in path.read_text().strip().split('\n\n'):
+                  fields = {line[0]: line[2:] for line in stanza.splitlines() if line[:2] in ('P:', 'V:')}
+                  assert set(fields) == {'P', 'V'} and fields['P'] not in entries
+                  entries[fields['P']] = fields['V']
+              assert entries
+              return entries
+          parents, own = {}, {}
+          for p, n, body in re.findall(r'^FROM (\S+) AS (\S+)\n(.*?)(?=^FROM |\Z)', dockerfile.read_text(), re.M | re.S):
+              parents[n] = p
+              body = '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('#')).replace('\\\n', ' ')
+              own[n] = dict(t.split('=', 1) for m in re.finditer(r'\bapk add ([^\n&;]*)', body) for t in m.group(1).split() if '=' in t)
+          for stage in ('runtime', 'builder', 'pgbouncer-builder'):
+              chain = [stage]
+              while parents[chain[-1]] in own:
+                  chain.append(parents[chain[-1]])
+              pins = {k: v for name in reversed(chain) for k, v in own[name].items()}
+              expected = versions(out/'stock.installed') | pins
+              installed = versions(out/(stage + '.installed'))
+              assert pins and installed == expected, (stage, sorted(k for k in expected.keys() | installed.keys() if expected.get(k) != installed.get(k)))
+              print(stage, len(pins), 'pins', len(installed), 'exact installed versions')
+          PY
+          LC_ALL=C awk '/^P:/{p=substr($0,3)} /^V:/{print p"="substr($0,3)}' "$out/runtime.installed" | LC_ALL=C sort > "$out/runtime.packages"
+          test "$(wc -l < "$out/runtime.packages")" = 56
+          printf '%s  %s\n' 86b46fae434b476b0b7a11d89dd47559c24a969eee4d1b82d63c827cd04f05f6 "$out/runtime.packages" | sha256sum -c -
+          probe='import sys,litellm; import litellm.rust_bridge._native; assert sys.version_info[:2]==(3,13); assert callable(litellm.completion); print(sys.version)'
+          docker run --rm --network none -e LITELLM_LOCAL_MODEL_COST_MAP=True --entrypoint /app/.venv/bin/python infra9143-runtime -c "$probe"
+          if docker run --rm --network none --entrypoint /app/.venv/bin/python infra9143-runtime -S -c "$probe"; then
+            echo 'Import control unexpectedly passed'; exit 1
+          fi
+          if docker run --rm --network none --user 0 --env "PROBE=$probe" --entrypoint /bin/sh infra9143-runtime -c 'rm /app/.venv/lib/python3.13/site-packages/litellm/__init__.py && /app/.venv/bin/python -c "$PROBE"' > "$out/import-control.log" 2>&1; then
+            echo 'Removed-module control unexpectedly passed'; exit 1
+          fi
+          grep -q AttributeError "$out/import-control.log"
+          docker run --rm --network none --entrypoint /bin/sh infra9143-runtime -c 'test ! -e /opt/prisma/.cache/checkpoint-nodejs'
+          docker run --rm --network none --entrypoint /app/.venv/bin/python infra9143-runtime -c 'import hashlib,pathlib; root=pathlib.Path("/app/.venv/lib/python3.13/site-packages/litellm"); paths=sorted(p for p in root.rglob("*") if p.is_file() and p.name!="_native.abi3.so" and p.suffix!=".pyc" and not p.relative_to(root).as_posix().startswith("proxy/_experimental/out/")); assert paths; print("\n".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}" for p in paths))' > "$out/non-native.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: proof-${{ matrix.leg }}
+          path: ${{ runner.temp }}/proof/
+          if-no-files-found: error
+          retention-days: 7
+  compare:
+    needs: cold
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all builds
+        env:
+          RESULT: ${{ needs.cold.result }}
+        run: test "$RESULT" = success
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: proof-*
+          path: ${{ runner.temp }}/proofs
+      - name: Compare independent release builds and plant differences
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/proofs" <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          a, b, v = (root / ('proof-' + i) for i in ('release-a', 'release-b', 'validation'))
+          assert (a/'source.txt').read_bytes() == (b/'source.txt').read_bytes() == (v/'source.txt').read_bytes()
+          def records(path):
+              rows = []
+              for stanza in path.read_text().strip().split('\n\n'):
+                  fields = {line[0]: line[2:] for line in stanza.splitlines() if len(line) >= 2 and line[1] == ':' and line[0] in 'PVC'}
+                  assert set(fields) == {'P', 'V', 'C'}
+                  rows.append((fields['P'], fields['V'], fields['C']))
+              assert rows and len({r[0] for r in rows}) == len(rows)
+              return sorted(rows)
+          for stage in ('runtime', 'builder', 'pgbouncer-builder'):
+              name = stage + '.installed'
+              left, right = records(a/name), records(b/name)
+              assert left == right, stage
+              changed = [('planted', *right[0][1:]), *right[1:]]
+              assert left != changed, stage + ' control'
+              print(stage, len(left), 'package records matched; planted difference caught')
+          for name in ('_native.abi3.so', 'non-native.sha256'):
+              left, right = (a/name).read_bytes(), (b/name).read_bytes()
+              assert left and left == right, name
+              assert left != right + b'\nplanted\n'
+              print(name, 'matched; planted difference caught')
+          PY
