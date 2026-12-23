@@ -1,0 +1,63 @@
+name: INFRA-9379 fork lint comparison
+on:
+  push:
+    branches: [infra-9379-proto/following-cut-cold-proof]
+permissions:
+  contents: read
+cache-mode: none
+concurrency:
+  group: infra9379-following-cut-lint-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  lint:
+    name: Fork lint (${{ matrix.source }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [candidate, predecessor]
+    env:
+      SOURCE: ${{ matrix.source }}
+      RUFF_OUTPUT_FORMAT: concise
+      PREDECESSOR: 0f626a65a300aa3371be8aa74294847ef969491c
+      CANDIDATE: c8d72a6b9fc1a18b4e66e5dd74cc58b77897a624
+      CANDIDATE_TREE: 3f03575fa1e453ddb544332da8f4fa4b99c8eca9
+      PREDECESSOR_TREE: cedcf7540fbb9929b69a94cfffd95f59e15bd967
+      FORK_DEFAULT: 22bbc2dbe431ffd1f0f748fb0f104afc9494193f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the release input and the normal lint merge base
+        run: |
+          git fetch --no-tags origin "$PREDECESSOR"
+          git fetch --no-tags https://github.com/sjawhar/litellm.git "$FORK_DEFAULT"
+          candidate=$(git rev-parse HEAD^)
+          test "$(git rev-parse "$PREDECESSOR^{tree}")" = "$PREDECESSOR_TREE"
+          test "$candidate" = "$CANDIDATE"
+          test "$(git rev-parse "$candidate^{tree}")" = "$CANDIDATE_TREE"
+          before_base=$(git merge-base "$PREDECESSOR" "$FORK_DEFAULT")
+          after_base=$(git merge-base "$candidate" "$FORK_DEFAULT")
+          test "$before_base" = "$after_base"
+          case "$SOURCE" in
+            candidate) ref=$candidate ;;
+            predecessor) ref=$PREDECESSOR ;;
+            *) exit 1 ;;
+          esac
+          git switch --detach "$ref"
+          printf 'Source commit and tree: '; git log -1 --format='%H %T'
+          printf 'Live default branch snapshot: %s\nMerge base: %s\n' "$FORK_DEFAULT" "$after_base"
+          echo "LINT_BASE=$after_base" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: '0.10.9'
+      - name: Run every Makefile lint target without stopping at the first failing target
+        run: make -k lint BASE_REF="$LINT_BASE"
+      - name: Read the test-tree Ruff diagnostics even if app Ruff failed
+        if: ${{ !cancelled() && env.LINT_BASE != '' }}
+        run: uv run --no-sync ruff check --config ruff-tests.toml tests
