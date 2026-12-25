@@ -52,7 +52,7 @@ import litellm.litellm_core_utils
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import is_internal_call
+from litellm._internal_context import in_single_attempt, is_internal_call
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_default_encoding,
@@ -453,6 +453,10 @@ from litellm.llms.base_llm.completion.transformation import BaseTextCompletionCo
 from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig
+from litellm.llms.custom_httpx.http_handler import (
+    refuse_caller_sessions_under_single_attempt,
+    refuse_supplied_client_under_single_attempt,
+)
 from litellm.secret_managers.main import get_secret
 
 from ._logging import is_debugging_on, verbose_logger
@@ -1730,6 +1734,8 @@ def client(original_function):
         model: Final[str | None] = args[0] if len(args) > 0 else kwargs.get("model", None)
 
         try:
+            refuse_caller_sessions_under_single_attempt()
+            refuse_supplied_client_under_single_attempt(kwargs.get("client"))
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
@@ -1928,8 +1934,9 @@ def client(original_function):
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs, is_async=False)
+                resends_allowed: Final = not is_completion_litellm_router_call and not in_single_attempt()
                 if (
-                    num_retries and not is_completion_litellm_router_call
+                    num_retries and resends_allowed
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     if (
                         isinstance(e, openai.APIError)
@@ -1942,7 +1949,7 @@ def client(original_function):
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
                     and model in context_window_fallback_dict
-                    and not is_completion_litellm_router_call
+                    and resends_allowed
                 ):
                     if len(args) > 0:
                         args[0] = context_window_fallback_dict[model]
@@ -1963,7 +1970,7 @@ def client(original_function):
 
                 is_responses_litellm_router_call: Final = _is_litellm_router_call(kwargs, is_async=False)
                 if (
-                    num_retries and not is_responses_litellm_router_call
+                    num_retries and not is_responses_litellm_router_call and not in_single_attempt()
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     if (
                         isinstance(e, openai.APIError)
@@ -2007,6 +2014,8 @@ def client(original_function):
         _deployment_call_end_time: datetime.datetime | None = None
 
         try:
+            refuse_caller_sessions_under_single_attempt()
+            refuse_supplied_client_under_single_attempt(kwargs.get("client"))
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
 
@@ -2239,9 +2248,10 @@ def client(original_function):
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_acompletion_litellm_router_call: Final = _is_litellm_router_call(kwargs, is_async=True)
+                async_resends_allowed: Final = not is_acompletion_litellm_router_call and not in_single_attempt()
 
                 if (
-                    num_retries and not is_acompletion_litellm_router_call and not isinstance(e, ImportError)
+                    num_retries and async_resends_allowed and not isinstance(e, ImportError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
@@ -2260,7 +2270,7 @@ def client(original_function):
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
                     and model in context_window_fallback_dict
-                    and not is_acompletion_litellm_router_call
+                    and async_resends_allowed
                 ):
                     if len(args) > 0:
                         args[0] = context_window_fallback_dict[model]
@@ -2272,7 +2282,10 @@ def client(original_function):
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs, is_async=True)
 
                 if (
-                    num_retries and not is_aresponses_litellm_router_call and not isinstance(e, ImportError)
+                    num_retries
+                    and not is_aresponses_litellm_router_call
+                    and not isinstance(e, ImportError)
+                    and not in_single_attempt()
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
