@@ -19,6 +19,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 import pytest_asyncio
+from openai.types.responses import ResponseOutputText
+from openai.types.responses.response_reasoning_item import Summary
 from pydantic import JsonValue
 
 import litellm
@@ -30,6 +32,7 @@ from litellm.litellm_core_utils.redact_messages import (
     perform_redaction,
     redact_message_input_output_from_custom_logger,
     redact_streaming_responses_for_custom_logger,
+    redacted_response_copy,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
@@ -657,8 +660,6 @@ class TestPerformRedaction:
         assert output_items[1] == "non-dict output item"
 
     def test_preserves_none_text_in_responses_output(self):
-        from litellm.litellm_core_utils.redact_messages import _redact_responses_api_output_dict
-
         none_item = SimpleNamespace(type="output_text", text=None, content=[SimpleNamespace(text=None)])
         real_item = SimpleNamespace(type="output_text", text="real answer", content=[SimpleNamespace(text="real part")])
 
@@ -672,7 +673,7 @@ class TestPerformRedaction:
         none_dict = {"type": "output_text", "text": None, "content": [{"text": None}]}
         real_dict = {"type": "output_text", "text": "real answer", "content": [{"text": "real part"}]}
 
-        _redact_responses_api_output_dict([none_dict, real_dict], "redacted-by-litellm")
+        _redact_responses_api_output([none_dict, real_dict])
 
         assert none_dict["text"] is None
         assert none_dict["content"][0]["text"] is None
@@ -699,6 +700,46 @@ class TestPerformRedaction:
 
         assert redacted.output[0].content[0].text == "redacted-by-litellm"
         assert response.output[0].content[0].text == "sensitive output"
+
+    @pytest.mark.parametrize(
+        "redact",
+        [lambda response: perform_redaction({}, response), redacted_response_copy],
+        ids=["perform_redaction", "streaming_response_copy"],
+    )
+    def test_redacts_dict_items_inside_responses_api_response_object(self, redact):
+        message: Final = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "sensitive output"}],
+        }
+        function_call: Final = {
+            "type": "function_call",
+            "name": "get_weather",
+            "arguments": '{"city": "sensitive-city"}',
+        }
+        typed_part: Final = ResponseOutputText(type="output_text", text="sensitive typed output", annotations=[])
+        typed_summary: Final = Summary(type="summary_text", text="sensitive reasoning")
+        response: Final = ResponsesAPIResponse.model_construct(
+            id="resp_dicts",
+            created_at=1,
+            output=[
+                message,
+                function_call,
+                {"type": "message", "role": "assistant", "content": [typed_part]},
+                {"type": "reasoning", "id": "rs_1", "summary": [typed_summary]},
+            ],
+        )
+
+        redacted: Final = redact(response)
+
+        assert redacted.output[0]["content"][0]["text"] == "redacted-by-litellm"
+        assert redacted.output[1]["arguments"] == "redacted-by-litellm"
+        assert redacted.output[1]["name"] == "get_weather"
+        assert redacted.output[2]["content"][0].text == "redacted-by-litellm"
+        assert redacted.output[3]["summary"][0].text == "redacted-by-litellm"
+        assert message["content"][0]["text"] == "sensitive output"
+        assert typed_part.text == "sensitive typed output"
+        assert typed_summary.text == "sensitive reasoning"
 
     def test_redacts_vertex_provider_metadata_in_standard_logging_response(self):
         details = {
