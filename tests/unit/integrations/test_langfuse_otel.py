@@ -1028,6 +1028,261 @@ class TestLangfuseOtelResponsesAPI:
             assert output_data[0]["name"] == "get_weather"
             assert output_data[0]["arguments"] == {}
 
+    _SECRET: Final = "prompt-derived-secret"
+
+    @staticmethod
+    def _logged_output(response_obj: object) -> str:
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        span: Final = MagicMock()
+        LangfuseOtelLogger._set_observation_output(span=span, response_obj=response_obj)
+        outputs: Final = [
+            call.args[1]
+            for call in span.set_attribute.call_args_list
+            if call.args[0] == LangfuseSpanAttributes.OBSERVATION_OUTPUT.value
+        ]
+        assert len(outputs) == 1
+        return outputs[0]
+
+    def test_responses_api_output_keeps_items_without_a_text_rendering(self):
+        """A reply whose items have no rendering, such as a Compact reply, logs their type and id instead of nothing."""
+        from openai.types.responses import ResponseCompactionItem, ResponseReasoningItem
+
+        compaction: Final = ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state")
+        reasoning: Final = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque")
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items", created_at=1, output=[compaction, reasoning]
+        )
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {"type": "compaction", "id": compaction.id},
+            {"type": "reasoning", "id": reasoning.id},
+        ]
+
+    def test_responses_api_output_renders_custom_tool_calls_and_dict_items(self):
+        """Custom tool calls and dict items render, and items without a rendering add nothing beside them."""
+        from openai.types.responses import ResponseCompactionItem, ResponseCustomToolCall, ResponseReasoningItem
+
+        custom_call: Final = ResponseCustomToolCall(
+            call_id="call_1", input="*** Begin Patch", name="apply_patch", type="custom_tool_call"
+        )
+        dict_message: Final = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done", "annotations": []}],
+        }
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items",
+            created_at=1,
+            output=[
+                ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state"),
+                custom_call,
+                ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque"),
+                dict_message,
+            ],
+        )
+
+        assert json.loads(self._logged_output(response_obj)) == [
+            {
+                "id": custom_call.id,
+                "name": custom_call.name,
+                "call_id": custom_call.call_id,
+                "type": "custom_tool_call",
+                "input": custom_call.input,
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+
+    def _assert_redacted_output_holds_no_secret(self, output: list[object], expected_entries: list[str]) -> None:
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        response_obj: Final = ResponsesAPIResponse.model_construct(id="resp_redacted", created_at=1, output=output)
+        logged: Final = self._logged_output(perform_redaction({}, response_obj))
+
+        assert self._SECRET not in logged
+        assert [entry.get("type", entry.get("role")) for entry in json.loads(logged)] == expected_entries
+
+    def test_redacted_items_without_a_rendering_log_no_prompt_derived_field(self):
+        """Stubs carry only type, id and status, so fields the redactor leaves in place never reach the trace."""
+        from openai.types.responses import ResponseCodeInterpreterToolCall, ResponseFunctionWebSearch
+        from openai.types.responses.response_function_web_search import ActionSearch
+        from openai.types.responses.response_output_item import McpCall
+
+        self._assert_redacted_output_holds_no_secret(
+            [
+                ResponseCodeInterpreterToolCall(
+                    id="ci_1",
+                    type="code_interpreter_call",
+                    status="completed",
+                    container_id="c_1",
+                    code=self._SECRET,
+                    outputs=None,
+                ),
+                ResponseFunctionWebSearch(
+                    id="ws_1",
+                    type="web_search_call",
+                    status="completed",
+                    action=ActionSearch(type="search", query=self._SECRET),
+                ),
+                McpCall(
+                    id="mcp_1",
+                    type="mcp_call",
+                    name="lookup",
+                    server_label="srv",
+                    arguments=self._SECRET,
+                    output=self._SECRET,
+                ),
+            ],
+            ["code_interpreter_call", "web_search_call", "mcp_call"],
+        )
+
+    def test_redacted_rendered_items_log_no_prompt_derived_field(self):
+        """Rendered fields of typed and dict items, and typed parts inside dict items, are all redacted."""
+        from openai.types.responses import ResponseCustomToolCall, ResponseOutputText
+        from openai.types.responses.response_reasoning_item import Summary
+
+        self._assert_redacted_output_holds_no_secret(
+            [
+                ResponseCustomToolCall(
+                    call_id="call_1", input=self._SECRET, name="apply_patch", type="custom_tool_call"
+                ),
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": self._SECRET}]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [ResponseOutputText(type="output_text", text=self._SECRET, annotations=[])],
+                },
+                {"type": "reasoning", "id": "rs_1", "summary": [Summary(type="summary_text", text=self._SECRET)]},
+            ],
+            ["custom_tool_call", "assistant", "assistant", "reasoning_summary"],
+        )
+
+    @staticmethod
+    def _output_in_shape(shape: str, secret: str) -> object:
+        from openai.types.responses import ResponseCustomToolCall, ResponseOutputMessage, ResponseReasoningItem
+        from openai.types.responses.response_reasoning_item import Summary
+
+        typed_items: Final = [
+            ResponseCustomToolCall(call_id="call_1", input=secret, name="apply_patch", type="custom_tool_call"),
+            ResponseOutputMessage.model_construct(
+                id="msg_1",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[{"type": "output_text", "text": secret, "annotations": []}],
+            ),
+            ResponseReasoningItem.model_construct(
+                id="rs_1", type="reasoning", summary=[{"type": "summary_text", "text": secret}]
+            ),
+        ]
+        items_with_tuple_parts: Final = (
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch", "input": secret},
+            {"type": "message", "role": "assistant", "content": ({"type": "output_text", "text": secret},)},
+            {"type": "reasoning", "id": "rs_2", "summary": (Summary(type="summary_text", text=secret),)},
+        )
+        match shape:
+            case "typed_items_in_a_dict_result":
+                return {"id": "resp_dict", "output": typed_items}
+            case "tuple_output_and_parts_in_a_dict_result":
+                return {"id": "resp_dict", "output": items_with_tuple_parts}
+            case "typed_items_with_dict_parts_in_a_response":
+                return ResponsesAPIResponse.model_construct(id="resp_typed", created_at=1, output=typed_items)
+            case _:
+                return ResponsesAPIResponse.model_construct(
+                    id="resp_typed", created_at=1, output=list(items_with_tuple_parts)
+                )
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "typed_items_in_a_dict_result",
+            "tuple_output_and_parts_in_a_dict_result",
+            "typed_items_with_dict_parts_in_a_response",
+            "dict_items_with_tuple_parts_in_a_response",
+        ],
+    )
+    def test_redaction_covers_every_output_shape_the_renderer_reads(self, shape: str):
+        """Redaction reads the output list, items, and parts as the renderer does, and leaves the original alone."""
+        from litellm.constants import REDACTED_BY_LITELLM
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        original: Final = self._output_in_shape(shape, self._SECRET)
+        assert self._logged_output(original).count(self._SECRET) == 3
+
+        redacted: Final = self._logged_output(perform_redaction({}, original))
+
+        assert self._SECRET not in redacted
+        assert redacted.count(REDACTED_BY_LITELLM) == 3
+        assert self._logged_output(original).count(self._SECRET) == 3
+
+    def test_standard_logging_object_redaction_covers_typed_items(self):
+        """The standard logging payload's response goes through the same redaction as the callback result."""
+        from litellm.constants import REDACTED_BY_LITELLM
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        model_call_details: Final = {
+            "standard_logging_object": {"response": self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        }
+
+        perform_redaction(model_call_details, None)
+
+        redacted: Final = self._logged_output(model_call_details["standard_logging_object"]["response"])
+        assert self._SECRET not in redacted
+        assert redacted.count(REDACTED_BY_LITELLM) == 3
+
+    def _assert_redacted(self, response: object) -> None:
+        from litellm.constants import REDACTED_BY_LITELLM
+
+        rendered: Final = self._logged_output(response)
+        assert self._SECRET not in rendered
+        assert rendered.count(REDACTED_BY_LITELLM) == 3
+
+    def _assert_unredacted(self, response: object) -> None:
+        assert self._logged_output(response).count(self._SECRET) == 3
+
+    @pytest.mark.parametrize("slot", ["complete_streaming_response", "async_complete_streaming_response"])
+    def test_redaction_covers_streaming_responses_held_as_dicts(self, slot: str):
+        """A streaming response held as a dict is redacted in either slot, in place and for a logger that opted out."""
+        from litellm.integrations.custom_logger import CustomLogger
+        from litellm.litellm_core_utils.redact_messages import (
+            perform_redaction,
+            redact_streaming_responses_for_custom_logger,
+        )
+
+        shared: Final = {"stream": True, slot: self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        opted_out: Final = redact_streaming_responses_for_custom_logger(shared, CustomLogger(message_logging=False))
+        enabled: Final = redact_streaming_responses_for_custom_logger(shared, CustomLogger())
+
+        self._assert_redacted(opted_out[slot])
+        self._assert_unredacted(enabled[slot])
+        self._assert_unredacted(shared[slot])
+
+        perform_redaction(shared, None)
+
+        self._assert_redacted(shared[slot])
+
+    def test_redaction_covers_output_next_to_empty_choices(self):
+        """A result holding both choices and output has its output redacted too, and the original is left alone."""
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        original: Final = {"choices": [], **self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+
+        self._assert_redacted(perform_redaction({}, original))
+        self._assert_unredacted(original)
+
+    def test_custom_logger_payload_redaction_covers_typed_items(self):
+        """With message logging off, a logger redacts typed items in the payload response and leaves the original."""
+        from litellm.integrations.custom_logger import CustomLogger
+
+        original: Final = {"choices": [], **self._output_in_shape("typed_items_in_a_dict_result", self._SECRET)}
+        model_call_details: Final = {"standard_logging_object": {"response": original}}
+
+        logger: Final = CustomLogger(turn_off_message_logging=True)
+        redacted: Final = logger.redact_standard_logging_payload_from_model_call_details(model_call_details)
+
+        self._assert_redacted(redacted["standard_logging_object"]["response"])
+        self._assert_unredacted(original)
+
 
 LANGFUSE_ENV_ONLY: Final = {
     key: value
