@@ -156,7 +156,12 @@ from litellm.litellm_core_utils.core_helpers import (
     is_expected_client_error,
 )
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
-from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import (
+    FailedAttemptSpend,
+    Logging,
+    deployment_pricing_model_info,
+    failed_attempts_spend,
+)
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -1050,6 +1055,29 @@ class BilledFailedAttempt:
     deployment_id: str | None
     usage: Usage
     response_cost: float
+    exception: Exception | None = None
+
+
+def _billed_carried_attempt(position: int, attempt: FailedAttemptSpend) -> BilledFailedAttempt | None:
+    usage: Final = attempt.usage
+    if not isinstance(usage, Usage):
+        return None
+    return BilledFailedAttempt(
+        attempted_retries=position,
+        deployment_id=attempt.deployment_id,
+        usage=usage,
+        response_cost=attempt.response_cost,
+        exception=attempt.exception,
+    )
+
+
+def carried_billed_attempts(model_call_details: Mapping[str, object]) -> tuple[BilledFailedAttempt, ...]:
+    """The earlier attempts of the request the provider billed before they failed and the router moved on."""
+    billed: Final = (
+        _billed_carried_attempt(position, attempt)
+        for position, attempt in enumerate(failed_attempts_spend(model_call_details))
+    )
+    return tuple(attempt for attempt in billed if attempt is not None)
 
 
 _NO_RETRY_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1132,6 +1160,18 @@ def _record_pricing(
     )
 
 
+def _recorded_timeout(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> litellm.Timeout:
+    """The ``Timeout`` an earlier attempt ended in, rebuilt from the text its retry record keeps."""
+    recorded_text: Final = record.get("exception_string")
+    recorded_model: Final = record.get("model")
+    provider: Final = model_call_details.get("custom_llm_provider")
+    return litellm.Timeout(
+        message=recorded_text.removeprefix("litellm.Timeout: ") if isinstance(recorded_text, str) else "",
+        model=recorded_model if isinstance(recorded_model, str) else model_call_details.get("model"),
+        llm_provider=provider if isinstance(provider, str) else "",
+    )
+
+
 def _billed_earlier_attempt(
     model_call_details: Mapping[str, object],
     record: Mapping[str, object],
@@ -1150,6 +1190,7 @@ def _billed_earlier_attempt(
             deployment_id=_record_deployment_id(record),
             base_model=pricing_base_model,
         ),
+        exception=_recorded_timeout(model_call_details, record),
     )
 
 
@@ -1573,9 +1614,21 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
-        ("billed_failed_attempts", _earlier_attempts or None),
+        ("billed_failed_attempts", (*_earlier_attempts, *carried_billed_attempts(_model_call_details)) or None),
     )
     return MappingProxyType({key: value for key, value in _entries if value is not None})
+
+
+def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float] | None:
+    usage: Final = request_data.get("combined_usage_object")
+    cost: Final = request_data.get("response_cost")
+    return (usage, float(cost)) if isinstance(usage, Usage) and isinstance(cost, (int, float)) else None
+
+
+def _request_failure_traceback(exception: Exception, traceback_str: str | None) -> str:
+    if is_expected_client_error(exception) and not litellm.log_client_error_tracebacks:
+        return ""
+    return traceback_str or "".join(traceback.format_exception(exception))
 
 
 @dataclass(frozen=True)
@@ -3770,6 +3823,13 @@ class ProxyLogging:
             )
         )
 
+        if isinstance(logging_obj, Logging):
+            await logging_obj.log_request_failure(
+                original_exception,
+                _request_failure_traceback(original_exception, traceback_str),
+                _billed_usage(request_data),
+            )
+
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
@@ -4068,6 +4128,8 @@ class ProxyLogging:
         """Runs the async failure handler plus the threaded sync handler. Expected
         client (4xx) errors skip traceback formatting unless
         litellm.log_client_error_tracebacks is set."""
+        if litellm_logging_obj.failure_logging == "deferred_to_request_end":
+            return
         include_traceback: Final = litellm.log_client_error_tracebacks or not is_expected_client_error(
             original_exception
         )
