@@ -131,6 +131,7 @@ class PassThroughStreamingHandler:
             stream_context=stream_context,
             relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
+        litellm_logging_obj.record_attempt_failure(exception)
         try:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=litellm_logging_obj.dispatch_failure_handlers(
