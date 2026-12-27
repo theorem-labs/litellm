@@ -54,8 +54,8 @@ class FakeRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def count_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         return StreamingWrapper()
@@ -65,8 +65,8 @@ class AlwaysFailRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def count_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         raise RuntimeError("fallback model also failed")
@@ -133,8 +133,8 @@ class RecordingRouter:
     def __init__(self):
         self.received_kwargs = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def count_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.received_kwargs = kwargs
@@ -196,8 +196,8 @@ class AttemptRecordingRouter:
         self.attempted_model_groups = []
         self.received_kwargs = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def count_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.attempted_model_groups.append(kwargs.get("model"))
@@ -582,8 +582,8 @@ class RecordingFailRouter:
     def __init__(self):
         self.attempted_models = []
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def count_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.attempted_models.append(kwargs.get("model"))
@@ -1092,8 +1092,8 @@ class TestRunAsyncFallbackTriggersCooldown:
         def __init__(self):
             self.cooldown_time = 60.0
 
-        def log_retry(self, kwargs, e):
-            return kwargs
+        def count_retry(self, request, e):
+            pass
 
         def get_model_info(self, id):
             return None
