@@ -2763,6 +2763,8 @@ class ProxyBaseLLMRequestProcessing:
             )
             phase_event("litellm.request.pre_call_completed")
 
+        logging_obj.defer_failure_logging_to_request_end()  # pyright: ignore[reportUnknownMemberType]  # Logging is partially unknown
+
         # Defer async logging when post-call guardrails are configured so the
         # StandardLoggingPayload is built after guardrails write to metadata.
         # Cache the result to avoid scanning litellm.callbacks twice.
@@ -2859,6 +2861,7 @@ class ProxyBaseLLMRequestProcessing:
             if self._is_streaming_request(
                 data=self.data, is_streaming_request=is_streaming_request
             ) or self._is_streaming_response(response):  # use generate_responses to stream responses
+                logging_obj.resume_failure_logging_per_call()  # pyright: ignore[reportUnknownMemberType]  # Logging is partially unknown
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
@@ -3343,11 +3346,12 @@ class ProxyBaseLLMRequestProcessing:
         user_api_key_dict: "UserAPIKeyAuth",
         proxy_logging_obj: ProxyLogging,
     ) -> None:
-        """Let a stream that fails after the client left still reach ``post_call_failure_hook``.
+        """Let a stream failure the client-facing generator never raises still reach ``post_call_failure_hook``.
 
         The client-facing generator reports a mid-stream failure itself, but once
         the client disconnects that generator is gone and the detached upstream
-        drain is the only code that sees the provider error. It fires this closure
+        drain is the only code that sees the provider error. A provider error frame
+        forwarded as the stream's end raises nothing either. Both fire this closure
         so the failed spend is still written and the budget reservation released;
         a replacement error the hook raises has no client left to reach.
         """
