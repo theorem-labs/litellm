@@ -22,7 +22,8 @@ Pydantic ValidationError (previously typed as Optional[str]).
 import json
 from functools import partial
 from importlib import import_module
-from unittest.mock import Mock, patch
+from typing import Final
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -276,6 +277,23 @@ async def test_async_iterator_raises_mid_stream_fallback_on_rate_limit_error_eve
 
 
 @pytest.mark.asyncio
+async def test_async_iterator_logs_the_provider_error_its_fallback_wrapper_carries():
+    iterator = _make_async_iterator_with_events(
+        [{"type": "error", "error": {"type": "tokens", "code": "rate_limit_exceeded", "message": "rate limited"}}]
+    )
+    failure_handler: Final = AsyncMock()
+    iterator.logging_obj.async_failure_handler = failure_handler
+
+    with pytest.raises(MidStreamFallbackError) as raised:
+        async for _ in iterator:
+            pass
+    await iterator._await_pending_logging()
+
+    assert failure_handler.await_args is not None
+    assert failure_handler.await_args.kwargs["exception"] is raised.value.original_exception
+
+
+@pytest.mark.asyncio
 async def test_async_iterator_content_policy_violation_after_first_chunk_carries_generated_content():
     """The customer's case: text streams, then the provider halts the stream with a
     content_policy_violation error event. The iterator must surface ContentPolicyViolationError
@@ -484,6 +502,22 @@ def test_handle_logging_failed_response_without_usage_skips_recording():
         iterator._handle_logging_failed_response()
     assert "combined_usage_object" not in iterator.logging_obj.model_call_details
     iterator.logging_obj.response_cost_calculator.assert_not_called()
+
+
+def test_handle_logging_failed_response_that_cannot_be_priced_records_usage_at_an_unknown_cost():
+    iterator = _make_iterator()
+    iterator.completed_response = _make_failed_chunk(
+        {"type": "server_error", "code": "server_error", "message": "boom"},
+        usage=ResponseAPIUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+    )
+    iterator.logging_obj.response_cost_calculator.return_value = None
+    with (
+        patch.object(import_module("litellm.responses.streaming_iterator"), "run_async_function"),
+        patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
+    ):
+        iterator._handle_logging_failed_response()
+    assert iterator.logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
+    assert iterator.logging_obj.model_call_details["response_cost"] is None
 
 
 def test_sync_iterator_raises_mid_stream_fallback_on_rate_limit_error_event():
