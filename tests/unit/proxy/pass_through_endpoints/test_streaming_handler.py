@@ -237,28 +237,51 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     assert_loop_stayed_free(took, lags)
 
 
-def test_failed_anthropic_stream_split_across_transport_reads_bills_the_input_message_start_reported():
-    """Transport reads split SSE events anywhere, and the failure row still bills the input message_start reported"""
-    model = "claude-haiku-4-5"
-    stream = b"".join(_interrupted_anthropic_stream(model, "a partial reply relayed before the upstream broke"))
-    reads = [stream[start : start + 7] for start in range(0, len(stream), 7)]
-    logging_obj = LiteLLMLoggingObj(
-        model=model,
-        messages=[{"role": "user", "content": "hello"}],
-        stream=True,
-        call_type="anthropic_messages",
-        start_time=datetime.now(),
-        litellm_call_id="test-split-transport-reads",
-        function_id="test-split-transport-reads",
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader_closes_early", [False, True])
+async def test_a_stream_its_reader_ended_with_a_forwarded_failure_logs_that_failure_with_its_usage(
+    monkeypatch: pytest.MonkeyPatch, reader_closes_early: bool
+):
+    from collections.abc import Coroutine
+    from unittest.mock import AsyncMock
 
-    PassThroughStreamingHandler._record_partial_usage_for_failure(
+    import httpx
+
+    model = "claude-fable-5"
+    logging_obj = _logging_obj()
+    logging_obj.model_call_details = {"model": model, "stream": True}
+    logging_obj.litellm_params = {}
+    logging_obj.completion_start_time = None
+    logging_obj._on_deferred_stream_complete = None
+    logging_obj.get_router_model_id.return_value = None
+    forwarded = RuntimeError("the reader forwarded the provider's error frame")
+    logging_obj.take_forwarded_stream_failure.return_value = forwarded
+    logging_obj.log_forwarded_stream_failure = AsyncMock()
+    success_logging = AsyncMock()
+    held: list[Coroutine[object, object, object]] = []
+
+    def hold(async_coroutine: Coroutine[object, object, object]) -> None:
+        held.append(async_coroutine)
+
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+    stream = PassThroughStreamingHandler.chunk_processor(
+        response=httpx.Response(200, content=b"".join(_interrupted_anthropic_stream(model, "partial reply"))),
+        request_body={"model": model, "stream": True},
         litellm_logging_obj=logging_obj,
         endpoint_type=EndpointType.ANTHROPIC,
-        request_body={"model": model, "stream": True, "messages": [{"role": "user", "content": "hello"}]},
-        raw_bytes=reads,
-        relayed_to_client=True,
-        stream_context=None,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="/v1/messages",
+        route_streaming_logging=success_logging,
     )
+    if reader_closes_early:
+        await anext(stream)
+        await stream.aclose()
+    else:
+        assert [chunk async for chunk in stream]
+    for coroutine in held:
+        await coroutine
 
-    assert logging_obj.model_call_details["combined_usage_object"].prompt_tokens == 29
+    success_logging.assert_not_called()
+    logging_obj.log_forwarded_stream_failure.assert_awaited_once_with(forwarded)
+    assert logging_obj.record_partial_usage_for_failure.call_args.kwargs["usage"].prompt_tokens == 29

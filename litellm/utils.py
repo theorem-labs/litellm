@@ -928,6 +928,11 @@ class _LoggingClassGetter(Protocol):
     def __call__(self) -> type[LiteLLMLoggingObject]: ...
 
 
+def _logging_class() -> type[LiteLLMLoggingObject]:
+    get_logging_class: Final[_LoggingClassGetter] = litellm_utils.get_litellm_logging_class
+    return get_logging_class()
+
+
 class _ResponseMetadataUpdater(Protocol):
     def __call__(
         self,
@@ -1750,6 +1755,8 @@ def client(original_function):
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
                 )
+            elif isinstance(logging_obj, _logging_class()):
+                logging_obj.carry_failed_attempt_spend()
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -2031,6 +2038,8 @@ def client(original_function):
             refuse_supplied_client_under_single_attempt(kwargs.get("client"))
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
+            elif isinstance(logging_obj, _logging_class()):
+                logging_obj.carry_failed_attempt_spend()
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -3641,14 +3650,22 @@ def cost_map_omits_token_price(*keys: object) -> bool:
     ``get_model_info`` substitutes 0 for a missing price, which reads exactly like a declared
     zero. Surfaces that report pricing use this to keep an unpriced deployment at ``None``.
     """
+    return _cost_map_entries_omit(keys, ("input_cost_per_token", "output_cost_per_token"))
+
+
+def cost_map_omits_input_price(*keys: object) -> bool:
+    """Whether the raw ``litellm.model_cost`` entries under ``keys`` exist but none carries a per-token input price,
+    so a cost that bills only the prompt stays ``None`` for an entry that publishes only an output price."""
+    return _cost_map_entries_omit(keys, ("input_cost_per_token",))
+
+
+def _cost_map_entries_omit(keys: tuple[object, ...], price_keys: tuple[str, ...]) -> bool:
     entries: Final = tuple(
         entry
         for entry in (current_model_cost().get(key) for key in keys if isinstance(key, str))
         if isinstance(entry, dict)
     )
-    return len(entries) > 0 and not any(
-        "input_cost_per_token" in entry or "output_cost_per_token" in entry for entry in entries
-    )
+    return len(entries) > 0 and not any(any(price_key in entry for price_key in price_keys) for entry in entries)
 
 
 @holding_model_cost_writes
@@ -4100,6 +4117,9 @@ def get_optional_params_image_gen(
     return optional_params
 
 
+_VERTEX_EMBEDDING_ENCODING_FORMATS: Final = ("float", "base64")
+
+
 def get_optional_params_embeddings(
     # 2 optional params
     model: str,
@@ -4236,17 +4256,13 @@ def get_optional_params_embeddings(
             non_default_params=non_default_params, optional_params={}, kwargs=kwargs
         )
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "gemini":
-        # OpenAI SDKs send encoding_format="float" by default; float lists are
-        # exactly what the vertex API returns, so the param is a no-op and the
-        # provider default is not rejected. Other values (e.g. "base64") stay
-        # on the unsupported-param path below.
-        if non_default_params.get("encoding_format") == "float":
-            non_default_params.pop("encoding_format")
         supported_params = get_supported_openai_params(
             model=model,
             custom_llm_provider="vertex_ai",
             request_type="embeddings",
         )
+        if non_default_params.get("encoding_format", "float") not in _VERTEX_EMBEDDING_ENCODING_FORMATS:
+            _check_valid_arg(supported_params=[param for param in supported_params or [] if param != "encoding_format"])
         _check_valid_arg(supported_params=supported_params)
         (
             optional_params,
