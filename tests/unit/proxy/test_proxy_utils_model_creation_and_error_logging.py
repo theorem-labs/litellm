@@ -607,7 +607,7 @@ class TestPostCallFailureHookLiftsRecoveredPartialSpend:
         assert "litellm_logging_obj" not in request_data
 
     @pytest.mark.asyncio
-    async def test_recovered_usage_without_cost_clobbers_client_cost_with_zero(self):
+    async def test_recovered_usage_without_cost_clobbers_client_cost_as_unpriced(self):
         from litellm.types.utils import Usage
 
         recovered_usage = Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)
@@ -621,7 +621,8 @@ class TestPostCallFailureHookLiftsRecoveredPartialSpend:
         await self._run(request_data)
 
         assert request_data["combined_usage_object"] is recovered_usage
-        assert request_data["response_cost"] == 0.0
+        assert "response_cost" in request_data
+        assert request_data["response_cost"] is None
 
     @pytest.mark.asyncio
     async def test_no_recovered_usage_is_noop(self):
@@ -1470,6 +1471,170 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
             model="gpt-3.5-turbo", messages=messages
         ) + litellm_module.token_counter(model="gpt-3.5-turbo", text=dispatched_system)
         assert estimated.prompt_tokens == expected
+
+
+class _KeepsTheLastMessage(CustomLogger):
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return {**kwargs, "messages": kwargs["messages"][-1:]}, result
+
+
+class _SeesTheFailureUsage(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.usage: tuple[object, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self, request_data, original_exception, user_api_key_dict, traceback_str=None
+    ):
+        self.usage = (*self.usage, request_data.get("combined_usage_object"))
+
+
+class TestFailureRowCountsWhatTheProviderSaw:
+    """A request can fail in the proxy after its provider answered, or at the provider after LiteLLM sent it.
+    Its failure row counts the usage the provider reported, else an estimate of the messages LiteLLM sent,
+    whatever a logging hook or message redaction left in the logged messages."""
+
+    _SENT: Final = (
+        {"role": "system", "content": "fixture system prompt " * 20},
+        {"role": "user", "content": "fixture first question " * 20},
+        {"role": "assistant", "content": "fixture first answer " * 20},
+        {"role": "user", "content": "fixture second question"},
+    )
+
+    def _sent_call(self, call_id: str, hooks: tuple[CustomLogger, ...] = (), redacted: bool = False):
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        logging_obj: Final = Logging(
+            model="gpt-3.5-turbo",
+            messages=[dict(message) for message in self._SENT],
+            stream=False,
+            call_type="acompletion",
+            start_time=real_datetime.datetime.now(),
+            litellm_call_id=call_id,
+            function_id="fn",
+            dynamic_async_success_callbacks=list(hooks),
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-3.5-turbo",
+            user="",
+            optional_params={},
+            litellm_params={
+                "metadata": {
+                    "user_api_key_hash": "hashed",
+                    "headers": {"x-litellm-enable-message-redaction": "true"} if redacted else {},
+                }
+            },
+        )
+        logging_obj.pre_call(input=logging_obj.messages, api_key="")
+        return logging_obj
+
+    async def _answer(self, logging_obj, usage, enqueued: bool = True) -> None:
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        if enqueued:
+            assert logging_obj.claim_async_success_log()
+            logging_obj.mark_async_success_log_enqueued()
+        await logging_obj.async_success_handler(
+            result=ModelResponse(
+                model="gpt-3.5-turbo",
+                choices=[Choices(message=Message(role="assistant", content="fixture answer"))],
+                usage=usage,
+            ),
+            start_time=real_datetime.datetime.now(),
+            end_time=real_datetime.datetime.now(),
+        )
+
+    async def _failure_row(self, logging_obj, failure: Exception, *loggers: CustomLogger):
+        from types import SimpleNamespace
+
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging_obj.alert_types = []
+        spend_writer: Final = SimpleNamespace(update_database=AsyncMock())
+        try:
+            with (
+                patch.object(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer), *loggers]),
+                patch.object(proxy_logging_obj, "update_request_status", new=AsyncMock()),
+            ):
+                await proxy_logging_obj.post_call_failure_hook(
+                    request_data={"litellm_logging_obj": logging_obj, "metadata": {}},
+                    original_exception=failure,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                )
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+
+        db_call: Final = spend_writer.update_database.call_args.kwargs
+        row: Final = get_logging_payload(
+            kwargs=db_call["kwargs"],
+            response_obj=db_call["completion_response"],
+            start_time=db_call["start_time"],
+            end_time=db_call["end_time"],
+        )
+        return (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]), db_call["response_cost"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hooks", [(), (_KeepsTheLastMessage(),)], ids=["no-logging-hook", "hook-edits-messages"])
+    async def test_a_failure_after_the_provider_answered_counts_the_usage_it_reported(self, hooks):
+        from litellm.types.utils import Usage
+
+        reported: Final = Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15)
+        logging_obj: Final = self._sent_call("answered-then-failed", hooks)
+        await self._answer(logging_obj, reported)
+        failure_hook: Final = _SeesTheFailureUsage()
+
+        tokens, cost = await self._failure_row(
+            logging_obj, RuntimeError("the proxy failed after the answer"), failure_hook
+        )
+
+        expected: Final = (reported.prompt_tokens, reported.completion_tokens, reported.total_tokens)
+        assert tokens == expected
+        assert cost == 0.0
+        assert [
+            (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
+            for usage in failure_hook.usage
+            if isinstance(usage, Usage)
+        ] == [expected]
+
+    @pytest.mark.asyncio
+    async def test_a_provider_failure_with_message_logging_off_estimates_the_messages_it_sent(self):
+        import traceback
+
+        async def provider_failure_row(redacted: bool) -> tuple[object, ...]:
+            logging_obj: Final = self._sent_call("provider-failed", redacted=redacted)
+            failure: Final = litellm.APIError(
+                status_code=500, message="provider failed", llm_provider="openai", model="gpt-3.5-turbo"
+            )
+            logging_obj.failure_handler(
+                failure, traceback.format_exc(), real_datetime.datetime.now(), real_datetime.datetime.now()
+            )
+            tokens, _cost = await self._failure_row(logging_obj, failure)
+            return tokens
+
+        logged: Final = await provider_failure_row(redacted=False)
+        assert logged[0] > 100
+        assert await provider_failure_row(redacted=True) == logged
+
+    @pytest.mark.asyncio
+    async def test_a_client_disconnect_before_the_success_log_ran_still_prices_the_prompt(self):
+        """With a post_call guardrail registered the success log is parked, so a 499 raised before it runs leaves
+        no success row even when a payload was already built, and the failure row keeps the priced estimate."""
+        from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+        from litellm.types.utils import Usage
+
+        logging_obj: Final = self._sent_call("parked-then-disconnected")
+        await self._answer(logging_obj, Usage(prompt_tokens=12, completion_tokens=3, total_tokens=15), enqueued=False)
+
+        _tokens, cost = await self._failure_row(
+            logging_obj,
+            HTTPException(
+                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail="Client disconnected the request"
+            ),
+        )
+
+        assert cost > 0.0
 
 
 from typing import cast
@@ -2387,7 +2552,7 @@ def test_usage_the_stream_already_recovered_beats_an_estimate():
     assert lifted == (recovered, 0.25)
 
 
-def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():
+def test_a_timed_out_request_on_an_unmapped_model_is_lifted_unpriced_not_free():
     from litellm.proxy.utils import _failure_usage_to_lift
 
     lifted = _failure_usage_to_lift(
@@ -2405,7 +2570,36 @@ def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():
     assert lifted is not None
     usage, response_cost = lifted
     assert usage.prompt_tokens > 0
-    assert response_cost == 0.0
+    assert response_cost is None
+
+
+def test_a_timed_out_request_on_a_deployment_whose_registered_rate_cannot_be_priced_is_lifted_unpriced(monkeypatch):
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    def reject_the_entry(**_: object) -> tuple[float, float]:
+        raise ValueError("the registered entry cannot be priced")
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "dep-with-a-malformed-rate",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    monkeypatch.setattr(  # test-quality-ok: the cost calculator has no injection seam in the failure estimate
+        "litellm.proxy.utils.generic_cost_per_token", reject_the_entry
+    )
+
+    lifted = _failure_usage_to_lift(
+        model_call_details={"call_type": "acompletion", "model": FAILURE_USAGE_MODEL, "messages": ONE_USER_MESSAGE},
+        request_body={},
+        dispatched=True,
+        provider_billed=True,
+        deployment_id="dep-with-a-malformed-rate",
+    )
+
+    assert lifted is not None
+    usage, response_cost = lifted
+    assert usage.prompt_tokens > 0
+    assert response_cost is None
 
 
 def test_a_timed_out_request_is_priced_at_the_rate_the_router_registered_for_the_deployment(monkeypatch):
@@ -2487,10 +2681,25 @@ def test_every_earlier_timed_out_attempt_is_billed_at_its_own_deployment_rate(mo
             "metadata": {
                 "attempted_retries": 3,
                 "previous_models": (
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 0},
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
                     {"deployment_id": "dep-lit145-b", "exception_type": "RateLimitError", "attempted_retries": 1},
-                    {"deployment_id": "dep-lit145-b", "exception_type": "Timeout", "attempted_retries": 2},
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 3},
+                    {
+                        "deployment_id": "dep-lit145-b",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 2,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 3,
+                    },
                 ),
             }
         },
@@ -2536,6 +2745,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "openai/lit145-first-model",
                         "base_model": None,
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 0,
                     },
                     {
@@ -2543,6 +2753,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "azure/lit145-first-deployment",
                         "base_model": "azure/lit145-first-model",
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 1,
                     },
                     {
@@ -2550,6 +2761,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "openai/lit145-final-model",
                         "base_model": None,
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 0,
                     },
                     {
@@ -2557,6 +2769,7 @@ def test_an_earlier_attempt_on_another_model_is_priced_at_that_models_rate_not_t
                         "model": "openai/lit145-final-model",
                         "base_model": None,
                         "exception_type": "Timeout",
+                        "read_timeout": True,
                         "attempted_retries": 1,
                     },
                 ),
@@ -2588,7 +2801,12 @@ def test_earlier_attempts_are_priced_from_the_prompt_estimate_not_the_final_stre
                 "attempted_retries": 1,
                 "model_info": {"id": "dep-lit145-final"},
                 "previous_models": (
-                    {"deployment_id": "dep-lit145-final", "exception_type": "Timeout", "attempted_retries": 0},
+                    {
+                        "deployment_id": "dep-lit145-final",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
                 ),
             }
         ),
@@ -2642,11 +2860,36 @@ def test_a_timed_out_attempt_from_the_group_a_fallback_left_is_still_billed():
                 "attempted_retries": 1,
                 "model_info": {"id": "dep-lit145-b"},
                 "previous_models": (
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 0},
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 1},
-                    {"deployment_id": "dep-lit145-a", "exception_type": "Timeout", "attempted_retries": 1},
-                    {"deployment_id": "dep-lit145-b", "exception_type": "Timeout", "attempted_retries": 0},
-                    {"deployment_id": "dep-lit145-b", "exception_type": "Timeout", "attempted_retries": 1},
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 1,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-a",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 1,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-b",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 0,
+                    },
+                    {
+                        "deployment_id": "dep-lit145-b",
+                        "exception_type": "Timeout",
+                        "read_timeout": True,
+                        "attempted_retries": 1,
+                    },
                 ),
             }
         },
@@ -3368,3 +3611,322 @@ def test_handle_exception_on_proxy_logs_bug_report_only_for_unmapped_500(caplog)
     assert provider_result.code == internal_result.code == "500"
     assert ISSUE_URL_BASE in caplog.text
     assert ISSUE_URL_BASE not in internal_result.message
+
+
+_PROVIDER: Final = "https://provider.test/v1"
+
+
+def _provider_error(status: int, message: str) -> httpx.Response:
+    return httpx.Response(status, json={"error": {"type": "invalid_request_error", "message": message}})
+
+
+def _provider_reply() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-fixture",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4.1",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "reply"}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+        },
+    )
+
+
+def _deployment(group: str, deployment_id: str, api_base: str = _PROVIDER) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "model_info": {"id": deployment_id},
+        "litellm_params": {
+            "model": "openai/gpt-4.1",
+            "api_base": api_base,
+            "api_key": "fixture-provider-key",
+            "max_retries": 0,
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+        },
+    }
+
+
+def _responses_stream(status: str, **fields: object) -> httpx.Response:
+    import json
+
+    response = {"id": "resp_fixture", "object": "response", "created_at": 1, "model": "gpt-4.1", "output": []}
+    events = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {"type": f"response.{status}", "sequence_number": 1, "response": {**response, "status": status, **fields}},
+    )
+    return httpx.Response(
+        200,
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"Content-Type": "text/event-stream"},
+    )
+
+
+def _deployments_on_their_own_hosts(count: int) -> list[dict[str, object]]:
+    return [
+        _deployment("fixture-group", f"dep-{n}", f"https://host{n}.provider.test/v1") for n in range(1, count + 1)
+    ]
+
+
+class TestOneFailureEventPerProxyRequest:
+    class _Capture(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures: list[tuple[object, object, object, object]] = []
+            self.successes = 0
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            self.successes += 1
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            payload = kwargs["standard_logging_object"]
+            error = payload["error_information"]
+            self.failures.append(
+                (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
+            )
+
+    async def _run(self, monkeypatch, provider_answers, deployments, path="/v1/chat/completions", **router_settings):
+        import json
+        from types import SimpleNamespace
+
+        import respx
+
+        import litellm
+        from litellm.proxy import proxy_server
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        rows: list[tuple[object, object, object, object]] = []
+
+        async def write_row(**values):
+            row = get_logging_payload(
+                values["kwargs"], values["completion_response"], values["start_time"], values["end_time"]
+            )
+            metadata = row["metadata"]
+            error = (json.loads(metadata) if isinstance(metadata, str) else metadata)["error_information"]
+            rows.append((error["error_class"], error["error_message"], row["total_tokens"], values["response_cost"]))
+
+        capture = self._Capture()
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        for name in ("success_callback", "failure_callback", "input_callback", "service_callback"):
+            monkeypatch.setattr(litellm, name, [])
+        monkeypatch.setattr(litellm, "_async_success_callback", [capture])
+        monkeypatch.setattr(litellm, "_async_failure_callback", [capture])
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [capture, ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_row))],
+        )
+        router = litellm.Router(model_list=deployments, **router_settings)
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        monkeypatch.setattr(proxy_server, "master_key", "sk-fixture-master")
+        model = deployments[0]["model_name"]
+        body = {
+            "/v1/chat/completions": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            "/v1/responses": {"model": model, "input": "hi", "stream": True},
+            "/v1/messages": {
+                "model": model,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        }[path]
+        answers = iter(provider_answers if isinstance(provider_answers, list) else [provider_answers])
+        hosts: list[str] = []
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            hosts.append(request.url.host)
+            reply = next(answers)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with respx.mock(assert_all_called=False) as provider:
+            provider.route(method="POST", url__startswith="https://").mock(side_effect=answer)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://proxy.test"
+            ) as client:
+                reply = await client.post(path, json=body, headers={"Authorization": "Bearer sk-fixture-master"})
+            from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+            await GLOBAL_LOGGING_WORKER.flush()
+        return SimpleNamespace(reply=reply, events=capture, rows=rows, router=router, hosts=hosts)
+
+    @pytest.mark.asyncio
+    async def test_a_retried_request_logs_one_failure_with_the_error_its_row_records(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(400, "final error")],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "final error" in run.reply.json()["error"]["message"]
+        assert [row[0] for row in run.rows] == ["BadRequestError"]
+        assert run.events.failures == run.rows
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_failure_event_carries_the_fallback_text_its_row_records(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(400, "final error")],
+            [_deployment("fixture-a", "dep-a"), _deployment("fixture-b", "dep-b")],
+            fallbacks=[{"fixture-a": ["fixture-b"]}],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        (row,) = run.rows
+        assert "final error" in row[1]
+        assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_request_that_succeeds_on_retry_logs_no_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_reply()],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert run.reply.status_code == 200
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_billed_timeout_logs_the_usage_and_cost_its_row_bills(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            httpx.ReadTimeout("provider read timed out"),
+            [_deployment("fixture-group", "dep-1")],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        (row,) = run.rows
+        assert row[3] > 0
+        assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_attempt_still_cools_down_its_deployment(self, monkeypatch):
+        from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments
+
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_reply()],
+            [
+                _deployment("fixture-group", "dep-1", "https://one.provider.test/v1"),
+                _deployment("fixture-group", "dep-2", "https://two.provider.test/v1"),
+            ],
+            num_retries=1,
+            allowed_fails=0,
+        )
+
+        failed_id = "dep-1" if run.hosts[0] == "one.provider.test" else "dep-2"
+        assert run.reply.status_code == 200
+        assert await async_get_cooldown_deployments(litellm_router_instance=run.router, parent_otel_span=None) == [
+            failed_id
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
+    async def test_a_stream_that_fails_logs_one_failure_event(self, monkeypatch, path):
+        import json
+
+        response = {"id": "resp_fixture", "object": "response", "created_at": 1, "model": "gpt-4.1", "output": []}
+        error = {"code": "server_error", "message": "stream failed"}
+        events = (
+            {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+            {
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": {**response, "status": "failed", "error": error},
+            },
+        )
+        run = await self._run(
+            monkeypatch,
+            httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+                headers={"Content-Type": "text/event-stream"},
+            ),
+            [_deployment("fixture-group", "dep-1")],
+            path=path,
+            num_retries=0,
+        )
+
+        assert "stream failed" in run.reply.text
+        assert len(run.events.failures) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_stream_a_retry_opens_logs_its_own_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [
+                _provider_error(500, "first error"),
+                _responses_stream("failed", error={"code": "server_error", "message": "stream failed"}),
+            ],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/responses",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        (failure,) = run.events.failures
+        assert "stream failed" in str(failure[1])
+
+    @pytest.mark.asyncio
+    async def test_a_stream_a_retry_opens_that_completes_logs_only_its_success(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [
+                _provider_error(500, "first error"),
+                _responses_stream("completed", usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}),
+            ],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/responses",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @staticmethod
+    def _failed_attempts_the_router_heard(run) -> int:
+        from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+            get_deployment_failures_for_current_minute,
+        )
+
+        return sum(
+            get_deployment_failures_for_current_minute(run.router, deployment["model_info"]["id"])
+            for deployment in run.router.model_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_router_hears_each_failed_attempt_of_a_request_that_succeeds(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(500, "second error"), _provider_reply()],
+            _deployments_on_their_own_hosts(3),
+            num_retries=2,
+            allowed_fails=10,
+        )
+
+        assert run.reply.status_code == 200
+        assert (self._failed_attempts_the_router_heard(run), run.events.failures) == (2, [])
+
+    @pytest.mark.asyncio
+    async def test_the_router_hears_each_failed_attempt_of_a_request_that_fails(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(500, "final error")],
+            _deployments_on_their_own_hosts(2),
+            num_retries=1,
+            allowed_fails=10,
+        )
+
+        (row,) = run.rows
+        assert (self._failed_attempts_the_router_heard(run), run.events.failures) == (2, [row])
