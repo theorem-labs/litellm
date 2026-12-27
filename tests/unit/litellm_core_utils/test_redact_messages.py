@@ -7,29 +7,39 @@ but litellm_params["litellm_metadata"] is None.
 
 import asyncio
 import importlib
+import io
 import json
 import os
+import pickle
+import sys
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
+from functools import partial, reduce
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, Union
+from typing import Final, NoReturn, Optional, Union
 from unittest.mock import patch
 
 import httpx
 import pytest
 import pytest_asyncio
+from openai.types.responses import ResponseOutputText
+from openai.types.responses.response_reasoning_item import Summary
 from pydantic import JsonValue
 
 import litellm
-from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE
+from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.litellm_core_utils.redact_messages import (
-    _redact_responses_api_output,
+    DEEPCOPY_REFUSALS,
     perform_redaction,
     redact_message_input_output_from_custom_logger,
     redact_streaming_responses_for_custom_logger,
+    redacted_response_copy,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
@@ -536,7 +546,8 @@ class TestPerformRedaction:
 
         assert redacted["output"][0]["input"] == "redacted-by-litellm"
         assert redacted["output"][0]["name"] == "grep"
-        assert redacted["output"][1]["input"] == "not-a-custom-input"
+        assert redacted["output"][1]["input"] == "redacted-by-litellm"
+        assert redacted["output"][1]["name"] == "get_weather"
 
     def test_redacts_responses_api_refusal_parts_dict(self):
         result = {
@@ -623,27 +634,27 @@ class TestPerformRedaction:
             call_id="call_1",
         )
 
-        _redact_responses_api_output([output_item])
+        (redacted_item,) = redacted_response_copy(SimpleNamespace(output=[output_item])).output
 
-        assert output_item.arguments == "redacted-by-litellm"
-        assert output_item.name == "get_weather"
+        assert redacted_item.arguments == "redacted-by-litellm"
+        assert redacted_item.name == "get_weather"
 
     def test_redacts_responses_api_custom_tool_call_input_object(self):
         output_item = SimpleNamespace(type="custom_tool_call", name="grep", input="-r secret-token", call_id="call_1")
 
-        _redact_responses_api_output([output_item])
+        (redacted_item,) = redacted_response_copy(SimpleNamespace(output=[output_item])).output
 
-        assert output_item.input == "redacted-by-litellm"
-        assert output_item.name == "grep"
+        assert redacted_item.input == "redacted-by-litellm"
+        assert redacted_item.name == "grep"
 
     def test_redacts_responses_api_refusal_parts_object(self):
         refusal = SimpleNamespace(type="refusal", refusal="I cannot share the secret")
         output_item = SimpleNamespace(type="message", role="assistant", content=[refusal])
 
-        _redact_responses_api_output([output_item])
+        (redacted_item,) = redacted_response_copy(SimpleNamespace(output=[output_item])).output
 
-        assert refusal.refusal == "redacted-by-litellm"
-        assert refusal.type == "refusal"
+        assert redacted_item.content[0].refusal == "redacted-by-litellm"
+        assert redacted_item.content[0].type == "refusal"
 
     def test_redacts_response_output_objects_with_top_level_text(self):
         output_items = [
@@ -651,35 +662,40 @@ class TestPerformRedaction:
             "non-dict output item",
         ]
 
-        _redact_responses_api_output(output_items)
+        redacted_items = redacted_response_copy(SimpleNamespace(output=output_items)).output
 
-        assert output_items[0].text == "redacted-by-litellm"
-        assert output_items[1] == "non-dict output item"
+        assert redacted_items[0].text == "redacted-by-litellm"
+        assert redacted_items[1] == "redacted-by-litellm"
+
+    def test_redaction_empties_each_other_list_as_its_own_type(self):
+        output_item = SimpleNamespace(type="message", annotations=["secret-note"], logprobs=("secret-token",))
+
+        (redacted_item,) = redacted_response_copy(SimpleNamespace(output=[output_item])).output
+
+        assert (redacted_item.annotations, redacted_item.logprobs) == ([], ())
 
     def test_preserves_none_text_in_responses_output(self):
-        from litellm.litellm_core_utils.redact_messages import _redact_responses_api_output_dict
-
         none_item = SimpleNamespace(type="output_text", text=None, content=[SimpleNamespace(text=None)])
         real_item = SimpleNamespace(type="output_text", text="real answer", content=[SimpleNamespace(text="real part")])
 
-        _redact_responses_api_output([none_item, real_item])
+        redacted_none, redacted_real = redacted_response_copy(SimpleNamespace(output=[none_item, real_item])).output
 
-        assert none_item.text is None
-        assert none_item.content[0].text is None
-        assert real_item.text == "redacted-by-litellm"
-        assert real_item.content[0].text == "redacted-by-litellm"
+        assert redacted_none.text is None
+        assert redacted_none.content[0].text is None
+        assert redacted_real.text == "redacted-by-litellm"
+        assert redacted_real.content[0].text == "redacted-by-litellm"
 
         none_dict = {"type": "output_text", "text": None, "content": [{"text": None}]}
         real_dict = {"type": "output_text", "text": "real answer", "content": [{"text": "real part"}]}
 
-        _redact_responses_api_output_dict([none_dict, real_dict], "redacted-by-litellm")
+        redacted_none_dict, redacted_real_dict = redacted_response_copy({"output": [none_dict, real_dict]})["output"]
 
-        assert none_dict["text"] is None
-        assert none_dict["content"][0]["text"] is None
-        assert real_dict["text"] == "redacted-by-litellm"
-        assert real_dict["content"][0]["text"] == "redacted-by-litellm"
+        assert redacted_none_dict["text"] is None
+        assert redacted_none_dict["content"][0]["text"] is None
+        assert redacted_real_dict["text"] == "redacted-by-litellm"
+        assert redacted_real_dict["content"][0]["text"] == "redacted-by-litellm"
 
-    def test_skips_non_dict_response_output_items(self):
+    def test_redacts_string_response_output_items(self):
         result = {
             "output": [
                 "non-dict output item",
@@ -689,7 +705,8 @@ class TestPerformRedaction:
 
         redacted = perform_redaction({}, result)
 
-        assert redacted["output"][0] == "non-dict output item"
+        assert redacted["output"][0] == "redacted-by-litellm"
+        assert result["output"][0] == "non-dict output item"
         assert redacted["output"][1]["content"][0]["text"] == "redacted-by-litellm"
 
     def test_redacts_responses_api_response_object(self):
@@ -699,6 +716,46 @@ class TestPerformRedaction:
 
         assert redacted.output[0].content[0].text == "redacted-by-litellm"
         assert response.output[0].content[0].text == "sensitive output"
+
+    @pytest.mark.parametrize(
+        "redact",
+        [lambda response: perform_redaction({}, response), redacted_response_copy],
+        ids=["perform_redaction", "streaming_response_copy"],
+    )
+    def test_redacts_dict_items_inside_responses_api_response_object(self, redact):
+        message: Final = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "sensitive output"}],
+        }
+        function_call: Final = {
+            "type": "function_call",
+            "name": "get_weather",
+            "arguments": '{"city": "sensitive-city"}',
+        }
+        typed_part: Final = ResponseOutputText(type="output_text", text="sensitive typed output", annotations=[])
+        typed_summary: Final = Summary(type="summary_text", text="sensitive reasoning")
+        response: Final = ResponsesAPIResponse.model_construct(
+            id="resp_dicts",
+            created_at=1,
+            output=[
+                message,
+                function_call,
+                {"type": "message", "role": "assistant", "content": [typed_part]},
+                {"type": "reasoning", "id": "rs_1", "summary": [typed_summary]},
+            ],
+        )
+
+        redacted: Final = redact(response)
+
+        assert redacted.output[0]["content"][0]["text"] == "redacted-by-litellm"
+        assert redacted.output[1]["arguments"] == "redacted-by-litellm"
+        assert redacted.output[1]["name"] == "get_weather"
+        assert redacted.output[2]["content"][0].text == "redacted-by-litellm"
+        assert redacted.output[3]["summary"][0].text == "redacted-by-litellm"
+        assert message["content"][0]["text"] == "sensitive output"
+        assert typed_part.text == "sensitive typed output"
+        assert typed_summary.text == "sensitive reasoning"
 
     def test_redacts_vertex_provider_metadata_in_standard_logging_response(self):
         details = {
@@ -1719,3 +1776,615 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
     assert isinstance(slo, Mapping)
     assert slo["recovered_provider_errors"] == expected_recovered
     assert secret not in json.dumps(details)
+
+
+SECRET: Final = "secret-marker-7f3a"
+_LOGGED_AT: Final = datetime(2027, 1, 1)
+
+
+class _StandardLoggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+
+async def _deliver_success(call_type: str, served: object, loggers: list[CustomLogger], *, sync: bool) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=loggers if sync else None,
+        dynamic_async_success_callbacks=None if sync else loggers,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    if sync:
+        logging_obj.success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+        return
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+
+def _responses_result_echoing_a_lazily_validated_allowed_tools_list() -> ResponsesAPIResponse:
+    return ResponsesAPIResponse.model_validate(
+        {
+            **mock_responses_api_response(SECRET).model_dump(),
+            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": ["get_weather"]},
+        }
+    )
+
+
+def _responses_result_nested_past_the_recursion_limit() -> ResponsesAPIResponse:
+    nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
+    return ResponsesAPIResponse.model_validate({**mock_responses_api_response(SECRET).model_dump(), "metadata": nested})
+
+
+def _chat_result_carrying(uncopyable: object) -> ModelResponse:
+    served: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    )
+    served._hidden_params = {**served._hidden_params, "session": uncopyable}
+    return served
+
+
+def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+    return _chat_result_carrying(MappingProxyType({"id": "rt"}))
+
+
+class _TextRefusingCopies(str):
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise TypeError("this text refuses copying")
+
+
+def _chat_result_with_an_extra_field_refusing_copies() -> ModelResponse:
+    return ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+        session=_TextRefusingCopies("rt"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusesCopying:
+    refusal: type[Exception]
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise self.refusal("this value refuses copying")
+
+
+def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelResponse:
+    looped: Final = ModelResponse()
+    looped._hidden_params = {"response": looped}
+    served: Final = _chat_result_carrying_a_mappingproxy()
+    served._hidden_params = {**served._hidden_params, "looped": looped}
+    return served
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(
+    ("call_type", "build_served"),
+    [
+        pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
+        pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
+        pytest.param("acompletion", _chat_result_with_an_extra_field_refusing_copies, id="extra-field"),
+        pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
+        pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
+        *(
+            pytest.param("acompletion", partial(_chat_result_carrying, _RefusesCopying(refusal)), id=refusal.__name__)
+            for refusal in (pickle.PicklingError, AttributeError, NotImplementedError)
+        ),
+        pytest.param(
+            "acompletion", partial(_chat_result_carrying, {(key for key in ()): "rt"}), id="uncopyable-dict-key"
+        ),
+    ],
+)
+@pytest.mark.timeout(30)
+async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuses(
+    call_type: str,
+    build_served: Callable[[], ResponsesAPIResponse | ModelResponse],
+    sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    served: Final = build_served()
+    logged: Final = _StandardLoggingRecorder()
+
+    await _deliver_success(call_type, served, [logged], sync=sync)
+
+    (standard_logging_object,) = logged.logged
+    assert isinstance(standard_logging_object, dict)
+    assert served.usage is not None
+    assert standard_logging_object["total_tokens"] == served.usage.total_tokens
+    assert SECRET not in str(standard_logging_object["response"])
+    assert SECRET in served.model_dump_json(exclude={"metadata"})
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_an_opted_out_callback_gets_a_redacted_copy_of_a_streamed_response_deepcopy_refuses(key: str) -> None:
+    streamed: Final = _chat_result_carrying_a_mappingproxy()
+
+    redacted: Final = redact_streaming_responses_for_custom_logger(
+        {"stream": True, key: streamed}, CustomLogger(message_logging=False)
+    )
+
+    logged_response: Final = redacted[key]
+    assert isinstance(logged_response, ModelResponse)
+    assert SECRET not in logged_response.model_dump_json()
+    assert logged_response.usage == streamed.usage
+    assert SECRET in streamed.model_dump_json()
+
+
+def test_a_redacted_standard_logging_payload_shares_only_the_value_deepcopy_refuses() -> None:
+    read_only: Final = MappingProxyType({"id": "rt"})
+    payload: Final = {
+        "messages": [{"role": "user", "content": SECRET}],
+        "response": {"choices": [{"message": {"role": "assistant", "content": SECRET}}], "session": read_only},
+    }
+
+    redacted: Final = redacted_standard_logging_payload(payload)
+
+    assert SECRET not in str(redacted)
+    assert redacted["response"]["session"] is read_only
+    assert redacted["response"] is not payload["response"]
+    assert SECRET in str(payload)
+
+
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result"])
+def test_redaction_never_writes_into_an_item_the_copy_fallback_shares(path: str) -> None:
+    """An output item that holds a value deepcopy refuses is copied around that value, so redaction masks the copy
+    and leaves the caller's item as it was."""
+    item: Final = SimpleNamespace(type="mcp_call", id="mcp_1", output=SECRET, opaque=threading.Lock())
+    usage: Final = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    reply: Final = {"id": "resp_1", "output": [item], "usage": usage}
+
+    logged: Final = (
+        redact_streaming_responses_for_custom_logger(
+            {"stream": True, "complete_response": reply}, CustomLogger(message_logging=False)
+        )["complete_response"]
+        if path == "opted_out_logger"
+        else perform_redaction({}, reply)
+    )
+
+    assert (item.output, reply["output"][0] is item, reply["usage"]) == (SECRET, True, usage)
+    assert logged["output"][0] is not item
+    assert SECRET not in repr(logged)
+    assert logged["usage"] == usage
+
+
+def _redacted_on(path: str, reply: object) -> object:
+    match path:
+        case "opted_out_logger":
+            return redact_streaming_responses_for_custom_logger(
+                {"stream": True, "complete_response": reply}, CustomLogger(message_logging=False)
+            )["complete_response"]
+        case "callback_result":
+            return perform_redaction({}, reply)
+        case _:
+            return redacted_standard_logging_payload({"response": reply})["response"]
+
+
+class _SdkObject:
+    def __init__(self, **fields: object) -> None:
+        vars(self).update(fields)
+
+
+class _SdkObjectThatRefusesCopy(_SdkObject):
+    def __deepcopy__(self, memo: dict[int, object]) -> "_SdkObjectThatRefusesCopy":
+        raise TypeError("this object cannot be copied")
+
+
+class _HiddenParamsThatRefuseCopy(dict[str, object]):
+    def __deepcopy__(self, memo: dict[int, object]) -> "_HiddenParamsThatRefuseCopy":
+        raise TypeError("this object cannot be copied")
+
+
+def _text_stream(**fields: object) -> io.TextIOWrapper:
+    stream: Final = io.TextIOWrapper(io.BytesIO())
+    vars(stream).update(fields)
+    return stream
+
+
+@pytest.mark.parametrize(
+    "build_opaque",
+    [
+        pytest.param(_text_stream, id="stream"),
+        pytest.param(partial(_text_stream, flag=True), id="stream_with_an_attribute"),
+        pytest.param(partial(_SdkObjectThatRefusesCopy, flag=True), id="object_that_refuses_copy"),
+    ],
+)
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_copies_the_output_beside_a_value_deepcopy_refuses(
+    path: str, build_opaque: Callable[[], object]
+) -> None:
+    opaque: Final = build_opaque()
+    fields_before: Final = dict(vars(opaque))
+    item: Final = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": SECRET}]}
+    usage: Final = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    reply: Final = {"id": "resp_1", "output": [item], "usage": usage, "opaque": opaque}
+
+    logged: Final = _redacted_on(path, reply)
+
+    assert isinstance(logged, dict)
+    assert (item["content"][0]["text"], reply["opaque"] is opaque, vars(opaque)) == (SECRET, True, fields_before)
+    assert SECRET not in repr(logged["output"])
+    assert logged["usage"] == usage
+
+
+def _reply_holding(place: str, held: object) -> object:
+    match place:
+        case "output":
+            return {"id": "resp_1", "output": [{"type": "mcp_call", "id": "mcp_1", "output": held}]}
+        case "instructions":
+            return {"id": "resp_1", "output": [], "instructions": held}
+        case _:
+            message: Final = litellm.Message(role="assistant", content=None)
+            message.tool_calls = [held]
+            return ModelResponse(id="chat_1", choices=[litellm.Choices(index=0, message=message)])
+
+
+@pytest.mark.parametrize(
+    ("place", "held"),
+    [
+        pytest.param("output", _SdkObjectThatRefusesCopy(text=SECRET), id="output_value"),
+        pytest.param("instructions", _SdkObjectThatRefusesCopy(text=SECRET), id="instructions"),
+        pytest.param(
+            "tool_call",
+            _SdkObjectThatRefusesCopy(id="call_1", type="function", function=SimpleNamespace(arguments=SECRET)),
+            id="tool_call",
+        ),
+    ],
+)
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_never_shares_a_value_it_masks(path: str, place: str, held: object) -> None:
+    held_before: Final = repr(vars(held))
+
+    with suppress(*DEEPCOPY_REFUSALS):
+        _redacted_on(path, _reply_holding(place, held))
+
+    assert repr(vars(held)) == held_before
+
+
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_never_shares_the_hidden_params_it_edits(path: str) -> None:
+    hidden: Final = _HiddenParamsThatRefuseCopy(vertex_ai_grounding_metadata=[SECRET])
+    reply: Final = {"id": "resp_1", "output": [], "_hidden_params": hidden}
+
+    with suppress(*DEEPCOPY_REFUSALS):
+        _redacted_on(path, reply)
+
+    assert dict(hidden) == {"vertex_ai_grounding_metadata": [SECRET]}
+
+
+class _FunctionThatRefusesCopy:
+    __slots__ = ()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise TypeError("this function cannot be copied")
+
+
+class _FunctionInASlot(_FunctionThatRefusesCopy):
+    __slots__ = "arguments"
+
+    def __init__(self) -> None:
+        self.arguments: str = SECRET
+
+
+class _FunctionInAnInheritedSlot(_FunctionInASlot):
+    __slots__ = ()
+
+
+class _FunctionWithClassArguments(_FunctionThatRefusesCopy):
+    arguments: str = SECRET
+
+
+class _FunctionOverAnUnsetSlot(_FunctionThatRefusesCopy):
+    __slots__ = {"_arguments": "set only once a caller assigns the arguments"}
+
+    @property
+    def arguments(self) -> str:
+        return SECRET if not hasattr(self, "_arguments") else self._arguments
+
+    @arguments.setter
+    def arguments(self, value: str) -> None:
+        self._arguments: str = value
+
+
+class _EmptyFunctionDictThatRefusesCopy(dict[str, object]):
+    __slots__ = ()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise TypeError("this function cannot be copied")
+
+
+def _typed_chat_reply_calling(function: object) -> dict[str, object]:
+    message: Final = litellm.Message(role="assistant", content=None)
+    message.tool_calls = [_SdkObject(id="call_1", type="function", function=function)]
+    return {"id": "chat_1", "choices": [litellm.Choices(index=0, message=message)]}
+
+
+def _dict_chat_reply_calling(function: object) -> dict[str, object]:
+    call: Final = {"id": "call_1", "type": "function", "function": function}
+    return {"id": "chat_1", "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [call]}}]}
+
+
+@pytest.mark.parametrize(
+    ("function", "reply_calling", "arguments"),
+    [
+        pytest.param(_FunctionInASlot, _typed_chat_reply_calling, SECRET, id="slot"),
+        pytest.param(_FunctionInAnInheritedSlot, _typed_chat_reply_calling, SECRET, id="inherited_slot"),
+        pytest.param(_FunctionWithClassArguments, _typed_chat_reply_calling, SECRET, id="class_attribute"),
+        pytest.param(_FunctionOverAnUnsetSlot, _typed_chat_reply_calling, SECRET, id="property_over_an_unset_slot"),
+        pytest.param(_EmptyFunctionDictThatRefusesCopy, _dict_chat_reply_calling, None, id="empty_dict"),
+    ],
+)
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_never_writes_into_a_tool_call_function_it_cannot_copy(
+    path: str,
+    function: Callable[[], object],
+    reply_calling: Callable[[object], dict[str, object]],
+    arguments: str | None,
+) -> None:
+    held: Final = function()
+
+    with suppress(*DEEPCOPY_REFUSALS):
+        _redacted_on(path, reply_calling(held))
+
+    assert stream_item_field(held, "arguments") == arguments
+
+
+class _SlottedFunction:
+    __slots__ = ("arguments", "opaque", "name")
+
+    def __init__(self) -> None:
+        self.arguments: str = SECRET
+        self.opaque: object = threading.Lock()
+
+
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result", "payload"])
+def test_redaction_copies_a_slotted_tool_call_function_around_a_value_deepcopy_refuses(path: str) -> None:
+    held: Final = _SlottedFunction()
+
+    logged: Final = _redacted_on(path, _typed_chat_reply_calling(held))
+
+    logged_message: Final = stream_item_field(stream_item_items(logged, "choices")[0], "message")
+    logged_function: Final = stream_item_field(stream_item_items(logged_message, "tool_calls")[0], "function")
+    assert logged_function is not held
+    assert (stream_item_field(logged_function, "arguments"), held.arguments) == (REDACTED_BY_LITELLM, SECRET)
+
+
+_OUTPUT_ITEMS_WITHOUT_A_RENDERING: Final = (
+    {
+        "type": "mcp_call",
+        "id": "mcp_1",
+        "name": "lookup",
+        "server_label": "docs",
+        "arguments": json.dumps({"q": SECRET}),
+        "output": SECRET,
+        "error": None,
+        "status": "completed",
+    },
+    {
+        "type": "mcp_approval_request",
+        "id": "mcpr_1",
+        "name": "lookup",
+        "server_label": "docs",
+        "arguments": json.dumps({"q": SECRET}),
+    },
+    {
+        "type": "mcp_list_tools",
+        "id": "mcpl_1",
+        "server_label": "docs",
+        "tools": [{"name": "lookup", "input_schema": {}, "description": SECRET}],
+    },
+    {"type": "compaction", "id": "cmp_1", "encrypted_content": SECRET},
+    {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": SECRET, "revised_prompt": SECRET},
+    {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": SECRET, "sources": [{"type": "url", "url": f"https://a.test/{SECRET}"}]},
+    },
+    {
+        "type": "code_interpreter_call",
+        "id": "ci_1",
+        "status": "completed",
+        "code": SECRET,
+        "container_id": "cntr_1",
+        "outputs": [{"type": "logs", "logs": SECRET}],
+    },
+    {
+        "type": "local_shell_call",
+        "id": "lsh_1",
+        "call_id": "call_lsh",
+        "status": "completed",
+        "action": {"type": "exec", "command": ["echo", SECRET], "env": {"TOKEN": SECRET}},
+    },
+    {
+        "type": "shell_call",
+        "id": "sh_1",
+        "call_id": "call_sh",
+        "status": "completed",
+        "action": {"commands": [f"echo {SECRET}"]},
+    },
+    {
+        "type": "file_search_call",
+        "id": "fs_1",
+        "status": "completed",
+        "queries": [SECRET],
+        "results": [{"file_id": "file_1", "filename": "notes.txt", "score": 0.5, "text": SECRET}],
+    },
+    {
+        "type": "apply_patch_call",
+        "id": "ap_1",
+        "call_id": "call_ap",
+        "status": "completed",
+        "operation": {"type": "update_file", "path": "a.py", "diff": SECRET},
+    },
+)
+_OUTPUT_ITEMS_WITH_A_RENDERING: Final = (
+    {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {
+                "type": "output_text",
+                "text": SECRET,
+                "annotations": [
+                    {
+                        "type": "url_citation",
+                        "url": f"https://a.test/{SECRET}",
+                        "title": SECRET,
+                        "start_index": 0,
+                        "end_index": 1,
+                    }
+                ],
+                "logprobs": [{"token": SECRET, "logprob": -0.1, "bytes": [115], "top_logprobs": []}],
+            }
+        ],
+    },
+    {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": SECRET}],
+        "encrypted_content": SECRET,
+    },
+)
+_EVERY_OUTPUT_ITEM: Final = (*_OUTPUT_ITEMS_WITHOUT_A_RENDERING, *_OUTPUT_ITEMS_WITH_A_RENDERING)
+
+
+def _responses_reply_dict(output: object) -> dict[str, object]:
+    return json.loads(json.dumps({"id": "resp_1", "created_at": 0, "instructions": SECRET, "output": output}))
+
+
+def _identities(output: object) -> list[tuple[object, object]]:
+    assert isinstance(output, list)
+    return [(item["type"], item["id"]) for item in output]
+
+
+@pytest.mark.parametrize(
+    "redact",
+    [
+        pytest.param(lambda reply: perform_redaction({}, reply), id="callback-result"),
+        pytest.param(lambda reply: redacted_standard_logging_payload({"response": reply})["response"], id="payload"),
+        pytest.param(
+            lambda reply: redact_streaming_responses_for_custom_logger(
+                {"stream": True, "complete_response": reply}, CustomLogger(message_logging=False)
+            )["complete_response"],
+            id="opted-out-logger",
+        ),
+    ],
+)
+def test_redaction_keeps_only_the_names_of_every_output_item(redact: Callable[[object], object]) -> None:
+    reply: Final = _responses_reply_dict(_EVERY_OUTPUT_ITEM)
+
+    redacted: Final = redact(reply)
+
+    assert isinstance(redacted, dict)
+    assert SECRET not in json.dumps(redacted)
+    assert _identities(redacted["output"]) == _identities(reply["output"])
+    assert [item.get("name") for item in redacted["output"]] == [item.get("name") for item in reply["output"]]
+    assert redacted["output"][-2]["content"][0]["text"] == REDACTED_BY_LITELLM
+    assert SECRET in json.dumps(reply)
+
+
+def _bridged_reply() -> ResponsesAPIResponse:
+    from litellm.types.responses.main import (
+        GenericResponseOutputItem,
+        OutputCodeInterpreterCall,
+        OutputCodeInterpreterCallLog,
+        OutputText,
+        build_web_search_call,
+    )
+
+    return ResponsesAPIResponse(
+        id="resp_1",
+        created_at=0,
+        output=[
+            GenericResponseOutputItem(
+                type="message",
+                id="msg_1",
+                status="completed",
+                role="assistant",
+                content=[OutputText(type="output_text", text=SECRET, annotations=[])],
+            ),
+            OutputCodeInterpreterCall(
+                type="code_interpreter_call",
+                id="ci_1",
+                code=SECRET,
+                container_id=None,
+                status="completed",
+                outputs=[OutputCodeInterpreterCallLog(type="logs", logs=SECRET)],
+            ),
+            build_web_search_call("tool_1", {"query": SECRET}, None),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "build_reply",
+    [
+        pytest.param(
+            lambda: ResponsesAPIResponse.model_validate(_responses_reply_dict(_EVERY_OUTPUT_ITEM)), id="openai"
+        ),
+        pytest.param(_bridged_reply, id="bridged"),
+    ],
+)
+def test_redaction_of_a_typed_reply_keeps_each_item_type_and_serializes_cleanly(
+    build_reply: Callable[[], ResponsesAPIResponse],
+) -> None:
+    reply: Final = build_reply()
+
+    redacted: Final = perform_redaction({}, reply)
+
+    assert isinstance(redacted, ResponsesAPIResponse)
+    assert [type(item) for item in redacted.output] == [type(item) for item in reply.output]
+    assert SECRET not in redacted.model_dump_json(warnings="error")
+    assert SECRET in reply.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param({"output": SECRET}, id="string-output"),
+        pytest.param({"output": [SECRET]}, id="string-item"),
+        pytest.param({"output": [{"type": "message", "role": "assistant", "content": SECRET}]}, id="string-content"),
+        pytest.param(
+            {"output": [{"type": "compaction", "id": "cmp_1", "status": {"debug": SECRET}}]}, id="object-status"
+        ),
+    ],
+)
+def test_redaction_covers_output_text_outside_item_fields(reply: dict[str, object]) -> None:
+    assert SECRET not in json.dumps(perform_redaction({}, reply))
+
+
+def test_global_redaction_covers_the_complete_response_a_sync_callback_read() -> None:
+    details: Final = {"stream": True, "complete_response": _responses_reply_dict(list(_OUTPUT_ITEMS_WITH_A_RENDERING))}
+
+    perform_redaction(details, None)
+
+    assert SECRET not in json.dumps(details["complete_response"])
