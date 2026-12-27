@@ -11932,3 +11932,57 @@ def test_a_failure_payload_rebuilt_for_a_later_attempt_keeps_the_error_its_failu
     assert rebuilt["error_str"] == logged["error_str"]
     assert rebuilt["error_information"] == logged["error_information"]
     assert rebuilt["error_information"]["error_class"] == "InternalServerError"
+
+
+@pytest.mark.parametrize("billed", ["an estimate", "nothing"])
+def test_the_failure_payload_for_a_row_that_bills_no_recorded_usage_describes_that_row(billed: str) -> None:
+    """
+    A fallback carried the first attempt's recorded usage to that attempt's own row, and the request's failure row bills
+    the final attempt an estimate of its input, or nothing. The payload for that row names the final attempt and bills
+    what the row bills, not the carried attempt's usage
+    """
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="payload-over-the-row",
+        function_id="1",
+    )
+
+    def run_attempt(name: str) -> None:
+        logging_obj.update_environment_variables(
+            litellm_params={
+                "api_base": f"https://{name}.example/v1",
+                "metadata": {"model_group": f"group-{name}", "model_info": {"id": f"dep-{name}"}},
+                "model_info": {"id": f"dep-{name}"},
+            },
+            optional_params={},
+            model="gpt-4o-mini",
+            custom_llm_provider="openai",
+        )
+
+    run_attempt("a")
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10).as_estimate(), 0.001
+    )
+    logging_obj.failure_handler(
+        exception=litellm.InternalServerError(message="attempt a failed", llm_provider="openai", model="gpt-4o-mini"),
+        traceback_exception="traceback of attempt a",
+    )
+    logging_obj.carry_failed_attempt_spend()
+    run_attempt("b")
+    estimate: Final = (
+        litellm.Usage(prompt_tokens=7, completion_tokens=0, total_tokens=7).as_estimate()
+        if billed == "an estimate"
+        else None
+    )
+
+    payload: Final = logging_obj.failure_payload_billing(estimate, None if estimate is None else 0.0)
+
+    assert payload is not None
+    assert (payload["model_id"], payload["model_group"]) == ("dep-b", "group-b")
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (
+        (0, 0, 0.0) if estimate is None else (estimate.prompt_tokens, 0, 0.0)
+    )
