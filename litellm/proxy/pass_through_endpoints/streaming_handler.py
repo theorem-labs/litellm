@@ -20,7 +20,7 @@ from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import StandardPassThroughResponseObject, Usage
+from litellm.types.utils import ModelResponse, StandardPassThroughResponseObject, TextCompletionResponse, Usage
 
 from .llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
@@ -131,6 +131,7 @@ class PassThroughStreamingHandler:
             stream_context=stream_context,
             relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
+        litellm_logging_obj.record_attempt_failure(exception)
         try:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=litellm_logging_obj.dispatch_failure_handlers(
@@ -139,6 +140,129 @@ class PassThroughStreamingHandler:
             )
         except Exception as e:
             verbose_proxy_logger.error("Error scheduling stream failure logging: %s", e)
+
+    @staticmethod
+    async def log_forwarded_stream_failure(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        request_body: dict[str, object],  # mutable-ok: _record_partial_usage_for_failure takes the body as a dict
+        raw_bytes: Sequence[bytes],
+        exception: Exception,
+        stream_context: PassThroughStreamContext,
+        relayed_to_client: bool | None = None,
+    ) -> None:
+        """`relayed_to_client` left out means the bytes handed over are the bytes the client received"""
+        await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
+            litellm_logging_obj=litellm_logging_obj,
+            endpoint_type=endpoint_type,
+            request_body=request_body,
+            raw_bytes=raw_bytes,
+            stream_context=stream_context,
+            relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
+        )
+        await litellm_logging_obj.log_forwarded_stream_failure(exception)
+
+    @staticmethod
+    def _enqueue_end_of_stream_logging(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        stream: int | None,
+        forwarded_failure: Exception | None,
+        build_failure_logging: Callable[[Exception], Coroutine[None, None, None]],
+        build_success_logging: Callable[[], Coroutine[None, None, None]],
+    ) -> None:
+        end_of_stream_logging: Final = (
+            build_failure_logging(forwarded_failure)
+            if isinstance(forwarded_failure, Exception)
+            else build_success_logging()
+        )
+        try:
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=end_of_stream_logging)
+        except Exception as e:
+            litellm_logging_obj.clear_stream_body(stream)
+            verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
+            return
+        litellm_logging_obj.mark_stream_success_log_scheduled(stream)
+        if not isinstance(forwarded_failure, Exception):
+            bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
+
+    @staticmethod
+    def _record_unpriced_partial_usage(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        model_name: str,
+        raw_bytes: Sequence[bytes],
+        url_route: str,
+    ) -> None:
+        """The usage a failed stream reported, for a stream its handler could not price, so the failure row bills
+        those tokens at an unknown cost instead of dropping them."""
+        try:
+            partial_response: Final = PassThroughStreamingHandler._assemble_partial_stream(
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                model_name=model_name,
+                raw_bytes=raw_bytes,
+                url_route=url_route,
+            )
+        except Exception as e:  # noqa: BLE001  # a recovery error must not skip the failure log or mask its exception
+            verbose_proxy_logger.warning(
+                "Could not recover the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
+            )
+            return
+        usage: Final = getattr(partial_response, "usage", None)
+        if isinstance(usage, Usage):
+            litellm_logging_obj.record_partial_usage_for_failure(usage=usage, response_cost=None)
+
+    @staticmethod
+    def _assemble_partial_stream(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        model_name: str,
+        raw_bytes: Sequence[bytes],
+        url_route: str,
+    ) -> ModelResponse | TextCompletionResponse | None:
+        all_chunks: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes)
+        match endpoint_type:
+            case EndpointType.VERTEX_AI:
+                return VertexPassthroughLoggingHandler._build_complete_streaming_response(  # pyright: ignore[reportPrivateUsage]  # the assembly the priced handler runs
+                    all_chunks=all_chunks,
+                    litellm_logging_obj=litellm_logging_obj,
+                    model=VertexPassthroughLoggingHandler.extract_model_from_url(url_route),
+                    url_route=url_route,
+                )
+            case EndpointType.GEMINI:
+                return GeminiPassthroughLoggingHandler._build_complete_streaming_response(  # pyright: ignore[reportPrivateUsage]  # the assembly the priced handler runs
+                    all_chunks=all_chunks,
+                    litellm_logging_obj=litellm_logging_obj,
+                    model=GeminiPassthroughLoggingHandler.extract_model_from_url(url_route),
+                    url_route=url_route,
+                )
+            case EndpointType.OPENAI if not OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route):
+                return OpenAIPassthroughLoggingHandler()._build_complete_streaming_response(  # pyright: ignore[reportPrivateUsage]  # the assembly the priced handler runs
+                    all_chunks=all_chunks,
+                    litellm_logging_obj=litellm_logging_obj,
+                    model=model_name,
+                )
+            case _:
+                return None
+
+    @staticmethod
+    def _forward_unclaimed_error_frame(
+        litellm_logging_obj: LiteLLMLoggingObj, endpoint_type: EndpointType, raw_bytes: Sequence[bytes], model: str
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+        from litellm.llms.anthropic.pass_through.messages.streaming_iterator import parse_anthropic_error_event
+
+        if endpoint_type != EndpointType.ANTHROPIC:
+            return
+        stream_bytes: Final = b"".join(raw_bytes)
+        error_event: Final = parse_anthropic_error_event(stream_bytes) if b'"error"' in stream_bytes else None
+        if error_event is None or litellm_logging_obj.failure_logging != "every_call":
+            return
+        error_type, message, status_code = error_event
+        litellm_logging_obj.defer_failure_logging_to_request_end()
+        litellm_logging_obj.forward_stream_failure(
+            anthropic_error_frame_exception(error_type, message, status_code, model)
+        )
 
     @staticmethod
     def _record_partial_usage_for_failure(
@@ -173,16 +297,23 @@ class PassThroughStreamingHandler:
             )
         except Exception as e:
             verbose_proxy_logger.warning(
-                "Could not recover the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
+                "Could not price the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
             )
-            return
-        usage: Final = getattr(partial_response, "usage", None)
-        if not isinstance(usage, Usage):
-            return
-        response_cost: Final = kwargs.get("response_cost")
-        litellm_logging_obj.record_partial_usage_for_failure(
-            usage=usage,
-            response_cost=float(response_cost) if isinstance(response_cost, (int, float)) else 0.0,
+        else:
+            usage: Final = getattr(partial_response, "usage", None)
+            if isinstance(usage, Usage):
+                response_cost: Final = kwargs.get("response_cost")
+                litellm_logging_obj.record_partial_usage_for_failure(
+                    usage=usage,
+                    response_cost=float(response_cost) if isinstance(response_cost, (int, float)) else None,
+                )
+                return
+        PassThroughStreamingHandler._record_unpriced_partial_usage(
+            litellm_logging_obj=litellm_logging_obj,
+            endpoint_type=endpoint_type,
+            model_name=str(request_body.get("model", "gpt-4o")),
+            raw_bytes=raw_bytes,
+            url_route=stream_context.url_route,
         )
 
     @staticmethod
@@ -255,6 +386,21 @@ class PassThroughStreamingHandler:
                 end_time=datetime.now(),
             )
 
+        def _build_forwarded_failure_logging(exception: Exception) -> Coroutine[None, None, None]:
+            return PassThroughStreamingHandler.log_forwarded_stream_failure(
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                request_body=resolved_request_body,
+                raw_bytes=raw_bytes,
+                exception=exception,
+                stream_context=PassThroughStreamContext(
+                    passthrough_success_handler_obj=passthrough_success_handler_obj,
+                    url_route=url_route,
+                    start_time=start_time,
+                ),
+                relayed_to_client=relayed_to_client,
+            )
+
         logging_scheduled = False
         relayed_to_client = False  # rebind-ok: a failure bills by whether any byte reached the client
         model_name: Final = PassThroughStreamingHandler._extract_model_for_cost_injection(
@@ -319,6 +465,10 @@ class PassThroughStreamingHandler:
                 if pending:
                     relayed_to_client = True
                     yield pending
+            if response.status_code < 400:
+                PassThroughStreamingHandler._forward_unclaimed_error_frame(
+                    litellm_logging_obj, endpoint_type, raw_bytes, model_name or ""
+                )
             # Stream completed cleanly.  When the proxy armed deferred
             # dispatch (post-call guardrails active), park the logging
             # coroutine on logging_obj instead of enqueueing now, so
@@ -329,6 +479,7 @@ class PassThroughStreamingHandler:
             # upstream exceptions log a failure instead (LIT-3798).
             if (
                 getattr(litellm_logging_obj, "_on_deferred_stream_complete", None) is not None
+                and not isinstance(getattr(litellm_logging_obj, "_forwarded_stream_failure", None), Exception)
                 and raw_bytes
                 and response.status_code < 400
             ):
@@ -366,14 +517,16 @@ class PassThroughStreamingHandler:
             superseded: Final = stream is not None and litellm_logging_obj.stream_success_log_superseded(stream)
             if not logging_scheduled and raw_bytes and response.status_code < 400 and not superseded:
                 logging_scheduled = True
-                try:
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())
-                except Exception as e:
-                    litellm_logging_obj.clear_stream_body(stream)
-                    verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
-                else:
-                    litellm_logging_obj.mark_stream_success_log_scheduled(stream)
-                    bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
+                PassThroughStreamingHandler._forward_unclaimed_error_frame(
+                    litellm_logging_obj, endpoint_type, raw_bytes, model_name or ""
+                )
+                PassThroughStreamingHandler._enqueue_end_of_stream_logging(
+                    litellm_logging_obj=litellm_logging_obj,
+                    stream=stream,
+                    forwarded_failure=litellm_logging_obj.take_forwarded_stream_failure(),
+                    build_failure_logging=_build_forwarded_failure_logging,
+                    build_success_logging=_build_logging_coroutine,
+                )
 
     @staticmethod
     async def route_streaming_logging_to_handler(
