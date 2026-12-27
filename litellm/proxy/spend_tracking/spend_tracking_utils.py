@@ -14,6 +14,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
     EMPTY_MAPPING,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
@@ -173,6 +174,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "used_client_oauth_token",
         "litellm_roi_estimator",
         "usage_source",
+        BILLED_RETRY_ATTEMPT_METADATA_KEY,
     )
 )
 
@@ -229,6 +231,7 @@ def _get_spend_logs_metadata(
             guardrail_information=None,
             internal_call_origin=None,
             litellm_roi_estimator=False,
+            billed_retry_attempt=False,
             eval_information=None,
             cold_storage_object_key=cold_storage_object_key,
             litellm_overhead_time_ms=None,
@@ -251,6 +254,8 @@ def _get_spend_logs_metadata(
         "getting payload for SpendLogs, available keys in metadata: " + str(list(metadata.keys()))
     )
 
+    retry_key: Final = BILLED_RETRY_ATTEMPT_METADATA_KEY
+    billed_retry_attempt: Final = retry_key in metadata and metadata[retry_key] is True
     # Filter the metadata dictionary to include only the specified keys
     clean_metadata: Final = SpendLogsMetadata(
         **MappingProxyType(
@@ -264,6 +269,7 @@ def _get_spend_logs_metadata(
         used_client_oauth_token=used_client_oauth_token,
         usage_source=usage_source,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
+        billed_retry_attempt=billed_retry_attempt,
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
@@ -298,6 +304,11 @@ def _get_spend_logs_metadata(
 BATCH_COST_REQUEST_ID_SUFFIX: Final = "_batch_cost"
 
 
+def batch_cost_request_id(batch_id: str) -> str:
+    """The request_id of the one spend row a batch's cost is charged on"""
+    return f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
+
+
 def get_spend_logs_id(call_type: str, response_obj: dict, kwargs: dict) -> str | None:
     standard_logging_payload = kwargs.get("standard_logging_object")
     candidate_ids: Final = (
@@ -309,7 +320,7 @@ def get_spend_logs_id(call_type: str, response_obj: dict, kwargs: dict) -> str |
         (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
     )
     if resolved_id is not None and call_type == CallTypes.aretrieve_batch.value:
-        return f"{resolved_id}{BATCH_COST_REQUEST_ID_SUFFIX}"
+        return batch_cost_request_id(resolved_id)
     return resolved_id
 
 
@@ -414,7 +425,12 @@ def _sl_attribution_fallback(
 
 
 def _deployment_provider(deployment: DeploymentTypedDict) -> str | None:
-    litellm_params: Final = LiteLLM_Params.model_validate(deployment["litellm_params"])
+    litellm_params: Final[LiteLLM_Params] = LiteLLM_Params.model_validate(deployment["litellm_params"])
+    return deployment_params_provider(litellm_params)
+
+
+def deployment_params_provider(litellm_params: LiteLLM_Params) -> str | None:
+    """The provider a deployment's ``litellm_params`` authenticate against, None when its model cannot be resolved."""
     if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(litellm_params=litellm_params):
         return LlmProviders.LITELLM_PROXY.value
     declared: Final = declared_authenticating_provider(litellm_params.model, litellm_params.custom_llm_provider)

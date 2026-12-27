@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+import respx
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from openai import AsyncOpenAI
 from openai._legacy_response import HttpxBinaryResponseContent
@@ -42,8 +43,10 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     StandardLoggingPayloadSetup,
+    failed_attempts_spend,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
+    failed_attempts_spend,
     get_standard_logging_object_payload,
     set_callbacks,
 )
@@ -1077,6 +1080,25 @@ class TestGetRouterModelId:
         assert obj.get_router_model_id() is None
 
 
+class TestAStreamFailureAfterTheRouterStopsReading:
+    """A pass-through stream can fail after the client left and the router stopped reading it. No router decision
+    comes for that failure, so its stream logs it at once instead of leaving it parked."""
+
+    def test_a_stream_failure_after_the_router_window_closes_is_not_parked(self, logging_obj: LitellmLogging) -> None:
+        from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure
+
+        with logging_obj.router_settles_stream_failures():
+            assert logging_obj.park_stream_failure(
+                ParkedStreamFailure(record_usage=MagicMock(), log_failure=MagicMock())
+            )
+
+        log_failure: Final = MagicMock()
+        assert not logging_obj.park_stream_failure(
+            ParkedStreamFailure(record_usage=MagicMock(), log_failure=log_failure)
+        )
+        log_failure.assert_not_called()
+
+
 class TestGetRouterDeploymentModelInfo:
     """Pricing a deployment registered under its own model_info.id."""
 
@@ -1194,6 +1216,28 @@ class TestGetRouterDeploymentModelInfo:
             info = obj.get_router_deployment_model_info()
             assert info is not None
             assert dict(litellm.get_model_info(model=deployment_id)) == cached_before
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
+    def test_a_declared_batch_rate_still_inherits_the_published_standard_rate(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+
+        model = "ft:gpt-3.5-turbo"
+        published = litellm.get_model_info(model=model)
+        assert published["input_cost_per_token"] is not None
+        deployment_id = "deploy-batch-input-only-1"
+        litellm.model_cost[deployment_id] = {
+            "id": deployment_id,
+            "input_cost_per_token_batches": 1e-07,
+            "litellm_provider": "openai",
+            "mode": "chat",
+        }
+        try:
+            info = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
+            assert info is not None
+            assert info["input_cost_per_token"] == published["input_cost_per_token"]
+            assert info["input_cost_per_token_batches"] == 1e-07
+            assert info["output_cost_per_token"] == published["output_cost_per_token"]
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
@@ -11932,3 +11976,157 @@ def test_a_failure_payload_rebuilt_for_a_later_attempt_keeps_the_error_its_failu
     assert rebuilt["error_str"] == logged["error_str"]
     assert rebuilt["error_information"] == logged["error_information"]
     assert rebuilt["error_information"]["error_class"] == "InternalServerError"
+
+
+@pytest.mark.parametrize("billed", ["an estimate", "nothing"])
+def test_the_failure_payload_for_a_row_that_bills_no_recorded_usage_describes_that_row(billed: str) -> None:
+    """
+    A fallback carried the first attempt's recorded usage to that attempt's own row, and the request's failure row bills
+    the final attempt an estimate of its input, or nothing. The payload for that row names the final attempt and bills
+    what the row bills, not the carried attempt's usage
+    """
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="payload-over-the-row",
+        function_id="1",
+    )
+
+    def run_attempt(name: str) -> None:
+        logging_obj.update_environment_variables(
+            litellm_params={
+                "api_base": f"https://{name}.example/v1",
+                "metadata": {"model_group": f"group-{name}", "model_info": {"id": f"dep-{name}"}},
+                "model_info": {"id": f"dep-{name}"},
+            },
+            optional_params={},
+            model="gpt-4o-mini",
+            custom_llm_provider="openai",
+        )
+
+    run_attempt("a")
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10).as_estimate(), 0.001
+    )
+    logging_obj.failure_handler(
+        exception=litellm.InternalServerError(message="attempt a failed", llm_provider="openai", model="gpt-4o-mini"),
+        traceback_exception="traceback of attempt a",
+    )
+    logging_obj.carry_failed_attempt_spend()
+    run_attempt("b")
+    estimate: Final = (
+        litellm.Usage(prompt_tokens=7, completion_tokens=0, total_tokens=7).as_estimate()
+        if billed == "an estimate"
+        else None
+    )
+
+    payload: Final = logging_obj.failure_payload_billing(estimate, None if estimate is None else 0.0)
+
+    assert payload is not None
+    assert (payload["model_id"], payload["model_group"]) == ("dep-b", "group-b")
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (
+        (0, 0, 0.0) if estimate is None else (estimate.prompt_tokens, 0, 0.0)
+    )
+
+
+@pytest.mark.parametrize("recorded_cost", [0.0042, 0.0, None], ids=["priced", "free", "unpriced"])
+def test_an_earlier_attempt_is_carried_at_its_recorded_cost_priced_free_or_unpriced(recorded_cost: float | None):
+    logging_obj: Final = LitellmLogging(
+        model="model-without-a-price",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="carried-unpriced",
+        function_id="1245",
+    )
+    logging_obj.record_partial_usage_for_failure(
+        Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31), recorded_cost
+    )
+
+    logging_obj.carry_failed_attempt_spend()
+
+    carried: Final = failed_attempts_spend(logging_obj.model_call_details)
+    assert [attempt.usage for attempt in carried] == [Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)]
+    assert [attempt.response_cost for attempt in carried] == [recorded_cost]
+
+
+@pytest.mark.parametrize(
+    "field", ["failed_attempts_spend", "failed_attempts_usage", "combined_usage_object", "response_cost"]
+)
+@pytest.mark.parametrize("passed_as", ["optional_params", "additional_params"])
+def test_a_request_param_named_like_a_billing_field_leaves_what_logging_recorded(field: str, passed_as: str) -> None:
+    logging_obj: Final = Logging(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="request-param-named-like-a-billing-field",
+        function_id="1",
+    )
+    logging_obj.model_call_details[field] = "recorded-by-logging"
+    sent: Final = {field: "sent-by-the-caller", "top_k": 3}
+
+    logging_obj.update_environment_variables(
+        litellm_params={},
+        optional_params=sent if passed_as == "optional_params" else {},
+        **(sent if passed_as == "additional_params" else {}),
+    )
+
+    assert (logging_obj.model_call_details[field], logging_obj.model_call_details["top_k"]) == (
+        "recorded-by-logging",
+        3,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [{}, {"failed_attempts_spend": 1}], ids=["nothing-sent", "billing-field-sent"])
+async def test_an_attempt_carried_to_its_own_row_stays_carried_whatever_the_next_attempt_sends(
+    litellm_http_upstream: respx.MockRouter, sent: dict[str, object]
+) -> None:
+    logging_obj: Final = Logging(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="carried-past-a-sent-billing-field",
+        function_id="1",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={
+            "metadata": {"model_group": "group-a", "model_info": {"id": "dep-a"}},
+            "model_info": {"id": "dep-a"},
+        },
+        optional_params={},
+        model="gemini/gemini-2.5-flash",
+        custom_llm_provider="gemini",
+    )
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=9, completion_tokens=1, total_tokens=10), 0.001
+    )
+    logging_obj.failure_handler(
+        exception=litellm.InternalServerError(message="attempt a failed", llm_provider="gemini", model="gemini"),
+        traceback_exception="traceback of attempt a",
+    )
+    logging_obj.carry_failed_attempt_spend()
+    litellm_http_upstream.route(host="sent-billing-field.test").mock(
+        side_effect=httpx.ReadTimeout("attempt b timed out")
+    )
+
+    with pytest.raises(litellm.Timeout):
+        await litellm.acompletion(
+            model="gemini/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="fake",
+            api_base="http://sent-billing-field.test/v1",
+            max_retries=0,
+            litellm_logging_obj=logging_obj,
+            **sent,
+        )
+
+    assert [attempt.deployment_id for attempt in failed_attempts_spend(logging_obj.model_call_details)] == ["dep-a"]
