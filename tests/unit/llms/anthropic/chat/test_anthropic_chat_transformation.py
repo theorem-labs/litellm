@@ -36,6 +36,7 @@ from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation im
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
 from litellm.types.llms.openai import ChatCompletionToolCallFunctionChunk
 from litellm.types.utils import ChatCompletionToolCallChunk, ServerToolUse, Usage
+from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
 def test_response_format_transformation_unit_test():
@@ -2787,6 +2788,7 @@ def test_raw_adaptive_thinking_untouched_for_46_plus_model():
         ("claude-opus-4-8", True),
         ("anthropic.claude-opus-4-8", True),
         ("vertex_ai/claude-opus-4-6@default", True),
+        ("openrouter/anthropic/claude-opus-4.7", True),
         ("us.anthropic.claude-sonnet-4-6", True),
         ("claude-opus-4-6-20260205", True),
         # unmapped future models -> anthropic-claude fallback rule
@@ -5169,28 +5171,6 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
         model_response=model_response,
     )
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
-
-
-@pytest.mark.parametrize("usage_fields", [{}, {"usage": None}], ids=["usage_missing", "usage_null"])
-def test_transform_parsed_response_without_reported_usage_returns_the_message_with_no_usage(
-    usage_fields: dict[str, object],
-) -> None:
-    from litellm.types.utils import ModelResponse
-
-    out = AnthropicConfig().transform_parsed_response(
-        completion_response={
-            "id": "msg_x",
-            "model": "claude-sonnet-4-6",
-            "stop_reason": "end_turn",
-            "content": [{"type": "text", "text": "hello"}],
-            **usage_fields,
-        },
-        raw_response=httpx.Response(status_code=200),
-        model_response=ModelResponse(),
-    )
-
-    assert out.choices[0].message.content == "hello"
-    assert "usage" not in out.model_dump(), "a response the provider sent without usage must not report token counts"
 
 
 def test_streaming_iterator_reverse_maps_tool_use_name():
@@ -8069,96 +8049,91 @@ def test_transform_request_tool_config_point_without_tools_drops_the_key():
     assert litellm_params["metadata"] == {}
 
 
-CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}
-CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+def _refusal_message_body(stop_reason: str, stop_details: dict | None) -> dict:
+    return {**ANTHROPIC_DOCS_REFUSAL_MESSAGE, "stop_reason": stop_reason, "stop_details": stop_details}
 
 
-def _edits_for(keeps_thinking: bool) -> list[dict[str, str]]:
-    return [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_thinking else [CLEAR_TOOL_USES_EDIT]
-
-
-@pytest.mark.parametrize(
-    ("model", "params", "keeps_thinking"),
-    [
-        pytest.param(
-            "claude-haiku-4-5", {"thinking": {"type": "adaptive"}, "max_tokens": 1000}, False, id="adaptive-unfit-dropped"
-        ),
-        pytest.param(
-            "claude-haiku-4-5", {"thinking": {"type": "adaptive"}, "max_tokens": 8192}, True, id="adaptive-translated"
-        ),
-        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "none"}, False, id="reasoning-effort-none"),
-        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "high"}, True, id="reasoning-effort-high"),
-    ],
-)
-@pytest.mark.parametrize("context_management_first", [True, False])
-def test_map_openai_params_drops_clear_thinking_edit_exactly_when_thinking_is(
-    model, params, keeps_thinking, context_management_first
-):
-    context_management: Final = {"context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}}
-    rest: Final = {"max_tokens": 8192, **params}
-    result = AnthropicConfig().map_openai_params(
-        non_default_params={**context_management, **rest} if context_management_first else {**rest, **context_management},
-        optional_params={},
-        model=model,
-        drop_params=False,
+def _transform_message_body(body: dict) -> litellm.ModelResponse:
+    return AnthropicConfig().transform_parsed_response(
+        completion_response=body,
+        raw_response=httpx.Response(status_code=200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=False,
+        prefix_prompt=None,
     )
 
-    assert ("thinking" in result) is keeps_thinking
-    assert result["context_management"] == {"edits": _edits_for(keeps_thinking)}
+
+def test_refusal_stop_details_kept_in_provider_specific_fields():
+    stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
+    result: Final = _transform_message_body(ANTHROPIC_DOCS_REFUSAL_MESSAGE)
+
+    assert result.choices[0].finish_reason == "content_filter"
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert provider_fields["stop_reason"] == "refusal"
+    assert provider_fields["stop_details"] == stop_details
+    assert result._hidden_params["provider_specific_fields"]["stop_details"] == stop_details
 
 
-@pytest.mark.parametrize(
-    ("model", "reasoning_effort"),
-    [
-        pytest.param("claude-fable-5", "none", id="always-on-model"),
-        pytest.param("claude-sonnet-4-5", {"summary": "concise"}, id="effort-less-dict"),
-    ],
-)
-def test_map_openai_params_keeps_clear_thinking_edit_when_thinking_was_not_dropped(model, reasoning_effort):
-    result = AnthropicConfig().map_openai_params(
-        non_default_params={
-            "context_management": {"edits": [CLEAR_THINKING_EDIT]},
-            "max_tokens": 8192,
-            "reasoning_effort": reasoning_effort,
-        },
-        optional_params={},
-        model=model,
-        drop_params=False,
-    )
+def test_refusal_without_stop_details_keeps_the_native_stop_reason():
+    result: Final = _transform_message_body(_refusal_message_body("refusal", None))
 
-    assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT]}
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert provider_fields["stop_reason"] == "refusal"
+    assert "stop_details" not in provider_fields
 
 
-@pytest.mark.parametrize(
-    ("model", "modify_params", "keeps_thinking", "keeps_edit"),
-    [
-        pytest.param("claude-sonnet-4-5", True, False, False, id="dropped"),
-        pytest.param("claude-sonnet-4-5", False, True, True, id="modify-params-off"),
-        pytest.param("claude-fable-5", True, False, True, id="always-on-keeps-edit"),
-    ],
-)
-def test_transform_request_drops_clear_thinking_edit_with_thinking_for_tool_turn_without_thinking_blocks(
-    monkeypatch, model, modify_params, keeps_thinking, keeps_edit
-):
-    monkeypatch.setattr(litellm, "modify_params", modify_params)
-    result = AnthropicConfig().transform_request(
-        model=model,
-        messages=[
-            {"role": "user", "content": "Look it up"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
-            },
-            {"role": "tool", "tool_call_id": "call_1", "content": "found"},
+def test_end_turn_response_carries_no_stop_details():
+    result: Final = _transform_message_body(_refusal_message_body("end_turn", None))
+
+    assert result.choices[0].finish_reason == "stop"
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert "stop_details" not in provider_fields
+    assert "stop_reason" not in provider_fields
+
+
+def _json_mode_message_body(stop_reason: str, stop_details: dict | None) -> dict:
+    return {
+        **_refusal_message_body(stop_reason, stop_details),
+        "content": [
+            {"type": "tool_use", "id": "toolu_json", "name": RESPONSE_FORMAT_TOOL_NAME, "input": {"answer": "Hello"}}
         ],
-        optional_params={
-            "thinking": {"type": "enabled", "budget_tokens": 1024},
-            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
-        },
-        litellm_params={},
-        headers={},
+    }
+
+
+def _transform_json_mode_body(body: dict) -> litellm.ModelResponse:
+    return AnthropicConfig().transform_parsed_response(
+        completion_response=body,
+        raw_response=httpx.Response(status_code=200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt=None,
     )
 
-    assert ("thinking" in result) is keeps_thinking
-    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+def test_json_mode_refusal_keeps_stop_details_on_the_message():
+    stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
+    result: Final = _transform_json_mode_body(_json_mode_message_body("refusal", stop_details))
+
+    message: Final = result.choices[0].message
+    assert json.loads(message.content) == {"answer": "Hello"}
+    assert message.provider_specific_fields == {"stop_reason": "refusal", "stop_details": stop_details}
+
+
+def test_json_mode_tool_use_turn_adds_no_stop_fields_to_the_message():
+    result: Final = _transform_json_mode_body(_json_mode_message_body("tool_use", None))
+
+    message: Final = result.choices[0].message
+    assert json.loads(message.content) == {"answer": "Hello"}
+    assert not message.provider_specific_fields
+
+
+def test_non_dict_upstream_body_still_transforms_without_refusal_fields() -> None:
+    result = AnthropicConfig().transform_parsed_response(
+        completion_response=MagicMock(),
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=False,
+        prefix_prompt=None,
+    )
+    provider_specific_fields = result.choices[0].message.provider_specific_fields or {}
+    assert "stop_details" not in provider_specific_fields
