@@ -5528,3 +5528,52 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         slo_in_place: Final = details["standard_logging_object"]
         assert isinstance(slo_in_place, Mapping)
         assert slo_in_place["recovered_provider_errors"] == expected_recovered
+
+
+_RESPONSE_DICT_SECRET: Final = "prompt-derived-secret"
+
+
+def _responses_result_dict(with_choices: bool) -> dict[str, object]:
+    return {
+        "id": "resp_dict",
+        **({"choices": []} if with_choices else {}),
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": _RESPONSE_DICT_SECRET, "annotations": []}],
+            },
+            {
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "call_1",
+                "name": "apply_patch",
+                "input": _RESPONSE_DICT_SECRET,
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize("slot", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_responses_result_dict_in_a_streaming_slot_is_redacted(slot: str) -> None:
+    """A streamed Responses result held as a dict is redacted in place and in an opted-out logger's copy."""
+    shared: Final = {"stream": True, slot: _responses_result_dict(with_choices=False)}
+    opted_out: Final = redacted_model_call_details_for_custom_logger(shared, CustomLogger(message_logging=False))
+
+    assert _RESPONSE_DICT_SECRET not in json.dumps(opted_out[slot])
+    assert _RESPONSE_DICT_SECRET in json.dumps(shared[slot])
+
+    perform_redaction(shared, None)
+
+    assert _RESPONSE_DICT_SECRET not in json.dumps(shared[slot])
+
+
+def test_responses_output_beside_chat_choices_is_redacted() -> None:
+    """A logged dict holding both chat choices and Responses output has its output redacted too."""
+    response: Final = _responses_result_dict(with_choices=True)
+
+    assert _RESPONSE_DICT_SECRET not in json.dumps(perform_redaction({}, response))
+    assert _RESPONSE_DICT_SECRET not in json.dumps(redacted_standard_logging_payload({"response": response})["response"])
+    assert _RESPONSE_DICT_SECRET in json.dumps(response)

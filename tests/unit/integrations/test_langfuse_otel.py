@@ -1141,6 +1141,129 @@ class TestLangfuseOtelResponsesAPI:
             }
         ]
 
+    @staticmethod
+    def _logged_output(response_obj: object) -> object:
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        kwargs: Final = {"call_type": "responses", "messages": [], "model": "gpt-4o", "optional_params": {}}
+        span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+
+        LangfuseOtelLogger._set_langfuse_specific_attributes(span, kwargs, response_obj)
+
+        assert isinstance(span, ReadableSpan)
+        output: Final = (span.attributes or {})[LangfuseSpanAttributes.OBSERVATION_OUTPUT.value]
+        assert isinstance(output, str)
+        return json.loads(output)
+
+    def test_responses_api_output_keeps_items_without_a_text_rendering(self) -> None:
+        """A reply whose items have no rendering, such as a Compact reply, logs their type and id instead of nothing."""
+        from openai.types.responses import ResponseCompactionItem, ResponseReasoningItem
+
+        compaction: Final = ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state")
+        reasoning: Final = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque")
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items", created_at=1, output=[compaction, reasoning]
+        )
+
+        assert self._logged_output(response_obj) == [
+            {"type": "compaction", "id": compaction.id},
+            {"type": "reasoning", "id": reasoning.id},
+        ]
+
+    def test_responses_api_output_renders_custom_tool_calls(self) -> None:
+        """Custom tool calls render, and items without a rendering add nothing beside rendered ones."""
+        from openai.types.responses import ResponseCompactionItem, ResponseCustomToolCall, ResponseReasoningItem
+
+        custom_call: Final = ResponseCustomToolCall(
+            call_id="call_1", input="*** Begin Patch", name="apply_patch", type="custom_tool_call"
+        )
+        message: Final = ResponseOutputMessage(
+            id="msg_1",
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[ResponseOutputText(type="output_text", text="done", annotations=[])],
+        )
+        response_obj: Final = ResponsesAPIResponse.model_construct(
+            id="resp_items",
+            created_at=1,
+            output=[
+                ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state"),
+                custom_call,
+                ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque"),
+                message,
+            ],
+        )
+
+        assert self._logged_output(response_obj) == [
+            {
+                "id": custom_call.id,
+                "name": custom_call.name,
+                "call_id": custom_call.call_id,
+                "type": "custom_tool_call",
+                "input": custom_call.input,
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+
+    @pytest.mark.parametrize(
+        ("rendered_items", "as_dict", "expected_types"),
+        [
+            pytest.param(False, False, ["code_interpreter_call", "web_search_call", "mcp_call"], id="stubs_only"),
+            pytest.param(True, False, ["custom_tool_call"], id="beside_a_rendered_item"),
+            pytest.param(True, True, ["custom_tool_call"], id="typed_items_in_a_dict_result"),
+        ],
+    )
+    def test_responses_api_output_after_redaction_holds_no_prompt_derived_field(
+        self, rendered_items: bool, as_dict: bool, expected_types: list[str]
+    ) -> None:
+        """Every field the serializer logs must be one that LiteLLM's message redaction blanks or carries no content."""
+        from openai.types.responses import (
+            ResponseCodeInterpreterToolCall,
+            ResponseCustomToolCall,
+            ResponseFunctionWebSearch,
+        )
+        from openai.types.responses.response_function_web_search import ActionSearch
+        from openai.types.responses.response_output_item import McpCall
+
+        from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+        secret: Final = "prompt-derived-secret"
+        unrendered: Final = [
+            ResponseCodeInterpreterToolCall(
+                id="ci_1",
+                type="code_interpreter_call",
+                status="completed",
+                container_id="c_1",
+                code=secret,
+                outputs=None,
+            ),
+            ResponseFunctionWebSearch(
+                id="ws_1",
+                type="web_search_call",
+                status="completed",
+                action=ActionSearch(type="search", query=secret),
+            ),
+            McpCall(id="mcp_1", type="mcp_call", name="lookup", server_label="srv", arguments=secret, output=secret),
+        ]
+        rendered: Final = (
+            [ResponseCustomToolCall(call_id="call_1", input=secret, name="apply_patch", type="custom_tool_call")]
+            if rendered_items
+            else []
+        )
+        output: Final = [*unrendered, *rendered]
+        response_obj: Final = (
+            {"id": "resp_redacted", "output": output}
+            if as_dict
+            else ResponsesAPIResponse.model_construct(id="resp_redacted", created_at=1, output=output)
+        )
+
+        logged: Final = self._logged_output(perform_redaction({}, response_obj))
+
+        assert isinstance(logged, list)
+        assert secret not in json.dumps(logged)
+        assert [entry["type"] for entry in logged] == expected_types
+
     def test_responses_api_function_call_with_redacted_arguments(self):
         """Sentinel arguments (invalid JSON) must not kill the whole observation output."""
         from openai.types.responses import ResponseFunctionToolCall

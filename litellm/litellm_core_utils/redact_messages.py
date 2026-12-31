@@ -238,7 +238,11 @@ def _is_redactable_response(response_obj: object) -> bool:
             litellm.EmbeddingResponse,
             *_ANSWER_RESPONSE_TYPES,
         ),
-    ) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
+    ) or _is_response_dict(response_obj)
+
+
+def _is_response_dict(value: object) -> bool:
+    return isinstance(value, dict) and ("choices" in value or "output" in value)
 
 
 def _redacted_answer_response(
@@ -388,7 +392,7 @@ def _redact_streaming_response(streaming_response: object) -> object:
         _redact_response_hidden_provider_specific_fields(streaming_response)
         if isinstance(streaming_response, litellm.ModelResponse):
             _redact_bedrock_guardrail_trace(streaming_response)
-    elif isinstance(streaming_response, litellm.ResponsesAPIResponse):
+    elif isinstance(streaming_response, litellm.ResponsesAPIResponse) or _is_response_dict(streaming_response):
         return perform_redaction({}, streaming_response)
     elif isinstance(streaming_response, litellm.TranscriptionResponse):
         streaming_response.text = REDACTED_BY_LITELLM
@@ -1000,6 +1004,10 @@ def _redacted_output_part_value(key: str, value: object, fields: tuple[str, ...]
 
 
 def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
+    if isinstance(item, BaseModel):
+        typed_copy: Final = item.model_copy(deep=True)
+        _redact_responses_api_output((typed_copy,))
+        return typed_copy
     if (item_mapping := _as_mapping(item)) is None:
         return item
     content: Final = item_mapping.get("content")
@@ -1271,6 +1279,23 @@ def _redacted_responses_api_response(
     return _with_redacted_request_fields(redacted) if redact_instructions else redacted
 
 
+def _redacted_response_dict(response: Mapping[str, object], *, redact_instructions: bool) -> Mapping[str, object]:
+    """A logged response dict can hold chat choices and Responses output side by side, so each is redacted."""
+    if "choices" in response:
+        _redact_chat_response_dict(response)
+    if "output" not in response:
+        return response
+    return _redacted_responses_api_response(response, redact_instructions=redact_instructions)
+
+
+def _redact_chat_response_dict(response: Mapping[str, object]) -> None:
+    choices: Final = response.get("choices")
+    if isinstance(choices, list):
+        _redact_model_response_dict_choices(choices, REDACTED_BY_LITELLM)
+    _redact_prompt_derived_fields(response)
+    _redact_bedrock_guardrail_trace(response)
+
+
 def redacted_standard_logging_payload(
     payload: Mapping[str, object], *, keep_mcp_tool_call: bool = False
 ) -> Mapping[str, object]:
@@ -1316,17 +1341,11 @@ def _redact_standard_logging_object(
 
     response: Final = standard_logging_object.get("response")
     if response is not None:
-        if isinstance(response, dict) and "output" in response:
-            standard_logging_object["response"] = _redacted_responses_api_response(
+        if isinstance(response, dict) and ("output" in response or "choices" in response):
+            standard_logging_object["response"] = _redacted_response_dict(
                 response, redact_instructions=redact_shared_fields
             )
             redact_vertex_ai_metadata_from_logged_object(standard_logging_object["response"])
-        elif isinstance(response, dict) and "choices" in response:
-            # ModelResponse dict format - redact content in choices
-            if isinstance(response.get("choices"), list):
-                _redact_model_response_dict_choices(response["choices"], redacted_str)
-            _redact_prompt_derived_fields(response)
-            _redact_bedrock_guardrail_trace(response)
         elif isinstance(response, str):
             standard_logging_object["response"] = redacted_str
         else:
@@ -1629,14 +1648,8 @@ def perform_redaction(
             _redact_bedrock_guardrail_trace(_result)
             if params is not None and is_redacted_no_log_call(params):
                 _redact_raw_provider_payloads_in_hidden_params(_result)
-        elif isinstance(_result, dict) and "choices" in _result:
-            # Handle dict representation of ModelResponse (e.g., from model_dump())
-            if _result.get("choices") is not None:
-                _redact_model_response_dict_choices(_result["choices"], REDACTED_BY_LITELLM)
-            _redact_prompt_derived_fields(_result)
-            _redact_bedrock_guardrail_trace(_result)
-        elif isinstance(_result, dict) and "output" in _result:
-            return _redacted_responses_api_response(_result, redact_instructions=redact_streaming_responses)
+        elif isinstance(_result, dict) and ("choices" in _result or "output" in _result):
+            return _redacted_response_dict(_result, redact_instructions=redact_streaming_responses)
         elif isinstance(_result, litellm.ResponsesAPIResponse):
             typed_result: Final = responses_api_response_typed_where_valid(_result)
             output: Final[object] = getattr(typed_result, "output", None)

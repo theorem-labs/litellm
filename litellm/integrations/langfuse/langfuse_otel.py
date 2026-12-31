@@ -49,6 +49,7 @@ from litellm.types.rerank import RerankResponse
 from litellm.types.utils import StandardCallbackDynamicParams
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_OUTPUT_ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -843,17 +844,28 @@ def _extract_rerank_results(response_obj: _Gettable) -> str | None:
 
 
 def _extract_output_items(response_obj: _Gettable) -> str | None:
-    output: Final = response_obj.get("output", [])
-    if not isinstance(output, list) or not output:
-        return None
-    rendered: Final = tuple(chain.from_iterable(map(_output_items, output)))
-    return safe_dumps(list(rendered), ensure_ascii=False) if rendered else None
+    items: Final = _response_output(response_obj)
+    rendered: Final = tuple(chain.from_iterable(map(_output_items, items)))
+    logged: Final = rendered or tuple(stub for stub in map(_item_stub, items) if stub)
+    return safe_dumps(list(logged), ensure_ascii=False) if logged else None
+
+
+def _response_output(response_obj: _Gettable) -> tuple[object, ...]:
+    output: Final = response_obj.get("output")
+    return _OUTPUT_ITEMS.validate_python(output) if isinstance(output, list) else ()
 
 
 def _joined_part_text(parts: tuple[object, ...], part_type: str, field: str) -> str | None:
     typed_parts: Final = (part for part in parts if _attr(part, "type") == part_type)
     texts: Final = tuple(text for part in typed_parts if isinstance(text := _attr(part, field), str))
     return "".join(texts) if texts else None
+
+
+_ITEM_STUB_FIELDS: Final = ("type", "id", "status")
+
+
+def _item_stub(item: object) -> Mapping[str, object]:
+    return {name: value for name in _ITEM_STUB_FIELDS if (value := _attr(item, name)) is not None}
 
 
 def _output_items(item: object) -> tuple[dict[str, object], ...]:
@@ -894,5 +906,15 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
                 "arguments": safe_json_loads(arguments, default={}) if isinstance(arguments, str) else arguments,
             }
             | ({} if namespace is None or arguments == REDACTED_BY_LITELLM else {"namespace": namespace}),
+        )
+    if item_type == "custom_tool_call":
+        return (
+            {
+                "id": _attr(item, "id", ""),
+                "name": _attr(item, "name", ""),
+                "call_id": _attr(item, "call_id", ""),
+                "type": "custom_tool_call",
+                "input": _attr(item, "input", ""),
+            },
         )
     return ()
