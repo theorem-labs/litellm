@@ -337,6 +337,13 @@ def _anthropic_cache_tokens(usage: object) -> int:
     return sum(count for count in counts if isinstance(count, int))
 
 
+def _token_count(*counts: object) -> int | None:
+    return next(
+        (count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0),
+        None,
+    )
+
+
 def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | None, span_attrs: type[SpanAttributes]):
     usage: Final = response_obj and response_obj.get("usage")
     if not usage:
@@ -370,25 +377,22 @@ def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | Non
             reasoning_tokens,
         )
 
-    # Additive: cache token breakdown so prompt-caching savings render in
-    # Arize. Sources covered:
-    #   - OpenAI Chat Completions: `prompt_tokens_details.cached_tokens`
-    #   - Anthropic / Bedrock-Anthropic: `cache_read_input_tokens`,
-    #     `cache_creation_input_tokens`
-    # All emits are conditional, so when none of these fields exist (the
-    # situation in the existing test fixtures) no extra attributes are set.
     prompt_token_details: Final = _safe_get(usage, "prompt_tokens_details") or _safe_get(usage, "input_tokens_details")
-    cache_read: Final = _safe_get(prompt_token_details, "cached_tokens") or _safe_get(usage, "cache_read_input_tokens")
-    if cache_read:
+    cache_read: Final = _token_count(
+        _safe_get(prompt_token_details, "cached_tokens"), _safe_get(usage, "cache_read_input_tokens")
+    )
+    if cache_read is not None:
         safe_set_attribute(
             span,
             span_attrs.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ,
             cache_read,
         )
-    # Anthropic / Bedrock-Anthropic only — OpenAI's `prompt_tokens_details`
-    # does not expose a cache-write count, so we read straight off `usage`.
-    cache_write: Final = _safe_get(usage, "cache_creation_input_tokens")
-    if cache_write:
+    cache_write: Final = _token_count(
+        _safe_get(prompt_token_details, "cache_write_tokens"),
+        _safe_get(prompt_token_details, "cache_creation_tokens"),
+        _safe_get(usage, "cache_creation_input_tokens"),
+    )
+    if cache_write is not None:
         safe_set_attribute(
             span,
             span_attrs.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_WRITE,
