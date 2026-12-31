@@ -3,7 +3,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import DEFAULT, AsyncMock, MagicMock
@@ -5799,12 +5799,37 @@ async def test_delete_user_without_last_good_entries_reads_and_writes_in_the_ord
     ]
 
 
+class _ModelSpeedDatabase:
+    def __init__(self, query: AsyncMock) -> None:
+        self.query: Final = query
+
+    def tx(self, timeout: timedelta) -> "_ModelSpeedDatabase":
+        return self
+
+    async def __aenter__(self) -> "_ModelSpeedDatabase":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+    async def execute_raw(self, sql: str, *args: object) -> int:
+        return 0
+
+    async def query_raw(self, sql: str, *args: object) -> object:
+        return await self.query(sql, *args)
+
+
+def _model_speed_prisma_client(query: AsyncMock) -> SimpleNamespace:
+    database: Final = _ModelSpeedDatabase(query)
+    return SimpleNamespace(db=database, read_db=database)
+
+
 @pytest.mark.asyncio
 async def test_model_speed_respects_user_scope_and_converts_offsets(monkeypatch):
     from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_model_speed
 
     query = AsyncMock(return_value=[{"model": "m", "streams": 3, "otps": 50.5, "ttft_seconds": 0.25}])
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _model_speed_prisma_client(query))
     caller = UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER)
     start = datetime.fromisoformat("2026-03-08T00:00:00-08:00")
     end = datetime.fromisoformat("2026-03-09T00:00:00-07:00")
@@ -5823,3 +5848,58 @@ async def test_model_speed_respects_user_scope_and_converts_offsets(monkeypatch)
     assert query.await_args.args[-1] is None
     await get_user_model_speed(start, end, user_id="bob", user_api_key_dict=admin)
     assert query.await_args.args[-1] == "bob"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_time", "end_time", "expected_status"),
+    [
+        ("2026-12-23T00:00:00-08:00", "2026-12-31T00:00:00-08:00", 200),
+        ("2026-12-17T00:00:00-08:00", "2026-12-31T00:00:00-08:00", 200),
+        ("2026-12-17T00:00:00-08:00", "2026-12-31T00:00:01-08:00", 400),
+        ("1900-01-01T00:00:00Z", "2999-01-01T00:00:00Z", 400),
+    ],
+    ids=["dashboard-default-8-days", "retention-14-days", "one-second-past-14-days", "centuries"],
+)
+async def test_model_speed_refuses_ranges_longer_than_14_days(monkeypatch, start_time, end_time, expected_status):
+    from fastapi import FastAPI
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.management_endpoints.internal_user_endpoints import router
+
+    query: Final = AsyncMock(return_value=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _model_speed_prisma_client(query))
+    speed_app: Final = FastAPI()
+    speed_app.include_router(router)
+    speed_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=speed_app), base_url="http://testserver") as http:
+        response: Final = await http.get(
+            "/user/daily/activity/model_speed", params={"start_time": start_time, "end_time": end_time}
+        )
+    assert response.status_code == expected_status, response.text
+    assert query.await_count == (1 if expected_status == 200 else 0)
+
+
+@pytest.mark.asyncio
+async def test_model_speed_reports_failures_to_the_management_span(monkeypatch):
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_model_speed
+
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.open_telemetry_logger",
+        SimpleNamespace(async_management_endpoint_failure_hook=failure_hook),
+    )
+    caller: Final = UserAPIKeyAuth(
+        user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER, parent_otel_span=MagicMock()
+    )
+    with pytest.raises(HTTPException):
+        await get_user_model_speed(
+            datetime.fromisoformat("2026-03-08T00:00:00-08:00"),
+            datetime.fromisoformat("2026-03-09T00:00:00-07:00"),
+            user_id="bob",
+            user_api_key_dict=caller,
+        )
+    failure_hook.assert_awaited_once()
+    assert failure_hook.await_args.kwargs["logging_payload"].exception.status_code == 403
