@@ -155,6 +155,16 @@ vi.mock("@/components/shared/advanced_date_picker", async () => {
         },
         "pick",
       ),
+      ...[14, 15].map((days) =>
+        React.createElement(
+          "button",
+          {
+            key: days,
+            onClick: () => onValueChange?.({ from: new Date(2026, 0, 1, 12), to: new Date(2026, 0, days, 9) }),
+          },
+          `Pick ${days} days`,
+        ),
+      ),
     );
   AdvancedDatePicker.displayName = "AdvancedDatePicker";
   return { default: AdvancedDatePicker };
@@ -402,6 +412,7 @@ describe("UsagePage", () => {
 
   beforeEach(() => {
     vi.mocked(processActivityData).mockReset();
+    vi.mocked(networking.modelSpeedCall).mockReset();
     vi.mocked(processActivityData).mockImplementation((_data, key) => ({
       [key]: modelActivity(`activity-source:${key}`),
     }));
@@ -614,6 +625,26 @@ describe("UsagePage", () => {
     expect(row.getByText("36.5")).toBeInTheDocument();
     expect(row.getByText("0.32 s")).toBeInTheDocument();
     expect(row.getByText("23")).toBeInTheDocument();
+  });
+
+  it("withholds speed for an oversized range and loads it when the user selects 14 days", async () => {
+    const speed = vi.mocked(networking.modelSpeedCall);
+    speed.mockResolvedValue([{ model: "timed-model", streams: 5, otps: 48, ttft_seconds: 1 }]);
+    renderWithProviders(<UsagePage {...defaultProps} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Pick 15 days" }));
+    fireEvent.click(screen.getByRole("button", { name: /Model speed/ }));
+    expect(screen.getByText(/14 days or less/)).toBeInTheDocument();
+    expect(speed).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Pick 14 days" }));
+    expect(await screen.findByRole("row", { name: /timed-model/ })).toBeInTheDocument();
+    expect(speed).toHaveBeenCalledWith(
+      expect.objectContaining({ startTime: new Date(2026, 0, 1), endTime: new Date(2026, 0, 15) }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pick 15 days" }));
+    });
+    expect(screen.queryByText("timed-model")).not.toBeInTheDocument();
+    expect(speed).toHaveBeenCalledTimes(1);
   });
 
   it("should display usage metrics and charts", async () => {

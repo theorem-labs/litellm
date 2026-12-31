@@ -1327,15 +1327,11 @@ const dailyActivityQuery = (
 };
 
 export const modelSpeedCall = (req: DailyActivityRequest) => {
-  const start = new Date(req.startTime);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(req.endTime);
-  end.setHours(24, 0, 0, 0);
   return apiClient.get<components["schemas"]["ModelSpeed"][]>("/user/daily/activity/model_speed", {
     accessToken: req.accessToken,
     query: {
-      start_time: start.toISOString(),
-      end_time: end.toISOString(),
+      start_time: req.startTime.toISOString(),
+      end_time: req.endTime.toISOString(),
       user_id: req.entityIds?.[0],
     },
   });

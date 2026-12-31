@@ -6,10 +6,15 @@ import type { DailyActivityRequest } from "@/components/UsagePage/dailyActivityA
 
 export default function ModelSpeedPanel({ request }: { request: DailyActivityRequest }) {
   const [open, setOpen] = useState(false);
+  const startTime = new Date(request.startTime);
+  startTime.setHours(0, 0, 0, 0);
+  const endTime = new Date(request.endTime);
+  endTime.setHours(24, 0, 0, 0);
+  const tooLong = endTime.getTime() - startTime.getTime() > 14 * 24 * 60 * 60 * 1000;
   const options = {
-    queryKey: ["modelSpeed", request.startTime, request.endTime, request.entityIds],
-    queryFn: () => modelSpeedCall(request),
-    enabled: open,
+    queryKey: ["modelSpeed", startTime, endTime, request.entityIds],
+    queryFn: () => modelSpeedCall({ ...request, startTime, endTime }),
+    enabled: open && !tooLong,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -34,8 +39,9 @@ export default function ModelSpeedPanel({ request }: { request: DailyActivityReq
             OTPS divides total output tokens by total time after the first token. TTFT averages the wait for the first
             token. Only successful, uncached streams with valid timings in retained logs count.
           </p>
+          {tooLong && <p role="status">Select a range of 14 days or less to see model speed.</p>}
           {isError && <p role="alert">Could not load model speed.</p>}
-          {!isError && !data && <p role="status">Loading model speed…</p>}
+          {!tooLong && !isError && !data && <p role="status">Loading model speed…</p>}
           {!isError && data?.length === 0 && <p>No timed streams in this date range.</p>}
           {!isError && data && data.length > 0 && <SpeedTable rows={data} />}
         </div>

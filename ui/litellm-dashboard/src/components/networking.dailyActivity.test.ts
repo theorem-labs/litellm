@@ -6,6 +6,7 @@ import {
   dailyActivityExportCall,
   dailyActivityKeySearchCall,
   dailyActivityModelTopKeysCall,
+  modelSpeedCall,
 } from "./networking";
 import type { DailyActivityEntity, DailyActivityRequest } from "./UsagePage/dailyActivityApi";
 
@@ -38,6 +39,17 @@ const req = (overrides: Partial<DailyActivityRequest> = {}): DailyActivityReques
 
 afterEach(() => {
   global.fetch = originalFetch;
+});
+
+it("requests the exact model speed interval without adding a day to the exclusive end", async () => {
+  const mockFetch = captureFetch();
+  const endTime = new Date("2025-01-19T00:00:00Z");
+  await modelSpeedCall(req({ endTime, entityIds: ["alice"] }));
+  const url = requestedUrl(mockFetch);
+  expect(url.pathname).toBe("/user/daily/activity/model_speed");
+  expect(url.searchParams.get("start_time")).toBe(start.toISOString());
+  expect(url.searchParams.get("end_time")).toBe(endTime.toISOString());
+  expect(url.searchParams.get("user_id")).toBe("alice");
 });
 
 describe("dailyActivityAggregatedCall", () => {
