@@ -17,7 +17,7 @@ import json
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
@@ -125,6 +125,7 @@ from litellm.types.utils import BudgetConfig
 if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+    from prisma.client import TransactionManager
 
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.proxy_server import PrismaClient
@@ -3083,8 +3084,13 @@ _MODEL_SPEED_SQL = """
     ORDER BY streams DESC, 1
 """
 
+_MODEL_SPEED_MAX_RANGE: Final = timedelta(days=14)
+_MODEL_SPEED_STATEMENT_TIMEOUT: Final = timedelta(seconds=15)
+_MODEL_SPEED_TX_SLACK: Final = timedelta(seconds=5)
+
 
 @router.get("/user/daily/activity/model_speed", include_in_schema=False)
+@management_endpoint_wrapper
 async def get_user_model_speed(
     start_time: datetime,
     end_time: datetime,
@@ -3098,15 +3104,35 @@ async def get_user_model_speed(
         raise_public(scope)
     if start_time.tzinfo is None or end_time.tzinfo is None or start_time >= end_time:
         raise HTTPException(status_code=400, detail="Expected an increasing time range with timezone offsets.")
+    if end_time - start_time > _MODEL_SPEED_MAX_RANGE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model speed covers at most {_MODEL_SPEED_MAX_RANGE.days} days. Choose a shorter time range.",
+        )
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    rows = await prisma_client.db.query_raw(
-        _MODEL_SPEED_SQL,
-        start_time.astimezone(timezone.utc).replace(tzinfo=None),
-        end_time.astimezone(timezone.utc).replace(tzinfo=None),
-        scope[0] if scope is not None else None,
+    timeout_ms: Final = int(_MODEL_SPEED_STATEMENT_TIMEOUT / timedelta(milliseconds=1))
+    transaction: Final = cast(  # cast-ok: PrismaWrapper delegates tx via __getattr__ (untyped)
+        "TransactionManager", prisma_client.read_db.tx(timeout=_MODEL_SPEED_STATEMENT_TIMEOUT + _MODEL_SPEED_TX_SLACK)
     )
+    try:
+        async with transaction as tx:
+            await tx.execute_raw("SELECT set_config('statement_timeout', $1, true)", str(timeout_ms))
+            rows: Final = await tx.query_raw(
+                _MODEL_SPEED_SQL,
+                start_time.astimezone(timezone.utc).replace(tzinfo=None),
+                end_time.astimezone(timezone.utc).replace(tzinfo=None),
+                scope[0] if scope is not None else None,
+            )
+    except Exception as e:
+        if not PrismaDBExceptionHandler.is_statement_cancelled_error(e):
+            raise
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model speed took longer than {_MODEL_SPEED_STATEMENT_TIMEOUT.seconds} seconds. "
+            "Choose a shorter time range.",
+        ) from e
     return [ModelSpeed.model_validate(row) for row in rows]
 
 

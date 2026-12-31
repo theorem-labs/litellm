@@ -81,9 +81,10 @@ _TAG_RANKED_KEY_ADAPTER: Final = TypeAdapter(tuple[_TagRankedKey, ...])
 _TAG_DISTINCT_KEY_COUNT_ADAPTER: Final = TypeAdapter(tuple[_TagDistinctKeyCount, ...])
 
 
-def _scoped_url(url: str, schema: str) -> str:
+def _scoped_url(url: str, schema: str, connection_limit: int | None = None) -> str:
     parsed: Final = urlsplit(url)
-    return urlunsplit(parsed._replace(query=urlencode({**dict(parse_qsl(parsed.query)), "schema": schema})))
+    limit: Final = {} if connection_limit is None else {"connection_limit": str(connection_limit)}
+    return urlunsplit(parsed._replace(query=urlencode({**dict(parse_qsl(parsed.query)), "schema": schema, **limit})))
 
 
 @asynccontextmanager
@@ -93,6 +94,7 @@ async def _daily_activity_database(
     include_tag_float_tie_activity: bool = False,
     include_team_unassigned_activity: bool = False,
     include_team_exclusion_activity: bool = False,
+    connection_limit: int | None = None,
 ) -> AsyncIterator[Prisma]:
     schema: Final = f"integration_{uuid.uuid4().hex}"
     url: Final = os.environ["DATABASE_URL"]
@@ -115,7 +117,7 @@ async def _daily_activity_database(
                     )
                 if include_team_exclusion_activity:
                     seed_daily_team_exclusion_fixture(connection, schema=schema)
-            database: Final = Prisma(datasource={"url": _scoped_url(url, schema)})
+            database: Final = Prisma(datasource={"url": _scoped_url(url, schema, connection_limit)})
             await database.connect()
             try:
                 yield database
@@ -128,6 +130,10 @@ async def _daily_activity_database(
 @dataclass(frozen=True, slots=True)
 class _PrismaDatabase:
     db: Prisma
+
+    @property
+    def read_db(self) -> Prisma:
+        return self.db
 
 
 @dataclass(frozen=True, slots=True)

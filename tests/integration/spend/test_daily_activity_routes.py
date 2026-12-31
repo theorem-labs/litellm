@@ -20,6 +20,7 @@ from litellm import constants
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management_endpoints import internal_user_endpoints
 from litellm.proxy.management_endpoints.daily_activity_routes import (
     get_daily_activity_prisma_client,
     get_daily_activity_repository,
@@ -585,3 +586,42 @@ async def test_model_speed_aggregates_only_timed_streams_for_caller(monkeypatch:
             )
             assert response.status_code == 200, response.text
             assert response.json() == [{"model": "chat", "streams": 2, "otps": 20.0, "ttft_seconds": 2.0}]
+
+
+@pytest.mark.asyncio
+async def test_model_speed_cancels_a_slow_query_without_leaking_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _daily_activity_database(connection_limit=1) as database:
+        await database.execute_raw('CREATE TABLE spend_rows (LIKE public."LiteLLM_SpendLogs" INCLUDING DEFAULTS)')
+        await database.execute_raw('CREATE VIEW "LiteLLM_SpendLogs" AS SELECT * FROM spend_rows')
+        app = FastAPI()
+        app.include_router(internal_user_router)
+        monkeypatch.setattr(proxy_server, "prisma_client", _PrismaDatabase(database))
+        monkeypatch.setattr(internal_user_endpoints, "_MODEL_SPEED_STATEMENT_TIMEOUT", timedelta(seconds=1))
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
+        )
+        window: Final = (datetime(2026, 3, 8, tzinfo=timezone.utc), datetime(2026, 3, 9, tzinfo=timezone.utc))
+        params: Final = {"start_time": window[0].isoformat(), "end_time": window[1].isoformat()}
+        timeout_before: Final = await database.query_raw("SHOW statement_timeout")
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            fast: Final = await client.get("/user/daily/activity/model_speed", params=params)
+            assert fast.status_code == 200, fast.text
+            assert await database.query_raw("SHOW statement_timeout") == timeout_before
+
+            await database.execute_raw(
+                "CREATE FUNCTION slow_spend_rows() RETURNS SETOF spend_rows LANGUAGE sql AS "
+                "'SELECT pg_sleep(3); SELECT * FROM spend_rows'"
+            )
+            await database.execute_raw('CREATE OR REPLACE VIEW "LiteLLM_SpendLogs" AS SELECT * FROM slow_spend_rows()')
+            slow: Final = await client.get("/user/daily/activity/model_speed", params=params)
+            assert slow.status_code == 503, slow.text
+            assert await database.query_raw("SHOW statement_timeout") == timeout_before
+
+        unbounded: Final = await database.query_raw(
+            internal_user_endpoints._MODEL_SPEED_SQL,
+            window[0].replace(tzinfo=None),
+            window[1].replace(tzinfo=None),
+            None,
+        )
+        assert unbounded == []
