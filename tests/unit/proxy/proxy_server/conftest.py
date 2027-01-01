@@ -191,9 +191,11 @@ def auth_as(app) -> Callable[..., contextlib.AbstractContextManager]:
                 assert response.status_code == 200
 
     Outside the ``with`` block the override is removed so other tests see
-    the real dependency.
+    the real dependency. The identity carries no routing context unless
+    ``signed_in=True``, which returns it as sign-in does for the request.
     """
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from tests.unit.proxy.auth.signed_in import signed_in_override
 
     @contextlib.contextmanager
     def _auth_as(
@@ -201,6 +203,7 @@ def auth_as(app) -> Callable[..., contextlib.AbstractContextManager]:
         user_id: str = "test-user-id",
         team_id: Optional[str] = None,
         api_key: str = "sk-test-key",
+        signed_in: bool = False,
         **kwargs: Any,
     ) -> Iterator[Any]:
         from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -220,7 +223,7 @@ def auth_as(app) -> Callable[..., contextlib.AbstractContextManager]:
             return fake_auth
 
         previous = app.dependency_overrides.get(user_api_key_auth)
-        app.dependency_overrides[user_api_key_auth] = _override
+        app.dependency_overrides[user_api_key_auth] = signed_in_override(fake_auth) if signed_in else _override
         try:
             yield fake_auth
         finally:

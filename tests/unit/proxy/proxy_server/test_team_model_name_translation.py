@@ -70,7 +70,7 @@ def test_translate_leaves_non_internal_shape_untouched():
 
 
 def test_translate_handles_missing_or_non_dict_model_info():
-    """Missing / None / non-dict model_info, and a non-dict model, must not raise."""
+    """Missing / None / non-dict model_info, and a non-string model_name, must not raise."""
     # missing model_info
     assert _translate_model_name_for_response({"model_name": "x"})["model_name"] == "x"
     # model_info is None -> coerced to {} -> no team fields
@@ -87,8 +87,9 @@ def test_translate_handles_missing_or_non_dict_model_info():
         )["model_name"]
         == "x"
     )
-    # model itself is not a dict
-    assert _translate_model_name_for_response("not-a-dict") == "not-a-dict"  # type: ignore[arg-type]
+    # model_name is not a string -> returned unchanged even when the team fields are set
+    nameless = {"model_name": None, "model_info": {"team_id": "team-abc-123", "team_public_model_name": "public"}}
+    assert _translate_model_name_for_response(nameless) is nameless
 
 
 def test_translate_does_not_mutate_input():

@@ -301,7 +301,7 @@ def test_get_model_by_id_happy_path(client, auth_as, patched_models, path):
     }
 
 
-@pytest.mark.parametrize("path", ["/v1/models/missing", "/models/missing"])
+@pytest.mark.parametrize("path", ["/v1/models/claude-sonnet", "/models/claude-sonnet"])
 def test_get_model_by_id_not_found(client, auth_as, patched_models, path):
     """Pins: ``GET /v1/models/{model_id}``, ``GET /models/{model_id}`` (error: 404)."""
     patched_models.get_deployment_by_model_group_name = MagicMock(return_value=None)
@@ -678,9 +678,11 @@ def test_a_name_left_out_under_its_listed_id_leaves_every_route(client, listing_
 
     listed = client.get("/v1/models", headers=listing_headers())
     read = client.get("/v1/models/renamed-model", headers=listing_headers())
+    missing = client.get("/v1/models/never-configured", headers=listing_headers())
     groups = client.get("/model_group/info", headers=listing_headers())
 
-    assert (listed.json()["data"], read.status_code) == ([], 404)
+    assert (listed.json()["data"], read.status_code, missing.status_code) == ([], 404, 404)
+    assert read.text.replace("renamed-model", "<id>") == missing.text.replace("never-configured", "<id>")
     assert groups.json()["data"] == []
 
 

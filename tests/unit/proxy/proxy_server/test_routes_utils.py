@@ -46,7 +46,7 @@ def patched_token_counter(monkeypatch):
 def test_token_counter_happy_path(client, auth_as, patched_token_counter):
     """Pins ``POST /utils/token_counter``."""
     payload = {"model": "gpt-4", "prompt": "Hi there"}
-    with auth_as():
+    with auth_as(signed_in=True):
         response = client.post("/utils/token_counter", json=payload)
     assert response.status_code == 200
     assert normalize(response.json()) == {
@@ -79,7 +79,7 @@ def test_token_counter_counts_off_the_event_loop(client, auth_as, patched_token_
 
     monkeypatch.setattr(litellm, "token_counter", recording_counter)
 
-    with auth_as():
+    with auth_as(signed_in=True):
         response = client.post("/utils/token_counter", json={"model": "gpt-4", "prompt": "Hi there"})
 
     assert response.status_code == 200
@@ -91,7 +91,7 @@ def test_token_counter_missing_input_returns_400(
     client, auth_as, patched_token_counter
 ):
     """Pins ``POST /utils/token_counter`` (error: missing input)."""
-    with auth_as():
+    with auth_as(signed_in=True):
         response = client.post("/utils/token_counter", json={"model": "gpt-4"})
     assert response.status_code == 400
     assert "prompt or messages or contents" in response.text
@@ -374,7 +374,7 @@ def test_token_counter_fallback_counts_tools_system_and_anthropic_blocks(client,
     ]
 
     def count(payload: dict) -> int:
-        with auth_as():
+        with auth_as(signed_in=True):
             response = client.post("/utils/token_counter", json={"model": "claude-fable-5", **payload})
         assert response.status_code == 200, response.text
         return response.json()["total_tokens"]
@@ -406,7 +406,7 @@ def test_token_counter_fallback_counts_a_prompt_with_tools_like_its_messages_for
         }
     ]
 
-    with auth_as():
+    with auth_as(signed_in=True):
         response = client.post(
             "/utils/token_counter", json={"model": "claude-fable-5", "prompt": prompt, "tools": tools}
         )

@@ -13,7 +13,14 @@ import litellm
 from litellm import Router
 from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.router import Deployment, LiteLLM_Params
-from litellm.router_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
+from litellm.router_utils.pattern_match_deployments import (
+    PatternMatchRouter,
+    PatternUtils,
+    _bare_name_provider_hint,
+    bind_provider_hint,
+    current_provider_hint,
+    provider_hint_scope,
+)
 from litellm.types.router import ModelInfo
 import json
 from unittest.mock import MagicMock
@@ -460,3 +467,25 @@ def test_wildcard_priority_over_deployment_names():
     assert (
         deployments[0]["litellm_params"]["api_base"] == "http://localhost:8081/openai"
     ), f"Expected '*' wildcard deployment (8081), got {deployments[0]['litellm_params']['api_base']}"
+
+
+def test_a_bound_provider_hint_holds_until_its_scope_ends() -> None:
+    with provider_hint_scope("openai"):
+        bind_provider_hint("anthropic")
+        bound: Final = current_provider_hint()
+
+    assert bound == "anthropic"
+    assert current_provider_hint() is None
+
+
+@pytest.mark.parametrize(
+    ("model", "hint"),
+    [("eos-alpha", "anthropic"), ("vendor/eos-alpha", None), ("", None), (None, None)],
+    ids=["bare-name", "provider-qualified", "empty", "absent"],
+)
+def test_only_a_bare_model_name_takes_the_requests_provider_hint(model: str | None, hint: str | None) -> None:
+    with provider_hint_scope("anthropic"):
+        in_scope: Final = _bare_name_provider_hint(model)
+
+    assert in_scope == hint
+    assert _bare_name_provider_hint(model) is None

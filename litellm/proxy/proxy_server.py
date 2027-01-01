@@ -12379,6 +12379,10 @@ async def model_list(
     )
 
 
+def _model_read_not_accessible(model_id: str) -> HTTPException:
+    return HTTPException(status_code=404, detail=f"The model `{model_id}` does not exist or is not accessible")
+
+
 def _model_read_not_found(model_id: str) -> HTTPException:
     return HTTPException(status_code=404, detail=f"Model '{model_id}' not found in router configuration")
 
@@ -12457,7 +12461,7 @@ async def model_info(
         ),
     )
     if model_id in callback_hidden_names:
-        raise _model_read_not_found(model_id)
+        raise _model_read_not_accessible(model_id)
     if hidden_names or callback_hidden_names:
         all_models = [
             m for m in all_models if m not in hidden_names and internal_to_public.get(m, m) not in callback_hidden_names
@@ -12491,7 +12495,7 @@ async def model_info(
     )
 
     if resolved_model_id not in all_models:
-        raise _model_read_not_found(model_id)
+        raise _model_read_not_accessible(model_id)
     # Alias selection has already identified the row. Rewriting its key here could check another model.
     caller_for_grants: Final = (
         user_api_key_dict.model_copy(update={"aliases": None}) if user_api_key_dict.aliases else user_api_key_dict

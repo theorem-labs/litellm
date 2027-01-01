@@ -45,6 +45,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
+from tests.unit.proxy.auth.signed_in import signed_in
 
 URL_ROUTE = "https://api.anthropic.com/v1/messages"
 MODEL = "claude-sonnet-4-5-20250929"
@@ -87,7 +88,9 @@ def _build_logging_obj_wired_to_root(
     body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
     if extra_body:
         body.update(extra_body)
-    user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", parent_otel_span=root_span)
+    user_api_key_dict = asyncio.run(
+        signed_in(UserAPIKeyAuth(api_key="sk-test", parent_otel_span=root_span), request, body)
+    )
     start_time = datetime.now()
     logging_obj = LiteLLMLoggingObj(
         model="unknown",
@@ -294,9 +297,7 @@ def test_init_kwargs_internal_keys_resist_client_metadata(server_span_factory):
     Pure dict assertion, no async or OTEL execution. Fails on the old ordering
     where the client values were merged in last."""
     real_span = server_span_factory("/anthropic/v1/messages")
-    user_api_key_dict = UserAPIKeyAuth(
-        api_key="sk-real-key", parent_otel_span=real_span
-    )
+    request = _make_request()
     body = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "hi"}],
@@ -305,6 +306,9 @@ def test_init_kwargs_internal_keys_resist_client_metadata(server_span_factory):
             "litellm_parent_otel_span": "not-a-real-span",
         },
     }
+    user_api_key_dict = asyncio.run(
+        signed_in(UserAPIKeyAuth(api_key="sk-real-key", parent_otel_span=real_span), request, body)
+    )
     logging_obj = LiteLLMLoggingObj(
         model="unknown",
         messages=[{"role": "user", "content": "hi"}],
@@ -318,7 +322,7 @@ def test_init_kwargs_internal_keys_resist_client_metadata(server_span_factory):
         url=URL_ROUTE, request_body=body, request_method="POST"
     )
     kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
-        request=_make_request(),
+        request=request,
         user_api_key_dict=user_api_key_dict,
         passthrough_logging_payload=payload,
         logging_obj=logging_obj,

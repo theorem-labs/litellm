@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth, hash_token
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import anthropic_proxy_route
 from litellm.types.utils import StandardLoggingPayload
+from tests.unit.proxy.auth.signed_in import signed_in
 
 _UPSTREAM: Final = "https://api.anthropic.com/v1/messages"
 _MODEL: Final = "claude-sonnet-4-5-20250929"
@@ -105,18 +106,18 @@ async def test_native_anthropic_passthrough_logs_usage_tags_and_spend(respx_mock
             },
         )
     )
+    body: Final = {
+        "model": _MODEL,
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "Say 'hello test' and nothing else"}],
+        "litellm_metadata": {"tags": tags},
+    }
+    request: Final = _proxy_request(body)
     response: Final = await anthropic_proxy_route(
         endpoint="v1/messages",
-        request=_proxy_request(
-            {
-                "model": _MODEL,
-                "max_tokens": 10,
-                "messages": [{"role": "user", "content": "Say 'hello test' and nothing else"}],
-                "litellm_metadata": {"tags": tags},
-            }
-        ),
+        request=request,
         fastapi_response=MagicMock(spec=Response),
-        user_api_key_dict=UserAPIKeyAuth(api_key=_VIRTUAL_KEY, token=_VIRTUAL_KEY),
+        user_api_key_dict=await signed_in(UserAPIKeyAuth(api_key=_VIRTUAL_KEY, token=_VIRTUAL_KEY), request, body),
     )
     assert response.status_code == 200
     assert json.loads(response.body)["id"] == recorder.message_id
@@ -158,19 +159,19 @@ async def test_native_anthropic_passthrough_streaming_logs_usage_tags_and_spend(
     route: Final = respx_mock.post(_UPSTREAM).mock(
         return_value=httpx.Response(200, content=_sse(events), headers={"content-type": "text/event-stream"})
     )
+    body: Final = {
+        "model": _MODEL,
+        "max_tokens": 10,
+        "stream": True,
+        "messages": [{"role": "user", "content": "Say 'hello stream test' and nothing else"}],
+        "litellm_metadata": {"tags": tags, "user": "test-user-1"},
+    }
+    request: Final = _proxy_request(body)
     response: Final = await anthropic_proxy_route(
         endpoint="v1/messages",
-        request=_proxy_request(
-            {
-                "model": _MODEL,
-                "max_tokens": 10,
-                "stream": True,
-                "messages": [{"role": "user", "content": "Say 'hello stream test' and nothing else"}],
-                "litellm_metadata": {"tags": tags, "user": "test-user-1"},
-            }
-        ),
+        request=request,
         fastapi_response=MagicMock(spec=Response),
-        user_api_key_dict=UserAPIKeyAuth(api_key=_VIRTUAL_KEY, token=_VIRTUAL_KEY),
+        user_api_key_dict=await signed_in(UserAPIKeyAuth(api_key=_VIRTUAL_KEY, token=_VIRTUAL_KEY), request, body),
     )
     assert response.status_code == 200
     streamed: Final = b"".join([chunk async for chunk in response.body_iterator])

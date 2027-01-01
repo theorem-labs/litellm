@@ -3254,6 +3254,7 @@ def _next_pricing_revision() -> int:
 
 
 _UNLABELED_CATALOG: Final = CatalogProvenance()
+_NOTHING_FETCHED: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType({})
 
 
 @dataclass(slots=True, eq=False)
@@ -3262,7 +3263,7 @@ class PricingState:
     it, the fallback generalization rules it came with, and the case-insensitive key index built from it."""
 
     cost_map: dict[str, dict[str, object]]  # mutable-ok: register_model writes into the catalog it describes
-    fetched: Mapping[str, Mapping[str, object]] = MappingProxyType({})
+    fetched: Mapping[str, Mapping[str, object]] = field(default_factory=lambda: _NOTHING_FETCHED)
     provenance: CatalogProvenance = _UNLABELED_CATALOG
     pricing_fields: dict[str, dict[str, object]] = field(default_factory=dict)  # mutable-ok: register_model fills it
     fallback_rules: FallbackGeneralizations | None = None
