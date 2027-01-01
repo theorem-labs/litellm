@@ -3321,7 +3321,9 @@ async def _routed_messages_rows(
     rows: Final = _RoutedSpendRows()
     monkeypatch.setattr(litellm, "callbacks", [_ProxyDBLogger(spend_writer=lambda: rows)])
     ProxyLogging._callback_capabilities_cache.clear()
-    monkeypatch.setattr(proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", rows.update_database)
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", rows.update_database
+    )
     router: Final = Router(
         model_list=[
             deployment("hdo", "claude"),

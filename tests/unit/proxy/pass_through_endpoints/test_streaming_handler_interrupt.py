@@ -1949,8 +1949,8 @@ async def _stream_through_proxy(
         [outcomes, *extra_callbacks, request_failures, _ProxyDBLogger(spend_writer=lambda: spend_rows)],
     )
     ProxyLogging._callback_capabilities_cache.clear()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     deployments: Final = (
         *((deployment, "claude") for deployment in answers),
@@ -2050,8 +2050,8 @@ async def _base_success_row(monkeypatch: pytest.MonkeyPatch, body: bytes) -> _Sp
 
     _isolate_global_callbacks(monkeypatch)
     spend_rows: Final = _SpendRows()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     logging_obj: Final = _messages_logging_obj(
         _StreamOutcomes(),
@@ -2300,8 +2300,8 @@ async def test_an_error_ended_stream_settles_the_reservation_once_on_the_success
     reservation: Final = {"reserved_cost": 0.5, "entries": [], "finalized": False, "callback_bound": False}
     _isolate_global_callbacks(monkeypatch)
     spend_rows: Final = _SpendRows()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     logging_obj: Final = _messages_logging_obj(
         outcomes,
@@ -2343,8 +2343,8 @@ async def test_an_anthropic_pass_through_stream_that_ends_on_an_error_frame_stay
     outcomes: Final = _StreamOutcomes()
     _isolate_global_callbacks(monkeypatch)
     spend_rows: Final = _SpendRows()
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj.db_spend_update_writer, "update_database", spend_rows.update_database
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", spend_rows.update_database
     )
     logging_obj: Final = _messages_logging_obj(
         outcomes,
