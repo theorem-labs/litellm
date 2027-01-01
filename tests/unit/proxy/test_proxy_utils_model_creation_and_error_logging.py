@@ -4727,12 +4727,13 @@ class TestOneFailureEventPerProxyRequest:
 
         monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
         input_tokens: Final = 200
+        dropped_input_tokens: Final = 100
         after_content: Final = [_anthropic_stream_ending_in_error(input_tokens, "overloaded_error", "partial reply")]
         post_call_guardrail: Final = CustomGuardrail(guardrail_name="fixture-post-call", event_hook="post_call")
         provider_answers, extra_callbacks = {
             "rejected after a retried drop": (
                 [
-                    _dropped_anthropic_stream(100),
+                    _dropped_anthropic_stream(dropped_input_tokens),
                     _anthropic_stream_ending_in_error(input_tokens, "invalid_request_error", None),
                 ],
                 (),
@@ -4755,13 +4756,24 @@ class TestOneFailureEventPerProxyRequest:
         assert "the provider ended the stream" in run.reply.text
         (failure,) = run.events.failures
         assert "the provider ended the stream" in str(failure[1])
-        assert (run.rows, run.events.successes) == ([failure], 0)
+        final_row, *earlier_attempt_rows = run.rows
+        assert (final_row, run.events.successes) == (failure, 0)
         relayed: Final = _text_relayed_before_the_error_frame(run.reply.text)
         assert relayed == ("" if ending == "rejected after a retried drop" else "partial reply")
         placeholder_output_tokens: Final = 1
         output_tokens: Final = _relayed_output_tokens(relayed) if relayed else placeholder_output_tokens
-        assert failure[2:] == pytest.approx(
-            (input_tokens + output_tokens, input_tokens * 1e-06 + output_tokens * 5e-06)
+        assert failure[2] == input_tokens + output_tokens
+        assert failure[3] == pytest.approx(input_tokens * 1e-06 + output_tokens * 5e-06)
+        dropped_attempt_tokens: Final = dropped_input_tokens + placeholder_output_tokens
+        assert [row[:3] for row in earlier_attempt_rows] == (
+            [("ReadError", "provider dropped the stream", dropped_attempt_tokens)]
+            if ending == "rejected after a retried drop"
+            else []
+        )
+        assert [row[3] for row in earlier_attempt_rows] == pytest.approx(
+            [dropped_input_tokens * 1e-06 + placeholder_output_tokens * 5e-06]
+            if ending == "rejected after a retried drop"
+            else []
         )
 
     @pytest.mark.asyncio
@@ -4944,7 +4956,11 @@ class TestOneFailureEventPerProxyRequest:
         assert _FLAGGED in run.reply.text
         (failure,) = run.events.failures
         assert _FLAGGED in str(failure[1])
-        assert (run.rows, run.events.successes) == ([failure], 0)
+        final_row, first_attempt_row = run.rows
+        assert (final_row, run.events.successes) == (failure, 0)
+        assert first_attempt_row[0] == "InternalServerError"
+        assert "first attempt failed" in str(first_attempt_row[1])
+        assert first_attempt_row[2:] == failure[2:]
 
     @pytest.mark.asyncio
     async def test_a_messages_stream_that_fails_after_content_logs_one_failure(self, monkeypatch):
