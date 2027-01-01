@@ -4404,19 +4404,21 @@ async def test_a_routed_messages_stream_that_served_no_content_reads_as_its_prov
 ) -> None:
     """
     A routed /v1/messages stream whose message_start reported the input and which ended on an error frame before any
-    content served no answer, so its row is v1.106.3's, labelled `provider`: 10/1/11 at that price. A fallback that
-    fails before its stream writes the router's own failure row beside it, under the request's call id, so the two
-    rows never share a request_id
+    content served no answer, so its row bills what the provider reported, labelled `provider`: 10/1/11 at that
+    price. With no fallback that row is the request's one failure row, under its call id. A fallback that fails before
+    its stream writes the router's own failure row under the call id, and the served attempt's row moves to its own
+    -attempt-0 id beside it, so no two rows share a request_id
     """
     rows: Final = await _routed_messages_rows(monkeypatch, fallback_status)
 
     rates: Final = litellm.model_cost["claude-sonnet-4-5"]
-    first: Final = next(row for row in rows if row[0] == "msg_opening")
-    assert first[1:4] == (10, 1, 11)
-    assert first[4] == pytest.approx(10 * rates["input_cost_per_token"] + rates["output_cost_per_token"])
-    assert first[5] == "provider"
-    assert sorted(str(row[0]) for row in rows) == (
-        ["msg_opening"] if fallback_status is None else ["call-routed", "msg_opening"]
+    served_id: Final = "call-routed" if fallback_status is None else "call-routed-attempt-0"
+    served: Final = next(row for row in rows if row[0] == served_id)
+    assert served[1:4] == (10, 1, 11)
+    assert served[4] == pytest.approx(10 * rates["input_cost_per_token"] + rates["output_cost_per_token"])
+    assert served[5] == "provider"
+    assert len({row[0] for row in rows}) == len(rows)
+    router_failures: Final = tuple(row for row in rows if row[0] != served_id)
+    assert [(row[0], row[2], row[4], row[5]) for row in router_failures] == (
+        [] if fallback_status is None else [("call-routed", 0, 0, "estimated")]
     )
-    failures: Final = tuple(row for row in rows if row[0] == "call-routed")
-    assert [(row[2], row[4], row[5]) for row in failures] == ([] if fallback_status is None else [(0, 0, "estimated")])
