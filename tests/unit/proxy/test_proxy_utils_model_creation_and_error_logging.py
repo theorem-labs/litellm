@@ -2,6 +2,7 @@ import asyncio
 import datetime as real_datetime
 import json
 import smtplib
+import socket
 import traceback
 from collections.abc import AsyncIterator, Mapping, Sequence
 from types import SimpleNamespace
@@ -6802,6 +6803,13 @@ def _deployment(
 _ProviderAnswer: TypeAlias = httpx.Response | Exception
 
 
+def _unused_local_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: Final[int] = probe.getsockname()[1]
+        return port
+
+
 class _StreamCutBeforeItsFirstChunk(httpx.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         raise httpx.ReadError("fixture stream cut before its first chunk")
@@ -6824,6 +6832,7 @@ class TestOneFailureEventPerProxyRequest:
             self.successes = 0
             self.success_costs: list[object] = []
             self.success_logged = asyncio.Event()
+            self.failure_logged = asyncio.Event()
             self.model_group_failure_reports = 0
             self.failure_hook_errors: list[object] = []
 
@@ -6854,6 +6863,7 @@ class TestOneFailureEventPerProxyRequest:
         ) -> None:
             payload: Final = _logged_fields(kwargs["standard_logging_object"])
             error: Final = _logged_fields(payload["error_information"])
+            self.failure_logged.set()
             self.failures.append(
                 (
                     error["error_class"],
@@ -6915,6 +6925,7 @@ class TestOneFailureEventPerProxyRequest:
         path: str = "/v1/chat/completions",
         extra_callbacks: tuple[CustomLogger, ...] = (),
         extra_body: dict[str, object] | None = None,
+        await_failure_event: bool = False,
         **router_settings: object,
     ) -> SimpleNamespace:
         import respx
@@ -6997,6 +7008,8 @@ class TestOneFailureEventPerProxyRequest:
                 transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://proxy.test"
             ) as client:
                 reply = await client.post(path, json=body, headers={"Authorization": f"Bearer {master_key}"})
+            if await_failure_event:
+                await asyncio.wait_for(capture.failure_logged.wait(), timeout=5)
             await GLOBAL_LOGGING_WORKER.flush()
         return SimpleNamespace(reply=reply, events=capture, attempts=attempts, rows=rows, router=router, hosts=hosts)
 
@@ -7131,6 +7144,36 @@ class TestOneFailureEventPerProxyRequest:
         )
 
         assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_background_response_whose_provider_call_fails_logs_its_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fakeredis import FakeServer
+        from fakeredis.aioredis import FakeRedis
+
+        from litellm.caching.redis_cache import RedisCache
+        from litellm.proxy import proxy_server
+
+        polling_server: Final = FakeServer()
+        polling_cache: Final = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_unused_local_port())
+        monkeypatch.setattr(polling_cache, "init_async_client", lambda: FakeRedis(server=polling_server))
+        monkeypatch.setattr(proxy_server, "polling_via_cache_enabled", "all")
+        monkeypatch.setattr(proxy_server, "redis_usage_cache", polling_cache)
+
+        run: Final = await self._run(
+            monkeypatch,
+            _provider_error(400, "provider rejected the background request"),
+            [_deployment("fixture-group", "dep-1")],
+            path="/v1/responses",
+            extra_body={"background": True, "stream": False},
+            await_failure_event=True,
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        (failure,) = run.events.failures
+        assert (run.reply.status_code, "provider rejected the background request" in str(failure[1])) == (200, True)
 
     @pytest.mark.asyncio
     async def test_a_logger_whose_failed_attempt_check_raises_still_hears_the_request_failure(
