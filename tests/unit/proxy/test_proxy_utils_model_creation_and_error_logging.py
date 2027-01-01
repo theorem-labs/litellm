@@ -6866,10 +6866,10 @@ class TestOneFailureEventPerProxyRequest:
         provider_answers: _ProviderAnswer | list[_ProviderAnswer],
         deployments: list[dict[str, object]],
         path: str = "/v1/chat/completions",
-        v2_loggers: tuple[CustomLogger, ...] = (),
+        extra_callbacks: tuple[CustomLogger, ...] = (),
+        stream: bool = False,
         **router_settings: object,
     ) -> SimpleNamespace:
-
         import respx
 
         import litellm
@@ -6896,15 +6896,15 @@ class TestOneFailureEventPerProxyRequest:
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         for name in ("success_callback", "failure_callback", "input_callback", "service_callback"):
             monkeypatch.setattr(litellm, name, [])
-        monkeypatch.setattr(litellm, "_async_success_callback", [capture, *v2_loggers])
-        monkeypatch.setattr(litellm, "_async_failure_callback", [capture, attempts, *v2_loggers])
+        monkeypatch.setattr(litellm, "_async_success_callback", [capture, *extra_callbacks])
+        monkeypatch.setattr(litellm, "_async_failure_callback", [capture, attempts, *extra_callbacks])
         monkeypatch.setattr(
             litellm,
             "callbacks",
             [
                 capture,
                 attempts,
-                *v2_loggers,
+                *extra_callbacks,
                 ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_row)),
             ],
         )
@@ -6914,7 +6914,11 @@ class TestOneFailureEventPerProxyRequest:
         monkeypatch.setattr(proxy_server, "master_key", master_key)
         model = deployments[0]["model_name"]
         body = {
-            "/v1/chat/completions": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            "/v1/chat/completions": {
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                **({"stream": True} if stream else {}),
+            },
             "/v1/responses": {"model": model, "input": "hi", "stream": True},
             "/v1/messages": {
                 "model": model,
@@ -7142,13 +7146,37 @@ class TestOneFailureEventPerProxyRequest:
             monkeypatch,
             [_provider_error(500, "first error"), _provider_reply()],
             [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
-            v2_loggers=(endings,),
+            extra_callbacks=(endings,),
             num_retries=1,
             disable_cooldowns=True,
         )
         await asyncio.wait_for(endings.success_heard.wait(), timeout=5)
 
         assert sorted(endings.outcomes) == sorted([Outcome.failure, Outcome.success])
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_reply_streamed_as_a_success_logs_no_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.exceptions import ModifyResponseException
+
+        class ReplyStyleBlock(CustomLogger):
+            async def async_moderation_hook(
+                self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: str
+            ) -> None:
+                raise ModifyResponseException(
+                    "fixture guardrail reply", "fixture-group", data, guardrail_name="fixture-guardrail"
+                )
+
+        run = await self._run(
+            monkeypatch,
+            _provider_reply(),
+            [_deployment("fixture-group", "dep-1")],
+            extra_callbacks=(ReplyStyleBlock(),),
+            stream=True,
+        )
+        await asyncio.wait_for(run.events.success_logged.wait(), timeout=5)
+
+        assert (run.reply.status_code, "fixture guardrail reply" in run.reply.text) == (200, True)
+        assert (run.events.successes, run.events.failures, len(run.events.failure_hook_errors)) == (1, [], 1)
 
     @pytest.mark.asyncio
     async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch: pytest.MonkeyPatch) -> None:

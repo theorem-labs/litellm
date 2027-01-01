@@ -5604,7 +5604,7 @@ class ProxyLogging:
                 _request_failure_traceback(original_exception, traceback_str),
                 _billed_usage(lifted),
             )
-            if isinstance(logging_obj, Logging)
+            if isinstance(logging_obj, Logging) and not reply_logs_success
             else None
         )
         request_data.update(
