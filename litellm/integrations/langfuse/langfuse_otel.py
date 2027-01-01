@@ -14,7 +14,7 @@ from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.sdk import trace as sdk_trace
-from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
+from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
@@ -303,6 +303,12 @@ class LangfuseOtelLogger(OpenTelemetry):
         if config is None:
             config = self._create_open_telemetry_config_from_langfuse_env()
         super().__init__(config=config, *args, **kwargs)
+
+    def _span_limits(self) -> SpanLimits:
+        """The SDK drops a full span's oldest attributes first, and those are the call's identity. The
+        OTEL_SPAN_ATTRIBUTE_* limits are meant for the host application's own tracing, so a Langfuse generation
+        keeps every attribute"""
+        return SpanLimits(max_span_attributes=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET)
 
     @staticmethod
     def set_langfuse_otel_attributes(
