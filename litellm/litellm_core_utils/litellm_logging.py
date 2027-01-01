@@ -1547,6 +1547,17 @@ class _RetryRequestContext(AbstractContextManager[None]):
         self._on_exit(self._previous)
 
 
+FailureLogging: TypeAlias = Literal["every_call", "deferred_to_request_end", "request_end"]
+FailureEvent: TypeAlias = Literal["async_failure", "sync_failure"]
+_FailureCallback: TypeAlias = str | Callable[..., object] | CustomLogger
+
+
+def _hears_each_failed_attempt(callback: _FailureCallback, exception: BaseException) -> bool:
+    if isinstance(callback, CustomLoggerV2):
+        return True
+    return isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         promptLayerLogger, \
@@ -1842,6 +1853,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_refused_in_band: Exception | None = None
         self._stash_owed_on_success: bool = False
         self._stash_failure_logged: bool = False
+        self.failure_logging: FailureLogging = "every_call"
+        self._attempt_failure_callbacks: tuple[_FailureCallback, ...] = ()
+        self._deferred_failures_logged: frozenset[FailureEvent] = frozenset()
+        self._deferred_failure_logged_attempt: object = None
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
         self._failed_attempt_deployments_owed_on_success: tuple[str | None, ...] = ()
@@ -4272,6 +4287,10 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def failure_callbacks_blocked_for_attempt(self) -> bool:
         current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
+        if self.failure_logging == "deferred_to_request_end":
+            return "async_failure" in self._deferred_failures_logged and not same_attempt_marker(
+                current_marker, self._deferred_failure_logged_attempt
+            )
         logged_marker: Final = self._model_call_details_view.get("async_failure_logged_attempt")
         return self._model_call_details_view.get("has_logged_async_failure", False) is True and not same_attempt_marker(
             current_marker, logged_marker
@@ -4297,6 +4316,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if not callbacks:
             return
+        self._note_attempt_failure_heard_by(callbacks)
         if any(not callback.logs_every_failed_attempt for callback in callbacks):
             self._stash_failure_logged = True
         attempt: Final = self.attempt_scoped_copy()
@@ -4645,6 +4665,65 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _served_from_cache(self) -> bool:
         return self.caching_details is not None and self.caching_details.get("cache_hit") is True
+
+    def defer_failure_logging_to_request_end(self) -> None:
+        self.failure_logging = "deferred_to_request_end"
+
+    def resume_failure_logging_per_call(self) -> None:
+        self.failure_logging = "every_call"
+
+    def _failure_callbacks_now(
+        self, callbacks: Sequence[_FailureCallback], exception: BaseException
+    ) -> tuple[_FailureCallback, ...]:
+        """A proxy request's attempts share one Logging object. Loggers that count failed attempts, and v2 loggers,
+        whose attempt_ended hook is per attempt, hear each attempt as it fails. Every other callback hears the
+        request's failure once, at request end."""
+        match self.failure_logging:
+            case "every_call":
+                return tuple(callbacks)
+            case "deferred_to_request_end":
+                return tuple(callback for callback in callbacks if _hears_each_failed_attempt(callback, exception))
+            case "request_end":
+                return tuple(callback for callback in callbacks if not self._heard_an_attempt_fail(callback))
+
+    def _heard_an_attempt_fail(self, callback: _FailureCallback) -> bool:
+        return any(callback is heard for heard in self._attempt_failure_callbacks)
+
+    def _note_attempt_failure_heard_by(self, callbacks: Sequence[_FailureCallback]) -> None:
+        if self.failure_logging == "deferred_to_request_end":
+            self._attempt_failure_callbacks = (*self._attempt_failure_callbacks, *callbacks)
+
+    def _should_log_failure(self, event_type: FailureEvent) -> bool:
+        if self.failure_logging != "deferred_to_request_end":
+            return self.should_run_logging(event_type=event_type)
+        return event_type not in self._deferred_failures_logged
+
+    def _mark_failure_logged(self, event_type: FailureEvent) -> None:
+        if self.failure_logging != "deferred_to_request_end":
+            self.mark_logging_complete(event_type=event_type)
+            return
+        self._deferred_failures_logged = frozenset((*self._deferred_failures_logged, event_type))
+        if event_type == "async_failure":
+            self._deferred_failure_logged_attempt = self._model_call_details_view.get(
+                "current_attempt_api_call_start_time"
+            )
+
+    async def log_request_failure(
+        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float] | None
+    ) -> object:
+        """The request's one failure event: the exception the request failed with, and the usage and cost its
+        spend row bills, rebuilt over whatever the first failed attempt logged. Returns the payload the event
+        carried, or None when each failure was already logged as it happened."""
+        if self.failure_logging != "deferred_to_request_end":
+            return None
+        self.failure_logging = "request_end"
+        if billed is not None:
+            self.record_partial_usage_for_failure(*billed)
+        self.model_call_details.pop("standard_logging_object", None)
+        self.model_call_details["has_logged_async_failure"] = False
+        self.model_call_details["has_logged_sync_failure"] = False
+        await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
+        return self.model_call_details.get("standard_logging_object")
 
     async def dispatch_failure_handlers(
         self,
@@ -6965,7 +7044,7 @@ class Logging(LiteLLMLoggingBaseClass):
         async_handler_follows: bool = False,
     ) -> None:
         verbose_logger.debug("Logging Details LiteLLM-Failure Call: %s", litellm.failure_callback)
-        if not self.should_run_logging(event_type="sync_failure"):  # prevent double logging
+        if not self._should_log_failure("sync_failure"):  # prevent double logging
             return
         litellm_params: Final = self._model_call_details_view.get("litellm_params", {})
         is_sync_request: Final = self.is_sync_litellm_request(require_attributes(litellm_params, _ParamsLookup, "get"))
@@ -6978,10 +7057,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 end_time=end_time,
                 estimate_prompt_tokens=not for_async_request,
             )
-            callbacks: Final = self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_failure_callbacks,
-                global_callbacks=litellm.failure_callback,
+            callbacks: Final = self._failure_callbacks_now(
+                self.get_combined_callback_list(
+                    dynamic_success_callbacks=self.dynamic_failure_callbacks,
+                    global_callbacks=litellm.failure_callback,
+                ),
+                exception,
             )
+            self._note_attempt_failure_heard_by(callbacks)
 
             result: object = None  # result sent to all loggers, init this to None incase it's not created
 
@@ -6991,7 +7074,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     result=result,
                 )
             )
-            self.mark_logging_complete(event_type="sync_failure")
+            self._mark_failure_logged("sync_failure")
             run: Final = _FailureRun(
                 exception=exception,
                 traceback_exception=traceback_exception,
@@ -7190,10 +7273,11 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         Implementing async callbacks, to handle asyncio event loop issues when custom integrations need to use async functions.
         """
-        if self.baseline_cache_context is not None:
+        if self.baseline_cache_context is not None and self.failure_logging != "request_end":
             await self.invalidate_baseline_cache_estimate("failed_request")
-        await self.special_failure_handlers(exception=exception)
-        if not self.should_run_logging(event_type="async_failure"):  # prevent double logging
+        if self.failure_logging != "request_end":
+            await self.special_failure_handlers(exception=exception)
+        if not self._should_log_failure("async_failure"):  # prevent double logging
             await self._log_failed_attempt(exception, traceback_exception, start_time, end_time)
             return
         start_time, end_time = self._failure_handler_helper_fn(
@@ -7207,10 +7291,11 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = await self._offloaded_prompt_token_estimate()
         if self._on_failure_payload_built is not None:
             self._on_failure_payload_built()
-        callbacks: Final = self._async_failure_callbacks()
+        callbacks: Final = self._failure_callbacks_now(self._async_failure_callbacks(), exception)
+        self._note_attempt_failure_heard_by(callbacks)
 
         self._stash_failure_logged = True
-        self.mark_logging_complete(event_type="async_failure")
+        self._mark_failure_logged("async_failure")
         await _deliver_attempt_ended(
             callbacks,
             self.model_call_details,

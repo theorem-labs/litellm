@@ -4863,6 +4863,7 @@ class ProxyBaseLLMRequestProcessing:
             )
             phase_event("litellm.request.pre_call_completed")
 
+        logging_obj.defer_failure_logging_to_request_end()
         await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
 
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
@@ -4965,6 +4966,7 @@ class ProxyBaseLLMRequestProcessing:
                 )
             )
             if streams or self._is_streaming_response(response):  # use generate_responses to stream responses
+                logging_obj.resume_failure_logging_per_call()
                 if self._is_streaming_response(response):  # pyright: ignore[reportUnknownArgumentType]  # response is the untyped router result
                     stamp_server_span_metadata(
                         self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict

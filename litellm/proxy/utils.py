@@ -2624,6 +2624,18 @@ def _failure_fields_to_lift(
     return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})
 
 
+def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float] | None:
+    usage: Final = request_data.get("combined_usage_object")
+    cost: Final = request_data.get("response_cost")
+    return (usage, float(cost)) if isinstance(usage, Usage) and isinstance(cost, (int, float)) else None
+
+
+def _request_failure_traceback(exception: Exception, traceback_str: str | None) -> str:
+    if is_expected_client_error(exception) and not litellm.log_client_error_tracebacks:
+        return ""
+    return traceback_str or "".join(traceback.format_exception(exception))
+
+
 @dataclass(frozen=True)
 class _CallbackCapabilities:
     """Cached per-hook capability flags derived from ``litellm.callbacks``.
@@ -5579,14 +5591,24 @@ class ProxyLogging:
                 logging_safe_proxy_server_request=logging_safe_proxy_server_request,
             )
 
-        request_data.update(
-            await offload_token_count(_failure_fields_to_lift)(
-                request_data,
-                provider_billed=_provider_billed_the_failure(original_exception),
-                dispatched_call_type=dispatched_call_type,
-                route_call_type=_call_type_for_route(user_api_key_dict.request_route),
-                answered_without_an_image=is_answer_without_an_image(original_exception),
+        lifted: Final = await offload_token_count(_failure_fields_to_lift)(
+            request_data,
+            provider_billed=_provider_billed_the_failure(original_exception),
+            dispatched_call_type=dispatched_call_type,
+            route_call_type=_call_type_for_route(user_api_key_dict.request_route),
+            answered_without_an_image=is_answer_without_an_image(original_exception),
+        )
+        request_payload: Final = (
+            await logging_obj.log_request_failure(
+                original_exception,
+                _request_failure_traceback(original_exception, traceback_str),
+                _billed_usage(lifted),
             )
+            if isinstance(logging_obj, Logging)
+            else None
+        )
+        request_data.update(
+            {**lifted, **({} if request_payload is None else {"standard_logging_object": request_payload})}
         )
 
         # Remove before callbacks iterate — not serialisable
@@ -5907,6 +5929,8 @@ class ProxyLogging:
         """Runs the async failure handler plus the threaded sync handler. Expected
         client (4xx) errors skip traceback formatting unless
         litellm.log_client_error_tracebacks is set."""
+        if litellm_logging_obj.failure_logging == "deferred_to_request_end":
+            return
         include_traceback: Final = litellm.log_client_error_tracebacks or not is_expected_client_error(
             original_exception
         )

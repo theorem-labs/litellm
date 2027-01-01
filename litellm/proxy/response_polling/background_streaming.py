@@ -291,27 +291,36 @@ async def _stream_into_polling_state(
             # Make streaming request.
             # Pre-call checks (rate limits, guardrails, budget) were already run
             # before polling ID creation, so skip them here to avoid double-counting.
-            response: Final = await processor.base_process_llm_request(
-                request=detach_request_from_client(request),
-                fastapi_response=fastapi_response,
-                user_api_key_dict=user_api_key_dict,
-                route_type="aresponses",
-                proxy_logging_obj=proxy_logging_obj,
-                llm_router=llm_router,
-                general_settings=general_settings,
-                proxy_config=proxy_config,
-                select_data_generator=select_data_generator,
-                model=None,
-                user_model=user_model,
-                user_temperature=user_temperature,
-                user_request_timeout=user_request_timeout,
-                user_max_tokens=user_max_tokens,
-                user_api_base=user_api_base,
-                version=version,
-                skip_pre_call_logic=True,
-                read_stream_on_after_disconnect=False,
-                sse_framing=RESPONSES_SSE_FRAMING,
-            )
+            try:
+                response: Final = await processor.base_process_llm_request(
+                    request=detach_request_from_client(request),
+                    fastapi_response=fastapi_response,
+                    user_api_key_dict=user_api_key_dict,
+                    route_type="aresponses",
+                    proxy_logging_obj=proxy_logging_obj,
+                    llm_router=llm_router,
+                    general_settings=general_settings,
+                    proxy_config=proxy_config,
+                    select_data_generator=select_data_generator,
+                    model=None,
+                    user_model=user_model,
+                    user_temperature=user_temperature,
+                    user_request_timeout=user_request_timeout,
+                    user_max_tokens=user_max_tokens,
+                    user_api_base=user_api_base,
+                    version=version,
+                    skip_pre_call_logic=True,
+                    read_stream_on_after_disconnect=False,
+                    sse_framing=RESPONSES_SSE_FRAMING,
+                )
+            except Exception as e:
+                await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+                    user_api_key_dict=user_api_key_dict,
+                    original_exception=e,
+                    request_data=processor.data,  # pyright: ignore[reportUnknownMemberType]  # the processor's untyped request dict
+                    dispatched_call_type="aresponses",
+                )
+                raise
         except asyncio.CancelledError:
             if not _stream_teardown_billed_the_call(data):
                 with anyio.CancelScope(shield=True):

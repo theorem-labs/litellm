@@ -1287,6 +1287,18 @@ def _make_background_streaming_kwargs(
     )
 
 
+class _FailureReports:
+    """Stands in for the proxy's failure hook: the exception of each failure the request reported."""
+
+    def __init__(self) -> None:
+        self.exceptions: tuple[BaseException, ...] = ()
+        self.request_data: tuple[object, ...] = ()
+
+    async def __call__(self, *, original_exception: BaseException, request_data: object = None, **_: object) -> None:
+        self.exceptions = (*self.exceptions, original_exception)
+        self.request_data = (*self.request_data, request_data)
+
+
 def _streaming_polling_handler(status: str = "in_progress") -> AsyncMock:
     handler: Final = AsyncMock(spec=ResponsePollingHandler)
     handler.get_state.return_value = {"status": status}
@@ -2276,6 +2288,50 @@ class TestStreamUntilCancelled:
         assert stopped.is_set()
         assert {call.kwargs.get("status") for call in handler.update_state.await_args_list} <= {None, "in_progress"}
         kwargs["proxy_logging_obj"].post_call_failure_hook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_background_stream_whose_request_fails_runs_the_failure_hook(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        failure: Final = ValueError("fixture router failure")
+        handler: Final = _streaming_polling_handler(status="failed")
+        kwargs: Final = _make_background_streaming_kwargs("poll_request_failed", handler)
+        reports: Final = _FailureReports()
+        kwargs["proxy_logging_obj"].post_call_failure_hook = reports
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=failure)
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        assert (reports.exceptions, reports.request_data) == ((failure,), (MockProcessor.return_value.data,))
+
+    @pytest.mark.asyncio
+    async def test_a_background_stream_whose_polling_setup_fails_reports_no_request_failure(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        handler: Final = _streaming_polling_handler(status="failed")
+        state_updates: Final[list[object]] = []
+
+        async def update_state(**fields: object) -> None:
+            state_updates.append(fields)
+            if len(state_updates) == 1:
+                raise ConnectionError("fixture polling cache down")
+
+        handler.update_state.side_effect = update_state
+        kwargs: Final = _make_background_streaming_kwargs("poll_setup_failed", handler)
+        reports: Final = _FailureReports()
+        kwargs["proxy_logging_obj"].post_call_failure_hook = reports
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock()
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        MockProcessor.return_value.base_process_llm_request.assert_not_awaited()
+        assert reports.exceptions == ()
 
     @pytest.mark.asyncio
     async def test_a_cancel_while_the_stream_waits_for_its_first_event_leaves_the_failure_report_to_the_stream(
