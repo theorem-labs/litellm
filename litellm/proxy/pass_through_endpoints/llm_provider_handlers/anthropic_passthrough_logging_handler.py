@@ -847,8 +847,11 @@ class AnthropicPassthroughLoggingHandler:
         placeholder (typically 1-3), so completion tokens and spend are
         undercounted ~20x. Re-tokenize the buffered output text to recover a
         realistic ``output_tokens`` for usage/cost, as a copy of the streamed usage.
-        Completed streams are untouched because their terminal ``message_delta``
-        short-circuits here.
+        The count replaces the placeholder whether it is higher or lower, as the failure
+        path counts the same output. A response that holds no text, such as the usage-only
+        fallback of a stream that ended on an error frame, counts the text, tool input and
+        thinking its events relayed instead. Completed streams are untouched because their
+        terminal ``message_delta`` short-circuits here.
         """
         if not isinstance(response, ModelResponse):
             return None
@@ -857,7 +860,9 @@ class AnthropicPassthroughLoggingHandler:
         usage: Final = getattr(response, "usage", None)
         if not isinstance(usage, Usage):
             return None
-        output_text: Final = get_content_from_model_response(response)
+        output_text: Final = get_content_from_model_response(response) or "".join(
+            map(_relayed_content, AnthropicPassthroughLoggingHandler._stream_events(all_chunks))
+        )
         if not output_text:
             return None
         try:
@@ -866,8 +871,6 @@ class AnthropicPassthroughLoggingHandler:
             verbose_proxy_logger.warning(
                 "Could not re-tokenize interrupted stream output; keeping placeholder completion token count."
             )
-            return None
-        if recovered_output_tokens <= (usage.completion_tokens or 0):
             return None
         # Anthropic costing reads completion_tokens_details.text_tokens, so the
         # stale message_start placeholder there must be corrected too or spend
@@ -1386,6 +1389,9 @@ class AnthropicPassthroughLoggingHandler:
         )
         stop_reason: Final = stop_delta.get("stop_reason")
         stop_fields: Final = refusal_provider_specific_fields(stop_delta)
+        provider_reported: Final = any(
+            map(reports_a_usage_count, map(_event_usage, AnthropicPassthroughLoggingHandler._stream_events(all_chunks)))
+        )
         return ModelResponse(
             model=resolved_model,
             choices=[
@@ -1395,7 +1401,7 @@ class AnthropicPassthroughLoggingHandler:
                     message=Message(role="assistant", content="", provider_specific_fields=dict(stop_fields) or None),
                 )
             ],
-            usage=usage_obj,
+            usage=usage_obj if provider_reported else usage_obj.as_reporting_no_count(),
         )
 
     _build_usage_only_response_from_chunks = build_usage_only_response_from_chunks
