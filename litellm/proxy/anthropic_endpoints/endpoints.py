@@ -61,7 +61,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_routing_metadata,
     should_auto_drop_params_for_agentic_cli,
 )
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.utils import ProxyLogging, log_request_failure_without_proxy_hooks
 from litellm.router import Router
 from litellm.types.utils import TokenCountResponse
 
@@ -246,6 +246,11 @@ async def anthropic_response(
                 user_api_key_dict=user_api_key_dict,
                 original_exception=e,
                 request_data=base_llm_response_processor.data,
+            )
+        else:
+            await log_request_failure_without_proxy_hooks(
+                base_llm_response_processor.data,  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # the processor's untyped request dict
+                e,
             )
         body: Final = AnthropicExceptionMapping.transform_to_anthropic_error(
             status_code=e.status_code,

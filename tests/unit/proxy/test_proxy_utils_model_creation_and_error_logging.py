@@ -6782,12 +6782,14 @@ def _responses_stream(status: str, **fields: object) -> httpx.Response:
     )
 
 
-def _deployment(group: str, deployment_id: str, api_base: str = _PROVIDER) -> dict[str, object]:
+def _deployment(
+    group: str, deployment_id: str, api_base: str = _PROVIDER, model: str = "openai/gpt-4.1"
+) -> dict[str, object]:
     return {
         "model_name": group,
         "model_info": {"id": deployment_id},
         "litellm_params": {
-            "model": "openai/gpt-4.1",
+            "model": model,
             "api_base": api_base,
             "api_key": "fixture-provider-key",
             "max_retries": 0,
@@ -6867,7 +6869,7 @@ class TestOneFailureEventPerProxyRequest:
         deployments: list[dict[str, object]],
         path: str = "/v1/chat/completions",
         extra_callbacks: tuple[CustomLogger, ...] = (),
-        stream: bool = False,
+        extra_body: dict[str, object] | None = None,
         **router_settings: object,
     ) -> SimpleNamespace:
         import respx
@@ -6913,12 +6915,8 @@ class TestOneFailureEventPerProxyRequest:
         master_key: Final = "-".join(("sk", "fixture", "master"))
         monkeypatch.setattr(proxy_server, "master_key", master_key)
         model = deployments[0]["model_name"]
-        body = {
-            "/v1/chat/completions": {
-                "model": model,
-                "messages": [{"role": "user", "content": "hi"}],
-                **({"stream": True} if stream else {}),
-            },
+        path_body = {
+            "/v1/chat/completions": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
             "/v1/responses": {"model": model, "input": "hi", "stream": True},
             "/v1/messages": {
                 "model": model,
@@ -6928,6 +6926,7 @@ class TestOneFailureEventPerProxyRequest:
             },
             "/prompts/test": {"dotprompt_content": f"---\nmodel: {model}\n---\nhi"},
         }[path]
+        body = {**path_body, **(extra_body or {})}
         answers = iter(provider_answers if isinstance(provider_answers, list) else [provider_answers])
         hosts: list[str] = []
 
@@ -7155,7 +7154,9 @@ class TestOneFailureEventPerProxyRequest:
         assert sorted(endings.outcomes) == sorted([Outcome.failure, Outcome.success])
 
     @pytest.mark.asyncio
-    async def test_a_guardrail_reply_streamed_as_a_success_logs_no_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_a_guardrail_reply_streamed_as_a_success_logs_no_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from litellm.exceptions import ModifyResponseException
 
         class ReplyStyleBlock(CustomLogger):
@@ -7171,12 +7172,35 @@ class TestOneFailureEventPerProxyRequest:
             _provider_reply(),
             [_deployment("fixture-group", "dep-1")],
             extra_callbacks=(ReplyStyleBlock(),),
-            stream=True,
+            extra_body={"stream": True},
         )
         await asyncio.wait_for(run.events.success_logged.wait(), timeout=5)
 
         assert (run.reply.status_code, "fixture guardrail reply" in run.reply.text) == (200, True)
         assert (run.events.successes, run.events.failures, len(run.events.failure_hook_errors)) == (1, [], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_request_rejected_before_the_provider_logs_its_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "drop_params", False)
+        invalid_compaction: Final = {"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 1000}}
+
+        run = await self._run(
+            monkeypatch,
+            [],
+            [_deployment("fixture-group", "dep-1", model="gemini/gemini-2.5-flash")],
+            path="/v1/messages",
+            extra_body={"stream": False, "context_management": {"edits": [invalid_compaction]}},
+        )
+
+        assert (run.reply.status_code, run.hosts) == (400, [])
+        assert [("trigger.value" in str(failure[1]), failure[2:]) for failure in run.events.failures] == [
+            (True, (0, 0.0))
+        ]
+        assert (run.events.failure_hook_errors, run.rows) == ([], [])
 
     @pytest.mark.asyncio
     async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch: pytest.MonkeyPatch) -> None:

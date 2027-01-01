@@ -2636,6 +2636,14 @@ def _request_failure_traceback(exception: Exception, traceback_str: str | None) 
     return traceback_str or "".join(traceback.format_exception(exception))
 
 
+async def log_request_failure_without_proxy_hooks(request_data: Mapping[str, object], exception: Exception) -> None:
+    """For a request that ends on an error the proxy failure hooks skip, such as a client error the proxy answers
+    itself. Failure logging waits for the request's end, so without this call the failure is never logged."""
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if isinstance(logging_obj, Logging):
+        _ = await logging_obj.log_request_failure(exception, _request_failure_traceback(exception, None), None)
+
+
 @dataclass(frozen=True)
 class _CallbackCapabilities:
     """Cached per-hook capability flags derived from ``litellm.callbacks``.
