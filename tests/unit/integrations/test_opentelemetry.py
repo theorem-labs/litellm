@@ -9545,3 +9545,28 @@ def test_responses_custom_tool_call_sets_the_flattened_tool_call_attributes() ->
     }
     assert "apply_patch" in flattened.values()
     assert "*** Begin Patch" in flattened.values()
+
+
+def test_responses_compaction_only_reply_names_its_item_in_the_output_messages() -> None:
+    otel: Final = OpenTelemetry()
+    span: Final = MagicMock()
+    reply: Final = {
+        "id": "resp_cmp",
+        "model": "gpt-4o",
+        "status": "completed",
+        "output": [{"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque-state"}],
+    }
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "litellm_params": {"custom_llm_provider": "openai"},
+        "standard_logging_object": {"id": "resp_cmp", "call_type": "responses", "metadata": {}},
+    }
+    otel.set_attributes(span=span, kwargs=kwargs, response_obj=reply)
+
+    attributes: Final = {
+        call.args[0]: call.args[1] for call in span.set_attribute.call_args_list if len(call.args) == 2
+    }
+    output_messages: Final = json.loads(attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES.value])
+    rendered: Final = [json.loads(part["content"]) for part in output_messages[0]["parts"]]
+    assert rendered == [[{"type": "compaction", "id": "cmp_1"}]]
+    assert all("opaque-state" not in str(value) for value in attributes.values())

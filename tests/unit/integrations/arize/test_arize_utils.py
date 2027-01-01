@@ -1866,3 +1866,21 @@ def test_arize_responses_message_shows_only_its_output_text_parts() -> None:
     _set_structured_outputs(span, {"output": output}, MessageAttributes, SpanAttributes)
 
     assert _collect_calls(span)[SpanAttributes.OUTPUT_VALUE] == "visible"
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["typed", "dict"])
+def test_arize_compaction_only_reply_names_its_item_without_its_state(as_dict: bool) -> None:
+    from unittest.mock import MagicMock
+
+    from openai.types.responses import ResponseCompactionItem
+
+    from litellm.integrations.arize._utils import _set_structured_outputs
+
+    compaction: Final = ResponseCompactionItem(id="cmp_1", type="compaction", encrypted_content="opaque-state")
+    span: Final = MagicMock()
+    output: Final = [compaction.model_dump() if as_dict else compaction]
+    _set_structured_outputs(span, {"output": output}, MessageAttributes, SpanAttributes)
+
+    output_value: Final = _collect_calls(span)[SpanAttributes.OUTPUT_VALUE]
+    assert json.loads(output_value) == [{"type": "compaction", "id": "cmp_1"}]
+    assert "opaque-state" not in output_value

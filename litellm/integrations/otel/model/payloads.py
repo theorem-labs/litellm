@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -928,14 +928,17 @@ def _item_stub(item: Mapping[str, object]) -> Mapping[str, str]:
     return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := item.get(name), str)}
 
 
+def responses_item_stubs(items: Iterable[object]) -> str | None:
+    """The type and id of each Responses output item other than reasoning, as JSON, for a reply with no text or tool
+    call to log, such as a lone compaction item. Never holds an item's content."""
+    named: Final = (item for item in _message_dicts(list(items)) if item.get("type") not in _UNSTUBBED_ITEM_TYPES)
+    stubs: Final = tuple(stub for item in named if (stub := _item_stub(item)))
+    return json.dumps(stubs) if stubs else None
+
+
 def _responses_item_stub_choices(response: Mapping[str, object]) -> tuple[_Choice, ...]:
-    """A Responses output with no text or tool call, such as a lone compaction item, names its items other than
-    reasoning and never logs their content."""
-    items: Final = tuple(
-        item for item in _dicts(response.get("output")) if item.get("type") not in _UNSTUBBED_ITEM_TYPES
-    )
-    stubs: Final = tuple(stub for item in items if (stub := _item_stub(item)))
-    return (_text_choice(json.dumps(stubs)),) if stubs else ()
+    stubs: Final = responses_item_stubs(as_object_list(response.get("output")) or ())
+    return () if stubs is None else (_text_choice(stubs),)
 
 
 def responses_output_choices(response: object) -> tuple[Mapping[str, object], ...]:

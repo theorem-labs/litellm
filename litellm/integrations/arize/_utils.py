@@ -11,6 +11,7 @@ from litellm.integrations.opentelemetry_utils.base_otel_llm_obs_attributes impor
     BaseLLMObsOTELAttributes,
     safe_set_attribute,
 )
+from litellm.integrations.otel.model.payloads import responses_item_stubs
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     has_attributes,
@@ -281,8 +282,13 @@ def _set_structured_outputs(
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_ROLE}", "assistant")
             _emit_message_tool_calls(span, prefix, {"tool_calls": [tool_call]})
     tool_calls: Final = [call for call in map(_responses_tool_call, output_items) if call is not None]
-    if tool_calls and all(stream_item_field(item, "type") != "message" for item in output_items):
-        safe_set_attribute(span, span_attrs.OUTPUT_VALUE, _summarize_tool_calls_for_output(tool_calls))
+    if any(stream_item_field(item, "type") == "message" for item in output_items):
+        return
+    output_value: Final = (
+        _summarize_tool_calls_for_output(tool_calls) if tool_calls else responses_item_stubs(output_items)
+    )
+    if output_value is not None:
+        safe_set_attribute(span, span_attrs.OUTPUT_VALUE, output_value)
 
 
 def _part_texts(parts: Sequence[object]) -> Iterator[str]:

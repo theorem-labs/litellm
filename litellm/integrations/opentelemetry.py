@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
     get_served_service_tier,
 )
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params, tool_calls_with_server_tool_calls
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.integrations.otel_span_attributes import SpanAttributes
 from litellm.types.services import ServiceLoggerPayload
@@ -3109,7 +3110,14 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     # type="message" contains a "content" list of
                     # OutputText objects (type="output_text").
                     output_items: Final = response_view.get("output")
-                    output_messages: Final = self._transform_responses_api_output_to_otel(iter_items(output_items))
+                    names_its_items: Final = all(
+                        stream_item_field(item, "type") != "message" for item in iter_items(output_items)
+                    )
+                    output_messages: Final = self._transform_responses_api_output_to_otel(iter_items(output_items)) or (
+                        self._transform_choices_to_otel_semantic_conventions(responses_output_choices(response_obj))
+                        if names_its_items
+                        else []
+                    )
                     if output_messages:
                         self.safe_set_attribute(
                             span=span,
