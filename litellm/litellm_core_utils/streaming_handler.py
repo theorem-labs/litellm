@@ -2284,8 +2284,8 @@ class CustomStreamWrapper:
                 partial_response.model = self.model
             backfill_missing_cache_usage_fields(usage)
             self.logging_obj.model_call_details["combined_usage_object"] = usage
-            self.logging_obj.model_call_details["response_cost"] = (
-                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+            self.logging_obj.model_call_details["response_cost"] = self.logging_obj.response_cost_calculator(
+                result=partial_response
             )
         except Exception as recover_error:
             verbose_logger.debug(

@@ -38,6 +38,7 @@ from litellm.constants import (
 from litellm.cost_calculator import ocr_batch_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+from litellm.litellm_core_utils.litellm_logging import failed_attempts_spend
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     StandardLoggingPayloadSetup,
@@ -11803,3 +11804,23 @@ def test_standard_logging_payload_reports_the_deployment_entry_the_request_was_b
         )
     finally:
         litellm.model_cost.pop(deployment_id, None)
+
+
+def test_an_earlier_attempt_whose_partial_stream_could_not_be_priced_is_carried_unpriced_not_free():
+    logging_obj: Final = LitellmLogging(
+        model="model-without-a-price",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="carried-unpriced",
+        function_id="1245",
+    )
+    logging_obj.record_partial_usage_for_failure(Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31), None)
+
+    logging_obj.carry_failed_attempt_spend()
+
+    carried: Final = failed_attempts_spend(logging_obj.model_call_details)
+    assert [attempt.usage for attempt in carried] == [Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)]
+    assert [attempt.response_cost for attempt in carried] == [None]
+
