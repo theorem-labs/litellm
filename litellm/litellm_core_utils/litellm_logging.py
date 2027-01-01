@@ -1558,6 +1558,12 @@ def _hears_each_failed_attempt(callback: _FailureCallback, exception: BaseExcept
     return isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
 
 
+def _with_attribution(payload: object, attribution: Mapping[str, object]) -> object:
+    if not attribution or not isinstance(payload, dict):
+        return payload
+    return {**cast("Mapping[str, object]", payload), **attribution}  # cast-ok: the failure payload dict
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         promptLayerLogger, \
@@ -4709,11 +4715,16 @@ class Logging(LiteLLMLoggingBaseClass):
             )
 
     async def log_request_failure(
-        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float] | None
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        billed: tuple[Usage, float] | None,
+        attribution: Mapping[str, object] = MappingProxyType({}),
     ) -> object:
         """The request's one failure event: the exception the request failed with, and the usage and cost its
-        spend row bills, rebuilt over whatever the first failed attempt logged. Returns the payload the event
-        carried, or None when each failure was already logged as it happened."""
+        spend row bills, rebuilt over whatever the first failed attempt logged. attribution names the deployment
+        whose error the request returns when the router's last attempt went to another one. Returns the payload
+        the event carried, or None when each failure was already logged as it happened."""
         if self.failure_logging != "deferred_to_request_end":
             return None
         self.failure_logging = "request_end"
@@ -4722,8 +4733,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details.pop("standard_logging_object", None)
         self.model_call_details["has_logged_async_failure"] = False
         self.model_call_details["has_logged_sync_failure"] = False
+        _ = self._failure_handler_helper_fn(exception, traceback_exception)
+        payload: Final = _with_attribution(self.model_call_details.get("standard_logging_object"), attribution)
+        self.model_call_details["standard_logging_object"] = payload
         await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
-        return self.model_call_details.get("standard_logging_object")
+        return payload
 
     async def dispatch_failure_handlers(
         self,

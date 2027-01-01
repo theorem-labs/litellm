@@ -6814,7 +6814,7 @@ class TestOneFailureEventPerProxyRequest:
     class _Capture(CustomLogger):
         def __init__(self) -> None:
             super().__init__()
-            self.failures: list[tuple[object, object, object, object]] = []
+            self.failures: list[tuple[object, object, object, object, object, object]] = []
             self.successes = 0
             self.success_logged = asyncio.Event()
             self.model_group_failure_reports = 0
@@ -6847,7 +6847,14 @@ class TestOneFailureEventPerProxyRequest:
             payload: Final = _logged_fields(kwargs["standard_logging_object"])
             error: Final = _logged_fields(payload["error_information"])
             self.failures.append(
-                (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
+                (
+                    error["error_class"],
+                    error["error_message"],
+                    payload["total_tokens"],
+                    payload["response_cost"],
+                    payload["model_id"],
+                    payload["api_base"],
+                )
             )
 
     class _AttemptCapture(CustomLogger):
@@ -6880,7 +6887,7 @@ class TestOneFailureEventPerProxyRequest:
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
         from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
-        rows: list[tuple[object, object, object, object]] = []
+        rows: list[tuple[object, object, object, object, object, object]] = []
 
         async def write_row(**values: object) -> None:
             row = get_logging_payload(
@@ -6891,7 +6898,16 @@ class TestOneFailureEventPerProxyRequest:
             )
             metadata = row["metadata"]
             error = (json.loads(metadata) if isinstance(metadata, str) else metadata)["error_information"]
-            rows.append((error["error_class"], error["error_message"], row["total_tokens"], values["response_cost"]))
+            rows.append(
+                (
+                    error["error_class"],
+                    error["error_message"],
+                    row["total_tokens"],
+                    values["response_cost"],
+                    row["model_id"],
+                    row["api_base"],
+                )
+            )
 
         capture = self._Capture()
         attempts = self._AttemptCapture()
@@ -7197,10 +7213,39 @@ class TestOneFailureEventPerProxyRequest:
         )
 
         assert (run.reply.status_code, run.hosts) == (400, [])
-        assert [("trigger.value" in str(failure[1]), failure[2:]) for failure in run.events.failures] == [
+        assert [("trigger.value" in str(failure[1]), failure[2:4]) for failure in run.events.failures] == [
             (True, (0, 0.0))
         ]
         assert (run.events.failure_hook_errors, run.rows) == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_billed_fallback_failure_event_names_the_deployment_and_cost_its_row_records(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        requested: Final = _deployment("fixture-a", "dep-a", "https://a.provider.test/v1")
+        fallback: Final = _deployment("fixture-b", "dep-b", "https://b.provider.test/v1")
+        run = await self._run(
+            monkeypatch,
+            [httpx.ReadTimeout("fixture-a timed out"), httpx.ReadTimeout("fixture-b timed out")],
+            [
+                requested,
+                {
+                    **fallback,
+                    "litellm_params": {**_logged_fields(fallback["litellm_params"]), "input_cost_per_token": 9e-06},
+                },
+            ],
+            fallbacks=[{"fixture-a": ["fixture-b"]}],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        request_row, attempt_row = run.rows
+        assert run.hosts == ["a.provider.test", "b.provider.test"]
+        assert (request_row[4:], attempt_row[4:]) == (
+            ("dep-a", "https://a.provider.test/v1"),
+            ("dep-b", "https://b.provider.test/v1"),
+        )
+        assert run.events.failures == [request_row]
 
     @pytest.mark.asyncio
     async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch: pytest.MonkeyPatch) -> None:

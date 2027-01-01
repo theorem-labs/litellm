@@ -2507,25 +2507,29 @@ def _proxy_only_error_log_fields(
     )
 
 
+def _answered_deployment_fields(answered_id: str) -> Mapping[str, object] | None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = None if llm_router is None else llm_router.registry().deployment(answered_id)
+    if deployment is None:
+        return None
+    return MappingProxyType({**deployment_attribution(deployment), "model_id": answered_id})
+
+
 def _attribution_to_the_deployment_that_answered(
     request_data: Mapping[str, object], standard_logging_object: object, answered_id: str | None
 ) -> Mapping[str, object]:
     logged: Final = _as_str_mapping(standard_logging_object)
     if answered_id is None or not logged or answered_id == logged.get("model_id"):
         return _EMPTY_LIFT
-    from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
-    from litellm.proxy.proxy_server import llm_router
-
-    if llm_router is None:
+    attribution: Final = _answered_deployment_fields(answered_id)
+    if attribution is None:
         return _EMPTY_LIFT
-    deployment: Final = llm_router.registry().deployment(answered_id)
-    if deployment is None:
-        return _EMPTY_LIFT
-    attribution: Final = deployment_attribution(deployment)
     metadata: Final = _as_str_mapping(request_data.get("metadata"))
     return MappingProxyType(
         {
-            "standard_logging_object": {**logged, **attribution, "model_id": answered_id},
+            "standard_logging_object": {**logged, **attribution},
             "metadata": {
                 **metadata,
                 "model_group": attribution["model_group"],
@@ -2533,6 +2537,16 @@ def _attribution_to_the_deployment_that_answered(
             },
         }
     )
+
+
+def _request_failure_attribution(logging_obj: Logging) -> Mapping[str, object]:
+    """The deployment whose error the request returns, the one its spend row names, when the router's last attempt
+    went to another deployment."""
+    routed_id: Final = logging_obj.get_router_model_id()
+    answered_id: Final = _final_attempt_identity(_as_str_mapping(logging_obj.litellm_params), routed_id)[0]
+    if answered_id is None or answered_id == routed_id:
+        return _EMPTY_LIFT
+    return _answered_deployment_fields(answered_id) or _EMPTY_LIFT
 
 
 def _failure_fields_to_lift(
@@ -5611,6 +5625,7 @@ class ProxyLogging:
                 original_exception,
                 _request_failure_traceback(original_exception, traceback_str),
                 _billed_usage(lifted),
+                _request_failure_attribution(logging_obj),
             )
             if isinstance(logging_obj, Logging) and not reply_logs_success
             else None
