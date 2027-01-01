@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     StandardLoggingPayloadSetup,
+    failed_attempts_spend,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
     get_standard_logging_object_payload,
@@ -12008,3 +12009,25 @@ def test_the_failure_payload_for_a_row_that_bills_no_recorded_usage_describes_th
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (
         (0, 0, 0.0) if estimate is None else (estimate.prompt_tokens, 0, 0.0)
     )
+
+
+@pytest.mark.parametrize("recorded_cost", [0.0042, 0.0, None], ids=["priced", "free", "unpriced"])
+def test_an_earlier_attempt_is_carried_at_its_recorded_cost_priced_free_or_unpriced(recorded_cost: float | None):
+    logging_obj: Final = LitellmLogging(
+        model="model-without-a-price",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="carried-unpriced",
+        function_id="1245",
+    )
+    logging_obj.record_partial_usage_for_failure(
+        Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31), recorded_cost
+    )
+
+    logging_obj.carry_failed_attempt_spend()
+
+    carried: Final = failed_attempts_spend(logging_obj.model_call_details)
+    assert [attempt.usage for attempt in carried] == [Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31)]
+    assert [attempt.response_cost for attempt in carried] == [recorded_cost]
