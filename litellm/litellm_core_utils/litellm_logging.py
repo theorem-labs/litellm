@@ -1565,17 +1565,25 @@ class _AttemptFailureHearing:
         self.callbacks = (*self.callbacks, *callbacks)
 
 
+def _logs_failed_attempt(callback: CustomLogger, exception: BaseException) -> bool:
+    try:
+        return callback.logs_failed_attempt(exception)
+    except Exception:  # noqa: BLE001  # Third-party callbacks must not fail the request
+        verbose_logger.exception("LiteLLM.LoggingError: failed attempt predicate of callback %s", callback)
+        return False
+
+
 def _hears_each_failed_attempt(callback: _FailureCallback, exception: BaseException) -> bool:
     if isinstance(callback, CustomLoggerV2):
         return True
-    return isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
+    return isinstance(callback, CustomLogger) and _logs_failed_attempt(callback, exception)
 
 
 def _bills_the_failed_attempt(callbacks: Sequence[_FailureCallback], exception: BaseException) -> bool:
     return any(
         isinstance(callback, CustomLogger)
         and not callback.logs_every_failed_attempt
-        and callback.logs_failed_attempt(exception)
+        and _logs_failed_attempt(callback, exception)
         for callback in callbacks
     )
 
@@ -4350,7 +4358,7 @@ class Logging(LiteLLMLoggingBaseClass):
         callbacks: Final = tuple(
             callback
             for callback in self._async_failure_callbacks()
-            if isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
+            if isinstance(callback, CustomLogger) and _logs_failed_attempt(callback, exception)
         )
         if not callbacks:
             return

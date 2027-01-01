@@ -6882,6 +6882,19 @@ class TestOneFailureEventPerProxyRequest:
             if error_class == "ReadError":
                 self.read_error_heard.set()
 
+    class _BrokenAttemptPredicate(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures = 0
+
+        def logs_failed_attempt(self, exception: BaseException) -> bool:
+            raise RuntimeError("fixture predicate crashed")
+
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.failures += 1
+
     class _AttemptCapture(CustomLogger):
         logs_every_failed_attempt = True
 
@@ -7118,6 +7131,23 @@ class TestOneFailureEventPerProxyRequest:
         )
 
         assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_logger_whose_failed_attempt_check_raises_still_hears_the_request_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broken: Final = self._BrokenAttemptPredicate()
+        run: Final = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(400, "provider rejected the request")],
+            _deployments_on_their_own_hosts(2),
+            extra_callbacks=(broken,),
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert (run.reply.status_code, len(run.events.failures), broken.failures) == (400, 1, 1)
+        assert "provider rejected the request" in run.reply.text
 
     @pytest.mark.asyncio
     async def test_a_stream_cut_before_its_first_chunk_reaches_a_logger_of_failed_attempts_once(
