@@ -854,6 +854,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._closing_replaced_stream_attempt: bool = False
         self._router_settles_stream_failures: bool = False
         self._parked_stream_failure: ParkedStreamFailure | None = None
+        self._stream_failure_claimed: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self._stream_generation: int = 0
         self._success_log_generation: int = 0
@@ -2581,6 +2582,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["has_logged_async_failure"] = False
         self.model_call_details["has_logged_sync_failure"] = False
         await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
+
+    def claim_stream_failure_report(self) -> bool:
+        if self._stream_failure_claimed:
+            return False
+        self._stream_failure_claimed = True
+        return True
 
     def forward_stream_failure(self, exception: Exception) -> None:
         self._forwarded_stream_failure = exception
