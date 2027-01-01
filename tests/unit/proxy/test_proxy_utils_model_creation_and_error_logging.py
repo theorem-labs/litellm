@@ -4,11 +4,13 @@ import json
 import smtplib
 import traceback
 from collections.abc import Mapping, Sequence
-from typing import Final
+from types import SimpleNamespace
+from typing import Final, TypeAlias
 
 import httpx
 import pytest
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from litellm.caching.caching import DualCache
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
@@ -6795,10 +6797,15 @@ def _deployment(group: str, deployment_id: str, api_base: str = _PROVIDER) -> di
     }
 
 
+_ProviderAnswer: TypeAlias = httpx.Response | Exception
+
+
+def _logged_fields(value: object) -> dict[str, object]:
+    return TypeAdapter(dict[str, object]).validate_python(value or {})
+
+
 def _deployments_on_their_own_hosts(count: int) -> list[dict[str, object]]:
-    return [
-        _deployment("fixture-group", f"dep-{n}", f"https://host{n}.provider.test/v1") for n in range(1, count + 1)
-    ]
+    return [_deployment("fixture-group", f"dep-{n}", f"https://host{n}.provider.test/v1") for n in range(1, count + 1)]
 
 
 class TestOneFailureEventPerProxyRequest:
@@ -6811,22 +6818,32 @@ class TestOneFailureEventPerProxyRequest:
             self.model_group_failure_reports = 0
             self.failure_hook_errors: list[object] = []
 
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
             self.successes += 1
             self.success_logged.set()
 
         async def async_post_call_failure_hook(
-            self, request_data, original_exception, user_api_key_dict, traceback_str=None
-        ):
-            payload = request_data.get("standard_logging_object") or {}
-            self.failure_hook_errors.append(payload.get("error_information", {}).get("error_message"))
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            payload: Final = _logged_fields(request_data.get("standard_logging_object"))
+            self.failure_hook_errors.append(_logged_fields(payload.get("error_information")).get("error_message"))
 
-        async def log_model_group_rate_limit_error(self, exception, original_model_group, kwargs):
+        async def log_model_group_rate_limit_error(
+            self, exception: Exception, original_model_group: str | None, kwargs: dict[str, object]
+        ) -> None:
             self.model_group_failure_reports += 1
 
-        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-            payload = kwargs["standard_logging_object"]
-            error = payload["error_information"]
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = _logged_fields(kwargs["standard_logging_object"])
+            error: Final = _logged_fields(payload["error_information"])
             self.failures.append(
                 (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
             )
@@ -6838,13 +6855,20 @@ class TestOneFailureEventPerProxyRequest:
             super().__init__()
             self.failed_attempts = 0
 
-        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
             self.failed_attempts += 1
 
     async def _run(
-        self, monkeypatch, provider_answers, deployments, path="/v1/chat/completions", v2_loggers=(), **router_settings
-    ):
-        from types import SimpleNamespace
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider_answers: _ProviderAnswer | list[_ProviderAnswer],
+        deployments: list[dict[str, object]],
+        path: str = "/v1/chat/completions",
+        v2_loggers: tuple[CustomLogger, ...] = (),
+        **router_settings: object,
+    ) -> SimpleNamespace:
 
         import respx
 
@@ -6856,9 +6880,12 @@ class TestOneFailureEventPerProxyRequest:
 
         rows: list[tuple[object, object, object, object]] = []
 
-        async def write_row(**values):
+        async def write_row(**values: object) -> None:
             row = get_logging_payload(
-                values["kwargs"], values["completion_response"], values["start_time"], values["end_time"]
+                _logged_fields(values["kwargs"]),
+                values["completion_response"],
+                values["start_time"],
+                values["end_time"],
             )
             metadata = row["metadata"]
             error = (json.loads(metadata) if isinstance(metadata, str) else metadata)["error_information"]
@@ -6883,7 +6910,8 @@ class TestOneFailureEventPerProxyRequest:
         )
         router = litellm.Router(model_list=deployments, **router_settings)
         monkeypatch.setattr(proxy_server, "llm_router", router)
-        monkeypatch.setattr(proxy_server, "master_key", "sk-fixture-master")
+        master_key: Final = "-".join(("sk", "fixture", "master"))
+        monkeypatch.setattr(proxy_server, "master_key", master_key)
         model = deployments[0]["model_name"]
         body = {
             "/v1/chat/completions": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
@@ -6911,12 +6939,14 @@ class TestOneFailureEventPerProxyRequest:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://proxy.test"
             ) as client:
-                reply = await client.post(path, json=body, headers={"Authorization": "Bearer sk-fixture-master"})
+                reply = await client.post(path, json=body, headers={"Authorization": f"Bearer {master_key}"})
             await GLOBAL_LOGGING_WORKER.flush()
         return SimpleNamespace(reply=reply, events=capture, attempts=attempts, rows=rows, router=router, hosts=hosts)
 
     @pytest.mark.asyncio
-    async def test_a_retried_request_logs_one_failure_with_the_error_its_row_records(self, monkeypatch):
+    async def test_a_retried_request_logs_one_failure_with_the_error_its_row_records(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         run = await self._run(
             monkeypatch,
             [_provider_error(500, "first error"), _provider_error(400, "final error")],
@@ -6931,7 +6961,9 @@ class TestOneFailureEventPerProxyRequest:
         assert run.events.failure_hook_errors == [row[1] for row in run.rows]
 
     @pytest.mark.asyncio
-    async def test_a_fallback_failure_event_carries_the_fallback_text_its_row_records(self, monkeypatch):
+    async def test_a_fallback_failure_event_carries_the_fallback_text_its_row_records(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         run = await self._run(
             monkeypatch,
             [_provider_error(500, "first error"), _provider_error(400, "final error")],
@@ -6947,7 +6979,7 @@ class TestOneFailureEventPerProxyRequest:
         assert run.events.failure_hook_errors == [row[1]]
 
     @pytest.mark.asyncio
-    async def test_a_request_that_succeeds_on_retry_logs_no_failure(self, monkeypatch):
+    async def test_a_request_that_succeeds_on_retry_logs_no_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run = await self._run(
             monkeypatch,
             [_provider_error(500, "first error"), _provider_reply()],
@@ -6960,7 +6992,7 @@ class TestOneFailureEventPerProxyRequest:
         assert (run.reply.status_code, run.events.failures, run.events.successes) == (200, [], 1)
 
     @pytest.mark.asyncio
-    async def test_a_failed_attempt_still_cools_down_its_deployment(self, monkeypatch):
+    async def test_a_failed_attempt_still_cools_down_its_deployment(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments
 
         run = await self._run(
@@ -6978,7 +7010,9 @@ class TestOneFailureEventPerProxyRequest:
         ]
 
     @pytest.mark.asyncio
-    async def test_a_billed_timeout_logs_the_usage_and_cost_its_row_bills(self, monkeypatch):
+    async def test_a_billed_timeout_logs_the_usage_and_cost_its_row_bills(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         run = await self._run(
             monkeypatch,
             httpx.ReadTimeout("provider read timed out"),
@@ -6993,7 +7027,7 @@ class TestOneFailureEventPerProxyRequest:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
-    async def test_a_stream_that_fails_logs_one_failure_event(self, monkeypatch, path):
+    async def test_a_stream_that_fails_logs_one_failure_event(self, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
         run = await self._run(
             monkeypatch,
             _responses_stream("failed", error={"code": "server_error", "message": "stream failed"}),
@@ -7006,7 +7040,7 @@ class TestOneFailureEventPerProxyRequest:
         assert len(run.events.failures) == 1
 
     @pytest.mark.asyncio
-    async def test_a_stream_a_retry_opens_logs_its_own_failure(self, monkeypatch):
+    async def test_a_stream_a_retry_opens_logs_its_own_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run = await self._run(
             monkeypatch,
             [
@@ -7024,7 +7058,9 @@ class TestOneFailureEventPerProxyRequest:
         assert run.attempts.failed_attempts == 2
 
     @pytest.mark.asyncio
-    async def test_a_stream_a_retry_opens_that_completes_logs_only_its_success(self, monkeypatch):
+    async def test_a_stream_a_retry_opens_that_completes_logs_only_its_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         run = await self._run(
             monkeypatch,
             [
@@ -7040,7 +7076,9 @@ class TestOneFailureEventPerProxyRequest:
         assert (run.events.failures, run.events.successes) == ([], 1)
 
     @pytest.mark.asyncio
-    async def test_a_logger_of_failed_attempts_hears_each_attempt_of_a_request_that_succeeds(self, monkeypatch):
+    async def test_a_logger_of_failed_attempts_hears_each_attempt_of_a_request_that_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         run = await self._run(
             monkeypatch,
             [_provider_error(500, "first error"), _provider_error(500, "second error"), _provider_reply()],
@@ -7053,7 +7091,9 @@ class TestOneFailureEventPerProxyRequest:
         assert (run.attempts.failed_attempts, run.events.failures) == (2, [])
 
     @pytest.mark.asyncio
-    async def test_a_logger_of_failed_attempts_hears_each_attempt_of_a_request_that_fails(self, monkeypatch):
+    async def test_a_logger_of_failed_attempts_hears_each_attempt_of_a_request_that_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         run = await self._run(
             monkeypatch,
             [_provider_error(500, "first error"), _provider_error(500, "final error")],
@@ -7066,7 +7106,7 @@ class TestOneFailureEventPerProxyRequest:
         assert (run.attempts.failed_attempts, run.events.failures) == (2, [row])
 
     @pytest.mark.asyncio
-    async def test_a_prompt_test_whose_call_fails_logs_one_failure_event(self, monkeypatch):
+    async def test_a_prompt_test_whose_call_fails_logs_one_failure_event(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run = await self._run(
             monkeypatch,
             _provider_error(400, "final error"),
@@ -7078,9 +7118,12 @@ class TestOneFailureEventPerProxyRequest:
         assert len(run.events.failures) == 1
 
     @pytest.mark.asyncio
-    async def test_a_v2_logger_hears_the_failed_attempt_of_a_request_that_succeeds(self, monkeypatch):
+    async def test_a_v2_logger_hears_the_failed_attempt_of_a_request_that_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Hook, on
         from litellm.integrations.custom_logger_v2 import Field as F
+        from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
         from litellm.types.integrations.custom_logger_v2 import Outcome
 
         class AttemptEndings(CustomLoggerV2):
@@ -7089,7 +7132,7 @@ class TestOneFailureEventPerProxyRequest:
                 self.success_heard = asyncio.Event()
 
             @on(Hook.attempt_ended, reads={F.outcome}, awaited=True)
-            async def ended(self, view, ctx: CallContext[None]) -> None:
+            async def ended(self, view: DeclaredView, ctx: CallContext[None]) -> None:
                 self.outcomes.append(view.outcome)
                 if view.outcome == Outcome.success:
                     self.success_heard.set()
@@ -7108,7 +7151,7 @@ class TestOneFailureEventPerProxyRequest:
         assert sorted(endings.outcomes) == sorted([Outcome.failure, Outcome.success])
 
     @pytest.mark.asyncio
-    async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch):
+    async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run = await self._run(
             monkeypatch,
             _provider_error(500, "only error"),
