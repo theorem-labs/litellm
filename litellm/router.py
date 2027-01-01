@@ -666,6 +666,30 @@ def _anthropic_stream_raised_error_status(error: Exception) -> int | None:
     return response_status if isinstance(response_status, int) else None
 
 
+def _request_logging(kwargs: Mapping[str, object]) -> LiteLLMLogging | None:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
+
+
+def _forward_error_frame_failure(
+    logging_obj: LiteLLMLogging | None, error_event: tuple[str, str, int], model_group: str
+) -> None:
+    if logging_obj is None:
+        return
+    error_type, message, status_code = error_event
+    logging_obj.forward_stream_failure(anthropic_error_frame_exception(error_type, message, status_code, model_group))
+
+
+async def _log_unclaimed_forwarded_failure(logging_obj: LiteLLMLogging | None) -> None:
+    failure: Final = None if logging_obj is None else logging_obj.take_forwarded_stream_failure()
+    if logging_obj is None or failure is None:
+        return
+    try:
+        await logging_obj.log_forwarded_stream_failure(failure)
+    except Exception:  # noqa: BLE001  # the client already has the error frame; a failed log must not end its stream
+        verbose_router_logger.exception("Could not log the failure an anthropic_messages stream forwarded")
+
+
 def _anthropic_stream_fallback_error_for_raised(
     error: Exception, model: str, has_generated_content: bool
 ) -> "MidStreamFallbackError | None":
@@ -5821,11 +5845,14 @@ class Router:
             # upstream can't grow the buffer forever. With no fallback able
             # to take over there is nothing to buffer for, so every frame,
             # including pings and provider error frames, is forwarded live.
+            request_logging: Final = _request_logging(initial_kwargs)
             model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
             has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
                 self._anthropic_messages_stream_can_retry(initial_kwargs)
                 or self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
             )
+            if request_logging is not None:
+                request_logging.defer_failure_logging_to_request_end()
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
             try:
                 async for chunk in source_iterator:
@@ -5872,6 +5899,8 @@ class Router:
                             original_exception=recoverable_frame_error,
                             is_pre_first_chunk=True,
                         )
+                    if error_event is not None:
+                        _forward_error_frame_failure(request_logging, error_event, model)
                     for buffered_chunk in buffered_lifecycle_chunks:
                         yield buffered_chunk
                     buffered_lifecycle_chunks = ()
@@ -5879,6 +5908,8 @@ class Router:
                 for buffered_chunk in buffered_lifecycle_chunks:
                     yield buffered_chunk
             except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
+                if request_logging is not None:
+                    request_logging.take_forwarded_stream_failure()
                 async for item in self._aanthropic_messages_recover_stream_error(
                     stream_error,
                     has_generated_content,
@@ -5891,6 +5922,8 @@ class Router:
             finally:
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await aclose_if_supported(source_iterator)
+                with anyio.CancelScope(shield=True):
+                    await _log_unclaimed_forwarded_failure(request_logging)
 
         # Referenced by stream_with_fallbacks via closure - assigned here, before
         # the generator body ever runs, so the reference resolves fine despite

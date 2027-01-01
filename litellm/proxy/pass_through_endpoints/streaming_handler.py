@@ -142,6 +142,47 @@ class PassThroughStreamingHandler:
             verbose_proxy_logger.error("Error scheduling stream failure logging: %s", e)
 
     @staticmethod
+    async def log_forwarded_stream_failure(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        request_body: dict[str, object],  # mutable-ok: _record_partial_usage_for_failure takes the body as a dict
+        raw_bytes: Sequence[bytes],
+        exception: Exception,
+        stream_context: PassThroughStreamContext,
+    ) -> None:
+        await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
+            litellm_logging_obj=litellm_logging_obj,
+            endpoint_type=endpoint_type,
+            request_body=request_body,
+            raw_bytes=raw_bytes,
+            stream_context=stream_context,
+        )
+        await litellm_logging_obj.log_forwarded_stream_failure(exception)
+
+    @staticmethod
+    def _enqueue_end_of_stream_logging(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        stream: int | None,
+        forwarded_failure: Exception | None,
+        build_failure_logging: Callable[[Exception], Coroutine[None, None, None]],
+        build_success_logging: Callable[[], Coroutine[None, None, None]],
+    ) -> None:
+        end_of_stream_logging: Final = (
+            build_failure_logging(forwarded_failure)
+            if isinstance(forwarded_failure, Exception)
+            else build_success_logging()
+        )
+        try:
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=end_of_stream_logging)
+        except Exception as e:
+            litellm_logging_obj.clear_stream_body(stream)
+            verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
+            return
+        litellm_logging_obj.mark_stream_success_log_scheduled(stream)
+        if not isinstance(forwarded_failure, Exception):
+            bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
+
+    @staticmethod
     def _record_partial_usage_for_failure(
         litellm_logging_obj: LiteLLMLoggingObj,
         endpoint_type: EndpointType,
@@ -256,6 +297,20 @@ class PassThroughStreamingHandler:
                 end_time=datetime.now(),
             )
 
+        def _build_forwarded_failure_logging(exception: Exception) -> Coroutine[None, None, None]:
+            return PassThroughStreamingHandler.log_forwarded_stream_failure(
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                request_body=resolved_request_body,
+                raw_bytes=raw_bytes,
+                exception=exception,
+                stream_context=PassThroughStreamContext(
+                    passthrough_success_handler_obj=passthrough_success_handler_obj,
+                    url_route=url_route,
+                    start_time=start_time,
+                ),
+            )
+
         logging_scheduled = False
         relayed_to_client = False  # rebind-ok: a failure bills by whether any byte reached the client
         model_name: Final = PassThroughStreamingHandler._extract_model_for_cost_injection(
@@ -330,6 +385,7 @@ class PassThroughStreamingHandler:
             # upstream exceptions log a failure instead (LIT-3798).
             if (
                 getattr(litellm_logging_obj, "_on_deferred_stream_complete", None) is not None
+                and not isinstance(getattr(litellm_logging_obj, "_forwarded_stream_failure", None), Exception)
                 and raw_bytes
                 and response.status_code < 400
             ):
@@ -367,14 +423,13 @@ class PassThroughStreamingHandler:
             superseded: Final = stream is not None and litellm_logging_obj.stream_success_log_superseded(stream)
             if not logging_scheduled and raw_bytes and response.status_code < 400 and not superseded:
                 logging_scheduled = True
-                try:
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=_build_logging_coroutine())
-                except Exception as e:
-                    litellm_logging_obj.clear_stream_body(stream)
-                    verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
-                else:
-                    litellm_logging_obj.mark_stream_success_log_scheduled(stream)
-                    bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
+                PassThroughStreamingHandler._enqueue_end_of_stream_logging(
+                    litellm_logging_obj=litellm_logging_obj,
+                    stream=stream,
+                    forwarded_failure=litellm_logging_obj.take_forwarded_stream_failure(),
+                    build_failure_logging=_build_forwarded_failure_logging,
+                    build_success_logging=_build_logging_coroutine,
+                )
 
     @staticmethod
     async def route_streaming_logging_to_handler(
