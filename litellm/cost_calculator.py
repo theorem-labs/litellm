@@ -2600,15 +2600,13 @@ def ocr_batch_cost(
         if deployment_annotation_rate is not None
         else _first_price(published, *_OCR_BATCH_ANNOTATION_RATE_KEYS)
     )
-    if page_rate is None and pages_processed > 0:
-        verbose_logger.warning(
-            "OCR batch cost: model=%s custom_llm_provider=%s reported pages_processed=%s but no "
-            "ocr_cost_per_page is configured; returning 0.0 cost for those pages.",
-            _single_log_line(model),
-            _single_log_line(custom_llm_provider),
-            pages_processed,
-        )
     effective_annotation_rate: Final = annotation_rate if annotation_rate is not None else page_rate
+    if (page_rate is None and pages_processed > 0) or (effective_annotation_rate is None and annotation_pages > 0):
+        raise ValueError(
+            f"OCR batch cost: model={_single_log_line(model)} custom_llm_provider={_single_log_line(custom_llm_provider)} "
+            f"reported pages_processed={pages_processed} and pages_processed_annotation={annotation_pages} "
+            "without a per-page price for them"
+        )
     return (page_rate or 0.0) * pages_processed + (effective_annotation_rate or 0.0) * annotation_pages, 0.0
 
 
@@ -2902,6 +2900,16 @@ def _completion_image_tokens(usage: Usage) -> int:
     return min(image_tokens, usage.completion_tokens)
 
 
+def _has_output_tokens_without_a_rate(usage: Usage, model_info: ModelInfo, text_priced: bool) -> bool:
+    image_tokens: Final = _completion_image_tokens(usage)
+    image_priced: Final = (
+        text_priced
+        or model_info.get("output_cost_per_image_token_batches") is not None
+        or model_info.get("output_cost_per_image_token") is not None
+    )
+    return (usage.completion_tokens > image_tokens and not text_priced) or (image_tokens > 0 and not image_priced)
+
+
 def batch_cost_calculator(
     usage: Usage,
     model: str,
@@ -2919,7 +2927,13 @@ def batch_cost_calculator(
             batch pricing (e.g. input_cost_per_token_batches). When provided,
             skips the global litellm.get_model_info() lookup so that
             deployment-specific pricing is used.
+
+    Usage with no tokens costs nothing whatever the model. Tokens with no
+    batch or standard price for their direction raise, so the caller records
+    an unknown cost instead of a free one.
     """
+    if not (usage.prompt_tokens or usage.completion_tokens or usage.total_tokens):
+        return 0.0, 0.0
 
     _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -2930,10 +2944,7 @@ def batch_cost_calculator(
     )
 
     if model_info is None:
-        try:
-            model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
-        except Exception:
-            model_info = None
+        model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     elif not any(
         model_info.get(k) is not None
         for k in (
@@ -2955,7 +2966,7 @@ def batch_cost_calculator(
             pass
 
     if not model_info:
-        return 0.0, 0.0
+        raise ValueError(f"Batch cost: model={model} custom_llm_provider={custom_llm_provider} has no pricing")
 
     batch_rates: Final = get_batch_cost_rates(model_info, usage, custom_llm_provider)
     input_cost_per_token: Final = model_info.get("input_cost_per_token")
@@ -2966,7 +2977,7 @@ def batch_cost_calculator(
         total_prompt_cost = _batch_prompt_cost(
             usage, model_info, batch_rates.input, batch_rates.cache_read, batch_rates.cache_creation
         )
-    elif input_cost_per_token:
+    elif input_cost_per_token is not None:
         details: Final = parse_prompt_tokens_details(usage)
         cache_read_tokens: Final = details["cache_hit_tokens"]
         cache_creation_tokens: Final = details["cache_creation_tokens"]
@@ -2984,6 +2995,12 @@ def batch_cost_calculator(
 
         cache_creation_cost: Final = model_info.get("cache_creation_input_token_cost") or input_cost_per_token
         total_prompt_cost += cache_creation_tokens * cache_creation_cost / 2
+    elif usage.prompt_tokens:
+        raise ValueError(f"Batch cost: model={model} custom_llm_provider={custom_llm_provider} has no input price")
+    if _has_output_tokens_without_a_rate(
+        usage, model_info, text_priced=batch_rates.output is not None or output_cost_per_token is not None
+    ):
+        raise ValueError(f"Batch cost: model={model} custom_llm_provider={custom_llm_provider} has no output price")
     text_rate: Final = _batch_or_half(batch_rates.output, output_cost_per_token)
     image_rate: Final = _batch_or_half(
         get_cost_per_unit(model_info, "output_cost_per_image_token_batches", default_value=None),
