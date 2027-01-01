@@ -101,7 +101,7 @@ class VertexAITextEmbeddingConfig(LiteLLMBaseModel):
         }
 
     def get_supported_openai_params(self):
-        return ["dimensions"]
+        return ["dimensions", "encoding_format"]
 
     def map_openai_params(
         self, non_default_params: Mapping[str, object], optional_params: dict[str, object], kwargs: dict[str, object]

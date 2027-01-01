@@ -5924,7 +5924,8 @@ def get_optional_params_image_gen(
     return optional_params
 
 
-_FLOAT_ONLY_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "triton", "databricks"})
+_FLOAT_ONLY_EMBEDDING_PROVIDERS: Final = frozenset({"triton", "databricks"})
+_VERTEX_EMBEDDING_ENCODING_FORMATS: Final = ("float", "base64")
 
 
 def get_optional_params_embeddings(
@@ -6083,6 +6084,8 @@ def get_optional_params_embeddings(
             custom_llm_provider="vertex_ai",
             request_type="embeddings",
         )
+        if non_default_params.get("encoding_format", "float") not in _VERTEX_EMBEDDING_ENCODING_FORMATS:
+            _check_valid_arg(supported_params=[param for param in supported_params or [] if param != "encoding_format"])
         _check_valid_arg(supported_params=supported_params)
         (
             optional_params,
