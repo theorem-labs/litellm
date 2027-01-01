@@ -9,7 +9,7 @@ import os
 import sys
 import threading
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
@@ -51,8 +51,12 @@ from litellm.router import (
     _anthropic_stream_forwards_ping_live,
     _anthropic_stream_raised_error_status,
     _anthropic_stream_should_decline_fallback,
+    _bill_refused_usage_as_complete_twin,
     _is_retriable_anthropic_status,
+    _PricedDeployment,
+    _reports_a_partial_count,
     _responses_stream_holds_event,
+    _responses_usage_count,
     _without_line_breaks,
     Span,
 )
@@ -69,7 +73,13 @@ from litellm.router_utils.fallback_event_handlers import (
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_successes_for_current_minute
 from litellm.scheduler import FlowItem
-from litellm.types.llms.openai import ChatCompletionRequest
+from litellm.types.llms.openai import ChatCompletionRequest, ResponseAPIUsage
+from litellm.types.proxy.request_routing import (
+    PreflightRefusal,
+    PreflightTarget,
+    RequestRoutingContext,
+    RequestRoutingHooks,
+)
 from litellm.types.router import (
     CustomRoutingStrategyBase,
     Deployment,
@@ -25585,3 +25595,627 @@ async def test_responses_request_whose_bridged_chat_fallback_fails_before_output
     assert fallback_route.called
     assert (row["prompt_tokens"], row["completion_tokens"]) == _shared_counted(primary_text)
     assert (row["model_id"], row["model_group"]) == ("dep-a", "group-a")
+
+
+@pytest.mark.parametrize(
+    ("usage", "side", "count"),
+    [
+        ({"input_tokens": 3, "output_tokens": 4}, "total_tokens", 7),
+        ({"input_tokens": 3, "output_tokens": None}, "output_tokens", 0),
+        ({"input_tokens": True, "output_tokens": 4}, "input_tokens", 0),
+        (ResponseAPIUsage(input_tokens=5, output_tokens=6, total_tokens=11), "total_tokens", 11),
+        (None, "input_tokens", 0),
+    ],
+    ids=["raw-total-left-out", "raw-null-side", "raw-flag-is-no-count", "validated", "absent"],
+)
+def test_responses_usage_count_reads_a_side_as_the_usages_complete_twin(usage: object, side: str, count: int) -> None:
+    assert _responses_usage_count(usage, side) == count
+
+
+@pytest.mark.parametrize(
+    ("usage", "reports"),
+    [
+        (ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0), True),
+        ({"input_tokens": 0}, True),
+        ({"input_tokens": None, "output_tokens": None}, False),
+        ({}, False),
+    ],
+    ids=["validated", "raw-zero-count", "raw-null-counts", "raw-empty"],
+)
+def test_a_replaced_streams_usage_is_summed_only_when_it_reports_a_count(usage: object, reports: bool) -> None:
+    assert _reports_a_partial_count(usage) is reports
+
+
+_COMPLETED_WITH_A_REFUSED_USAGE: Final = {
+    "type": "response.completed",
+    "sequence_number": 1,
+    "response": {
+        "id": "resp_refused_usage",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "gpt-5.4",
+        "status": "completed",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 1234},
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("partial_usage", "billed_usage"),
+    [
+        (None, {"input_tokens": 1234}),
+        (
+            {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            ResponseAPIUsage(input_tokens=1234, output_tokens=0, total_tokens=1234),
+        ),
+    ],
+    ids=["no-partial-usage", "partial-usage"],
+)
+async def test_a_fallback_stream_summed_with_a_partial_usage_reads_a_refused_usage_as_its_complete_twin(
+    partial_usage: Mapping[str, int] | None, billed_usage: object
+) -> None:
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    fallback: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gpt-5.4",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=LiteLLMLogging(
+            model="gpt-5.4",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="complete-twin",
+            function_id="complete-twin",
+        ),
+        request_data={"model": "gpt-5.4", "input": "Hi"},
+        custom_llm_provider="openai",
+    )
+
+    _bill_refused_usage_as_complete_twin(fallback, partial_usage)
+    completed: Final = fallback._process_chunk(json.dumps(_COMPLETED_WITH_A_REFUSED_USAGE))
+
+    assert completed is not None
+    assert getattr(completed, "response").usage == billed_usage
+
+
+def test_replacing_metadata_keys_leaves_each_key_as_the_replacement_holds_it() -> None:
+    bucket: Final[dict[str, object]] = {  # mutable-ok: the function under test rewrites this bucket in place
+        "tags": ["written-after-sign-in"],
+        "inherited_tags": ["written-after-sign-in"],
+        "user_api_key_team_id": "team-a",
+    }
+
+    Router._replace_metadata_keys(bucket, {"tags": ["signed-in"], "other": "left-out"}, keys=("tags", "inherited_tags"))
+
+    assert bucket == {"tags": ["signed-in"], "user_api_key_team_id": "team-a"}
+
+
+def _admits_only_the_selected_account(
+    context: RequestRoutingContext, target: PreflightTarget, route: str
+) -> PreflightRefusal | None:
+    tags: Final = (target.deployment.litellm_params.tags or []) if target.deployment is not None else []
+    if f"account:{context.selected_account}" in tags:
+        return None
+    return PreflightRefusal(f"{target.model} serves another account")
+
+
+@pytest.fixture
+def account_preflight() -> Iterator[None]:
+    from litellm.proxy.auth.request_routing import REQUEST_ROUTING_REGISTRY
+
+    previous: Final = REQUEST_ROUTING_REGISTRY.get()
+    REQUEST_ROUTING_REGISTRY.set(RequestRoutingHooks(preflight=_admits_only_the_selected_account))
+    yield
+    REQUEST_ROUTING_REGISTRY.set(previous)
+
+
+def _signed_in(account: str | None) -> tuple[RequestRoutingContext, UserAPIKeyAuth]:
+    context: Final = RequestRoutingContext(
+        selected_account=account, routing_tags=(), inherited_tags=(), provider_hint=None
+    )
+    return context, UserAPIKeyAuth(request_route="/v1/files").model_copy(update={"routing_context": context})
+
+
+def _two_account_chat_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-north", "tags": ["account:north"]},
+                "model_info": {"id": "chat-north"},
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "sk-south",
+                    "tags": ["account:south"],
+                },
+                "model_info": {"id": "chat-south"},
+            },
+        ],
+        enable_tag_filtering=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("account", "deployment_id"), [("north", "chat-north"), ("south", "chat-south")])
+async def test_account_credential_lookup_returns_the_selected_accounts_deployment(
+    account_preflight: None, account: str, deployment_id: str
+) -> None:
+    context, caller = _signed_in(account)
+
+    deployment: Final = await _two_account_chat_router().get_account_credential_deployment("chat", context, caller)
+
+    assert deployment.model_info.id == deployment_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("account", "refusal"),
+    [
+        (None, "requires a registered account candidate policy"),
+        ("east", "No deployment of 'chat' is available for the selected account"),
+    ],
+    ids=["no-selected-account", "account-no-deployment-serves"],
+)
+async def test_account_credential_lookup_refuses_a_caller_whose_account_no_deployment_serves(
+    account_preflight: None, account: str | None, refusal: str
+) -> None:
+    context, caller = _signed_in(account)
+
+    with pytest.raises(litellm.BadRequestError, match=refusal):
+        await _two_account_chat_router().get_account_credential_deployment("chat", context, caller)
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "credentials"),
+    [
+        (
+            {"model": "anthropic/claude-haiku-4-5", "api_key": "sk-a", "api_base": "https://a.example"},
+            {
+                "model": "anthropic/claude-haiku-4-5",
+                "api_key": "sk-a",
+                "api_base": "https://a.example",
+                "custom_llm_provider": "anthropic",
+            },
+        ),
+        (
+            {"model": "my/served-model", "custom_llm_provider": "hosted_vllm", "api_base": "http://vllm.internal"},
+            {"model": "my/served-model", "api_base": "http://vllm.internal", "custom_llm_provider": "hosted_vllm"},
+        ),
+        (
+            {"model": "gpt-4o", "api_key": "sk-b"},
+            {"model": "gpt-4o", "api_key": "sk-b", "custom_llm_provider": "openai"},
+        ),
+    ],
+    ids=["provider-prefix", "explicit-provider", "bare-name"],
+)
+def test_deployment_credentials_name_the_provider_the_deployment_routes_to(
+    litellm_params: Mapping[str, str], credentials: Mapping[str, str]
+) -> None:
+    deployment: Final = Deployment(
+        model_name="group", litellm_params=LiteLLM_Params(**litellm_params), model_info={"id": "credentialed"}
+    )
+
+    assert Router.credentials_for_deployment(deployment) == credentials
+
+
+def test_deployment_credentials_resolve_the_named_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="shared-azure",
+                credential_values={"api_key": "sk-shared", "api_base": "https://shared.example"},
+                credential_info={},
+            )
+        ],
+    )
+    deployment: Final = Deployment(
+        model_name="group",
+        litellm_params=LiteLLM_Params(
+            model="azure/gpt-4o", api_version="2024-10-21", litellm_credential_name="shared-azure"
+        ),
+        model_info={"id": "azure-credentialed"},
+    )
+
+    assert Router.credentials_for_deployment(deployment) == {
+        "model": "azure/gpt-4o",
+        "api_version": "2024-10-21",
+        "api_key": "sk-shared",
+        "api_base": "https://shared.example",
+        "custom_llm_provider": "azure",
+    }
+
+
+def _admitting_all_but(refused: frozenset[str]) -> Callable[[str, DeploymentTypedDict], bool]:
+    def admits(model: str, deployment: DeploymentTypedDict) -> bool:
+        return deployment.get("model_info", {}).get("id") not in refused
+
+    return admits
+
+
+@pytest.mark.parametrize(
+    ("team_id", "refused", "deployment_ids"),
+    [
+        ("team-a", frozenset(), ["team-anthropic"]),
+        ("team-a", frozenset({"team-anthropic"}), ["global-anthropic"]),
+        (None, frozenset(), ["global-anthropic"]),
+        ("team-a", frozenset({"team-anthropic", "global-anthropic"}), []),
+    ],
+    ids=["team-pattern-first", "global-when-the-team-pattern-admits-none", "no-team", "none-admitted"],
+)
+def test_account_pattern_deployments_prefer_the_teams_admitted_pattern(
+    team_id: str | None, refused: frozenset[str], deployment_ids: list[str]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "team-anthropic",
+                "litellm_params": {"model": "anthropic/*", "api_key": "sk-team"},
+                "model_info": {"id": "team-anthropic", "team_id": "team-a", "team_public_model_name": "anthropic/*"},
+            },
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {"model": "anthropic/*", "api_key": "sk-global"},
+                "model_info": {"id": "global-anthropic"},
+            },
+        ]
+    )
+
+    patterns: Final = router._account_pattern_deployments(
+        "anthropic/claude-haiku-4-5", team_id, _admitting_all_but(refused)
+    )
+
+    assert [deployment["model_info"]["id"] for deployment in patterns] == deployment_ids
+
+
+def test_deployments_for_account_keep_the_callers_team_and_the_admitted_candidates() -> None:
+    candidates: Final[tuple[DeploymentTypedDict, ...]] = tuple(
+        {"model_name": "group", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": model_info}
+        for model_info in (
+            {"id": "shared"},
+            {"id": "own-team", "team_id": "team-a"},
+            {"id": "other-team", "team_id": "team-b"},
+            {"id": "refused"},
+        )
+    )
+
+    def admits(model: str, deployment: DeploymentTypedDict) -> bool:
+        return model == "requested-group" and deployment.get("model_info", {}).get("id") != "refused"
+
+    eligible: Final = Router(model_list=[])._deployments_for_account("requested-group", candidates, "team-a", admits)
+
+    assert [deployment["model_info"]["id"] for deployment in eligible] == ["shared", "own-team"]
+
+
+def test_account_candidate_policy_admits_only_the_selected_accounts_deployments(account_preflight: None) -> None:
+    _, caller = _signed_in("south")
+
+    policy: Final = Router._account_candidate_policy(caller)
+
+    assert policy is not None
+    assert [
+        policy("chat", deployment) for deployment in _two_account_chat_router().get_model_list(model_name="chat") or []
+    ] == [False, True]
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [None, UserAPIKeyAuth(), _signed_in(None)[1]],
+    ids=["no-caller", "no-routing-context", "no-selected-account"],
+)
+def test_account_candidate_policy_is_absent_without_a_selected_account(
+    account_preflight: None, caller: UserAPIKeyAuth | None
+) -> None:
+    assert Router._account_candidate_policy(caller) is None
+
+
+@pytest.mark.parametrize(
+    ("model", "resolved"),
+    [
+        ("group-a", ("group-a", None)),
+        ("alias-a", ("group-a", None)),
+        ("dep-b", ("dep-b", "dep-b")),
+        ("group-b", ("group-b", None)),
+        ("unknown-name", ("unknown-name", None)),
+    ],
+    ids=["group", "alias", "deployment-id", "group-named-like-a-deployment-id", "unknown"],
+)
+def test_resolve_deployment_or_group_reads_a_deployment_id_only_where_no_group_has_that_name(
+    model: str, resolved: tuple[str, str | None]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "group-a",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"},
+                "model_info": {"id": "dep-a"},
+            },
+            {
+                "model_name": "group-b",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
+                "model_info": {"id": "dep-b"},
+            },
+            {
+                "model_name": "other",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
+                "model_info": {"id": "group-b"},
+            },
+        ],
+        model_group_alias={"alias-a": "group-a"},
+    )
+
+    name, deployment = router.resolve_deployment_or_group(model)
+
+    assert (name, deployment.model_info.id if deployment is not None else None) == resolved
+
+
+def _provider_model_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "openai/gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"},
+                "model_info": {"id": "authorized"},
+            },
+            {
+                "model_name": "private-group",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"},
+                "model_info": {"id": "private"},
+            },
+            {
+                "model_name": "openai/gpt-4o-mini",
+                "litellm_params": {
+                    "model": "azure/gpt-4o-mini",
+                    "api_key": "k",
+                    "api_base": "https://azure.example",
+                    "api_version": "2024-10-21",
+                },
+                "model_info": {"id": "azure-mini"},
+            },
+            {
+                "model_name": "private-group",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
+                "model_info": {"id": "private-mini"},
+            },
+        ]
+    )
+
+
+def _granted(model: str) -> dict[str, object]:
+    return {"metadata": {"user_api_key_auth": UserAPIKeyAuth(models=[model])}}
+
+
+@pytest.mark.parametrize(
+    ("model", "specific", "signed_in", "resolved"),
+    [
+        ("openai/gpt-4o", True, True, ("openai/gpt-4o", ["authorized"])),
+        ("openai/gpt-4o", True, False, ("openai/gpt-4o", ["authorized", "private"])),
+        ("openai/gpt-4o", False, True, ("openai/gpt-4o", ["authorized"])),
+        ("private", False, False, ("openai/gpt-4o", "private")),
+    ],
+    ids=["signed-in-provider-model", "provider-model", "model-group", "deployment-id"],
+)
+def test_available_deployments_keep_a_signed_in_provider_model_within_its_group(
+    model: str, specific: bool, signed_in: bool, resolved: tuple[str, list[str] | str]
+) -> None:
+    name, deployments = _provider_model_router()._available_deployments_for_model(
+        model, specific, _granted(model) if signed_in else None, None
+    )
+
+    ids: Final = (
+        deployments["model_info"]["id"]
+        if isinstance(deployments, dict)
+        else [deployment["model_info"]["id"] for deployment in deployments]
+    )
+    assert (name, ids) == resolved
+
+
+def test_a_signed_in_caller_cannot_name_a_provider_deployment_its_model_group_does_not_serve() -> None:
+    with pytest.raises(litellm.PermissionDeniedError, match="outside the authorized model group"):
+        _provider_model_router()._available_deployments_for_model(
+            "openai/gpt-4o-mini", True, _granted("openai/gpt-4o-mini"), None
+        )
+
+
+@pytest.mark.parametrize(
+    ("deployment", "deployment_id"),
+    [
+        ({"model_info": {"id": "dep-1"}}, "dep-1"),
+        ({"model_info": {"id": 7}}, "7"),
+        ({"model_info": {"id": None}}, None),
+        ({"model_info": None}, None),
+        ({}, None),
+    ],
+    ids=["text-id", "numeric-id", "null-id", "null-model-info", "no-model-info"],
+)
+def test_deployment_id_reads_the_model_info_id_as_text(
+    deployment: Mapping[str, object], deployment_id: str | None
+) -> None:
+    assert Router._deployment_id(deployment) == deployment_id
+
+
+class _RetryLog:
+    """The set-aside deployments a price data reload retried, in the order it retried them"""
+
+    def __init__(self) -> None:
+        self.retried: tuple[str, ...] = ()
+
+    def retry(self, name: str) -> Callable[[], _PricedDeployment]:
+        def run() -> _PricedDeployment:
+            self.retried = (*self.retried, name)
+            return _PricedDeployment(deployment=None, add=lambda: None)
+
+        return run
+
+
+def _unresolvable_deployment(deployment_id: str) -> Deployment:
+    return Deployment(
+        model_name="unresolved",
+        litellm_params=LiteLLM_Params(model="replay-unknown-bare-model", api_key="k"),
+        model_info={"id": deployment_id},
+    )
+
+
+def test_a_priced_deployment_has_its_price_before_it_becomes_routable() -> None:
+    router: Final = Router(model_list=[])
+
+    priced: Final = router._price_deployment(
+        {},
+        "priced-group",
+        {"model": "openai/gpt-4o", "api_key": "k", "input_cost_per_token": 7e-06},
+        {"id": "priced-before-routable"},
+    )
+    price_before_adding: Final = litellm.model_cost["priced-before-routable"]["input_cost_per_token"]
+    routable_before_adding: Final = router.get_deployment(model_id="priced-before-routable")
+    added: Final = priced.add()
+
+    assert price_before_adding == 7e-06
+    assert routable_before_adding is None
+    assert priced.deployment is not None
+    assert added is not None
+    assert priced.deployment.model_info.id == added.model_info.id == "priced-before-routable"
+    assert router.get_deployment(model_id="priced-before-routable") is not None
+
+
+def test_a_priced_deployment_the_catalog_cannot_resolve_is_set_aside_for_the_next_reload() -> None:
+    router: Final = Router(model_list=[], ignore_invalid_deployments=True)
+    log: Final = _RetryLog()
+
+    added: Final = router._add_priced_deployment(_unresolvable_deployment("set-aside"), log.retry("set-aside"))
+    router.replay_model_cost_registrations()
+
+    assert added is None
+    assert router.get_deployment(model_id="set-aside") is None
+    assert log.retried == ("set-aside",)
+
+
+@pytest.mark.parametrize(
+    ("error", "retried"),
+    [
+        (litellm.BadRequestError(message="LLM Provider NOT provided", model="m", llm_provider=""), ("retried",)),
+        (ValueError("invalid access window"), ()),
+    ],
+    ids=["provider-not-resolved", "invalid-deployment"],
+)
+def test_only_a_deployment_whose_provider_did_not_resolve_is_retried_by_the_next_reload(
+    error: Exception, retried: tuple[str, ...]
+) -> None:
+    router: Final = Router(model_list=[])
+    log: Final = _RetryLog()
+
+    router._set_aside_deployment(error, log.retry("retried"))
+    router.replay_model_cost_registrations()
+
+    assert log.retried == retried
+
+
+_RESOLVABLE_PARAMS: Final = (
+    ({"model": "anthropic/claude-haiku-4-5"}, "anthropic"),
+    (
+        {"model": "my/served-model", "custom_llm_provider": "hosted_vllm", "api_base": "http://vllm.internal"},
+        "hosted_vllm",
+    ),
+    ({"model": "langfuse/my-prompt"}, None),
+)
+_UNRESOLVABLE_PARAMS: Final = (
+    ({"model": "served-model", "custom_llm_provider": "not-a-provider"}, "Unsupported provider - not-a-provider"),
+    ({"model": "replay-unknown-bare-model"}, "LLM Provider NOT provided"),
+)
+
+
+def _deployment_of(litellm_params: Mapping[str, str]) -> Deployment:
+    return Deployment(model_name="group", litellm_params=LiteLLM_Params(**litellm_params), model_info={"id": "d"})
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "provider"), _RESOLVABLE_PARAMS, ids=["provider-prefix", "explicit-provider", "prompt-model"]
+)
+def test_a_deployments_provider_resolves_from_its_model(
+    litellm_params: Mapping[str, str], provider: str | None
+) -> None:
+    assert Router(model_list=[])._resolve_deployment_provider(_deployment_of(litellm_params)) == provider
+
+
+@pytest.mark.parametrize(("litellm_params", "refusal"), _UNRESOLVABLE_PARAMS, ids=["unsupported", "unknown-bare"])
+def test_a_deployment_whose_provider_does_not_resolve_is_refused(
+    litellm_params: Mapping[str, str], refusal: str
+) -> None:
+    with pytest.raises(Exception, match=refusal):
+        Router(model_list=[])._resolve_deployment_provider(_deployment_of(litellm_params))
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "admissible"),
+    [
+        *((params, True) for params, _ in _RESOLVABLE_PARAMS),
+        *((params, False) for params, _ in _UNRESOLVABLE_PARAMS),
+    ],
+    ids=["provider-prefix", "explicit-provider", "prompt-model", "unsupported", "unknown-bare"],
+)
+def test_the_router_admits_only_a_deployment_whose_provider_resolves(
+    litellm_params: Mapping[str, str], admissible: bool
+) -> None:
+    assert Router(model_list=[])._deployment_is_admissible(_deployment_of(litellm_params)) is admissible
+
+
+def test_finishing_a_cost_map_replay_adds_the_priced_deployments_and_keeps_only_the_still_unresolved() -> None:
+    router: Final = Router(model_list=[], ignore_invalid_deployments=True)
+    log: Final = _RetryLog()
+    router._set_aside_deployment(
+        litellm.BadRequestError(message="LLM Provider NOT provided", model="m", llm_provider=""),
+        log.retry("set aside before the reload"),
+    )
+    priced: Final = router._price_deployment(
+        {}, "replayed", {"model": "openai/gpt-4o", "api_key": "k"}, {"id": "replayed"}
+    )
+    still_unresolved: Final = functools.partial(
+        router._add_priced_deployment, _unresolvable_deployment("still-unresolved"), log.retry("still unresolved")
+    )
+    group_before_the_replay: Final = router.cached_model_group_info("replayed")
+
+    router._finish_model_cost_replay((priced.add, still_unresolved))
+    router.replay_model_cost_registrations()
+
+    assert group_before_the_replay is None
+    assert router.get_deployment(model_id="replayed") is not None
+    assert router.cached_model_group_info("replayed") is not None
+    assert log.retried == ("still unresolved",)
+
+
+def test_finishing_a_cost_map_replay_refreshes_the_group_price_the_published_map_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "republished-group",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "k", "input_cost_per_token": 7e-06},
+                "model_info": {"id": "republished"},
+            }
+        ]
+    )
+    before_the_replay: Final = router.cached_model_group_info("republished-group")
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {**litellm.model_cost, "republished": {**litellm.model_cost["republished"], "input_cost_per_token": 9e-06}},
+    )
+
+    router._finish_model_cost_replay(())
+    after_the_replay: Final = router.cached_model_group_info("republished-group")
+
+    assert before_the_replay is not None
+    assert after_the_replay is not None
+    assert (before_the_replay.input_cost_per_token, after_the_replay.input_cost_per_token) == (7e-06, 9e-06)
