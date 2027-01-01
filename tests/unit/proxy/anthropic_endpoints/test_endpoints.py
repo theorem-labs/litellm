@@ -20,6 +20,7 @@ from litellm.proxy.anthropic_endpoints.endpoints import router as messages_route
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from tests.integration._support.wire import Reply, wire_server
+from tests.unit.proxy.auth.signed_in import signed_in_override
 
 
 @pytest.mark.parametrize(
@@ -57,7 +58,7 @@ def test_messages_preserves_a_bounded_retry_delay(
     )
     app: Final = FastAPI()
     app.include_router(messages_router)
-    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    app.dependency_overrides[user_api_key_auth] = signed_in_override(UserAPIKeyAuth())
     with wire_server(lambda _: reply) as provider, TestClient(app) as client:
         monkeypatch.setattr(
             proxy_server,

@@ -3766,8 +3766,12 @@ async def test_get_team_object_check_db_only_reads_writer_through_the_shared_loa
 
     row = {"team_id": "team-writer", "models": ["gpt-4o"], "object_permission_id": None}
     prisma = MagicMock()
-    prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=SimpleNamespace(dict=lambda: row))
-    prisma.writer_db.litellm_teamtable.find_unique = AsyncMock(return_value=SimpleNamespace(dict=lambda: row))
+    prisma.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(dict=lambda: row, model_dump=lambda: row)
+    )
+    prisma.writer_db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(dict=lambda: row, model_dump=lambda: row)
+    )
     cache = MagicMock()
     cache.async_get_cache = AsyncMock(return_value=None)
     cache.async_set_cache = AsyncMock()
