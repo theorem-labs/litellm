@@ -36,6 +36,7 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
+from litellm.integrations.otel.model.payloads import responses_output_choices
 from litellm.integrations.otel.model.semconv import GenAI, LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.histograms import create_histogram
@@ -2213,7 +2214,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         parent_ctx: Final = span.get_span_context()
         provider: Final = _provider_label((kwargs.get("litellm_params") or {}).get("custom_llm_provider"))
-        choices: Final = tuple(iter_items(_response_field(response_obj, "choices") or ()))
+        choices: Final = tuple(iter_items(_response_field(response_obj, "choices") or ())) or responses_output_choices(
+            response_obj
+        )
 
         if self._gen_ai_semconv_latest_experimental:
             self._emit_inference_details_event(
@@ -3122,12 +3125,13 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     tool_calls = []
                     for out_item in iter_items(output_items):
                         item_d = self._to_dict(out_item)
-                        if item_d and item_d.get("type") == "function_call":
+                        if item_d and item_d.get("type") in ("function_call", "custom_tool_call"):
+                            arguments_field = "input" if item_d["type"] == "custom_tool_call" else "arguments"
                             tool_calls.append(
                                 {
                                     "function": {
                                         "name": item_d.get("name", ""),
-                                        "arguments": item_d.get("arguments", ""),
+                                        "arguments": item_d.get(arguments_field, ""),
                                     }
                                 }
                             )
@@ -3311,12 +3315,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                             parts.append({"type": "text", "content": text})
                 if parts:
                     transformed.append({"role": role, "parts": parts})
-            elif item.get("type") == "function_call":
+            elif item.get("type") in ("function_call", "custom_tool_call"):
                 # Surface tool calls from Responses API output
                 part: dict = {
                     "type": "tool_call",
                     "name": item.get("name", ""),
-                    "arguments": item.get("arguments", ""),
+                    "arguments": item.get("input" if item["type"] == "custom_tool_call" else "arguments", ""),
                 }
                 if item.get("call_id"):
                     part["id"] = item["call_id"]

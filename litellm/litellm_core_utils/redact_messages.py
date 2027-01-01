@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, islice, repeat, takewhile
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -87,18 +88,6 @@ class _HasReasoning(Protocol):
     reasoning: object
 
 
-class _HasEncryptedContent(Protocol):
-    encrypted_content: str
-
-
-class _HasInput(Protocol):
-    input: str
-
-
-class _HasAction(Protocol):
-    action: object
-
-
 MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "x-litellm-enable-message-redaction")
 
 
@@ -120,6 +109,9 @@ def redacted_model_call_details_for_custom_logger(
         **{key: value for key, value in model_call_details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
         **_redacted_entries_for_opted_out_logger(model_call_details),
     }
+
+
+_STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "async_complete_streaming_response", "complete_response")
 
 
 def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
@@ -161,11 +153,7 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         ),
         **{
             streaming_key: _redacted_streaming_response_copy(model_call_details[streaming_key])
-            for streaming_key in (
-                "complete_streaming_response",
-                "async_complete_streaming_response",
-                "complete_response",
-            )
+            for streaming_key in _STREAMED_REPLY_KEYS
             if model_call_details.get(streaming_key) is not None
         },
     }
@@ -334,11 +322,12 @@ def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
 
 
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
-    redacted_response: Final = (
-        streaming_response
-        if isinstance(streaming_response, litellm.ResponsesAPIResponse)
-        else _logged_copy(streaming_response)
-    )
+    if isinstance(streaming_response, litellm.ResponsesAPIResponse):
+        return _redact_streaming_response(streaming_response)
+    try:
+        redacted_response: Final = _logged_copy(streaming_response)
+    except DEEPCOPY_REFUSALS:
+        return {"text": REDACTED_BY_LITELLM}
     return _redact_streaming_response(redacted_response)
 
 
@@ -385,6 +374,8 @@ def _redact_bedrock_guardrail_trace(response: object) -> None:
 
 
 def _redact_streaming_response(streaming_response: object) -> object:
+    if isinstance(streaming_response, litellm.ResponsesAPIResponse) or _is_response_dict(streaming_response):
+        return perform_redaction({}, streaming_response)
     if has_attributes(streaming_response, _HasChoices, "choices"):
         for choice in streaming_response.choices:
             _redact_choice_content(choice)
@@ -392,12 +383,10 @@ def _redact_streaming_response(streaming_response: object) -> object:
         _redact_response_hidden_provider_specific_fields(streaming_response)
         if isinstance(streaming_response, litellm.ModelResponse):
             _redact_bedrock_guardrail_trace(streaming_response)
-    elif isinstance(streaming_response, litellm.ResponsesAPIResponse) or _is_response_dict(streaming_response):
-        return perform_redaction({}, streaming_response)
     elif isinstance(streaming_response, litellm.TranscriptionResponse):
         streaming_response.text = REDACTED_BY_LITELLM
     elif has_attributes(streaming_response, _HasOutput, "output"):
-        _redact_responses_api_output(streaming_response.output)
+        _set_field(streaming_response, "output", _redacted_output(streaming_response.output))
         if has_attributes(streaming_response, _HasReasoning, "reasoning") and streaming_response.reasoning is not None:
             streaming_response.reasoning = None
     return streaming_response
@@ -411,6 +400,14 @@ def _redact_tool_calls(tool_calls: Iterable[object] | None) -> None:
         function = attribute_or_none(tool_call, "function")
         if function is not None and has_attributes(function, _HasArguments, "arguments"):
             function.arguments = REDACTED_BY_LITELLM
+        if (custom := stream_item_field(tool_call, "custom")) is not None:
+            _set_field(tool_call, "custom", _redacted_custom_tool(custom))
+
+
+def _redacted_custom_tool(custom: object) -> object:
+    if stream_item_field(custom, "input") is None:
+        return custom
+    return _with_updates(custom, {"input": REDACTED_BY_LITELLM})
 
 
 def _redact_function_call(function_call: object) -> None:
@@ -753,9 +750,17 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
 
 
 def _redacted_tool_call_dict(call: object) -> object:
-    if (mapping := _as_mapping(call)) is None or (function := _as_mapping(mapping.get("function"))) is None:
+    if (mapping := _as_mapping(call)) is None:
         return call
-    return {**mapping, "function": {**function, "arguments": REDACTED_BY_LITELLM}}
+    function: Final = _as_mapping(mapping.get("function"))
+    custom: Final = _as_mapping(mapping.get("custom"))
+    if function is None and custom is None:
+        return call
+    return {
+        **mapping,
+        **({} if function is None else {"function": {**function, "arguments": REDACTED_BY_LITELLM}}),
+        **({} if custom is None else {"custom": {**custom, "input": REDACTED_BY_LITELLM}}),
+    }
 
 
 def _redacted_tool_call_dicts(calls: object) -> object:
@@ -775,9 +780,9 @@ def _web_action_redactions(action: Mapping[str, object]) -> Mapping[str, object]
 
 def _redacted_web_search_action(action: object) -> object:
     if isinstance(action, BaseModel):
-        return action.model_copy(update=dict(_web_action_redactions(action.model_dump())))
+        return _allowlisted(action, ("type",), _web_action_redactions(action.model_dump()))
     mapping: Final = _as_mapping(action)
-    return action if mapping is None else {**mapping, **_web_action_redactions(mapping)}
+    return REDACTED_BY_LITELLM if mapping is None else _allowlisted(mapping, ("type",), _web_action_redactions(mapping))
 
 
 def _redacted_web_search_call(item: object) -> object:
@@ -804,11 +809,6 @@ def _redact_field_when_present(item: object, field: str) -> None:
 def _drop_field_when_present(item: object, field: str) -> None:
     if getattr(item, field, None) is not None:
         setattr(item, field, None)
-
-
-def _empty_list_field_when_present(item: object, field: str) -> None:
-    if getattr(item, field, None):
-        setattr(item, field, [])
 
 
 def _drop_prompt_derived_fields(response: object) -> None:
@@ -951,120 +951,111 @@ def _redact_prompt_derived_fields(response: object) -> None:
     redact_vertex_ai_metadata_from_logged_object(response)
 
 
-def _redact_responses_api_output(output_items: Iterable[object]) -> None:
-    """Helper to redact ResponsesAPIResponse output items."""
-    for output_item in output_items:
-        output_type = stream_item_field(output_item, "type")
-        for field in ("text", "result") if output_type == "image_generation_call" else ("text",):
-            _redact_field_when_present(output_item, field)
-
-        for content_part in stream_item_items(output_item, "content"):
-            _redact_field_when_present(content_part, "text")
-            _redact_field_when_present(content_part, "refusal")
-            _drop_field_when_present(content_part, "logprobs")
-            _empty_list_field_when_present(content_part, "annotations")
-
-        if output_type == "reasoning":
-            for summary_item in stream_item_items(output_item, "summary"):
-                _redact_field_when_present(summary_item, "text")
-
-        if output_type == "compaction" and has_attributes(output_item, _HasEncryptedContent, "encrypted_content"):
-            output_item.encrypted_content = REDACTED_BY_LITELLM
-        if output_type == "function_call" and has_attributes(output_item, _HasArguments, "arguments"):
-            output_item.arguments = REDACTED_BY_LITELLM
-        if output_type == "custom_tool_call" and has_attributes(output_item, _HasInput, "input"):
-            output_item.input = REDACTED_BY_LITELLM
-        if (
-            output_type == "web_search_call"
-            and has_attributes(output_item, _HasAction, "action")
-            and output_item.action is not None
-        ):
-            output_item.action = _redacted_web_search_action(output_item.action)
-
-
 _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
-
-
-def _redacted_responses_api_output_part(part: object, fields: tuple[str, ...], redacted_str: str) -> object:
-    if (part_mapping := _as_mapping(part)) is None:
-        return part
-    return {
-        key: _redacted_output_part_value(key, value, fields, redacted_str)
-        for key, value in part_mapping.items()
-        if key != "logprobs"
+_OUTPUT_ITEM_TEXT_FIELDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "message": ("text",),
+        "reasoning": ("text",),
+        "web_search_call": ("text",),
+        "compaction": ("text", "encrypted_content"),
+        "function_call": ("text", "arguments"),
+        "custom_tool_call": ("text", "input"),
+        "image_generation_call": ("text", "result", "revised_prompt"),
     }
+)
+_OUTPUT_ITEM_NAME_FIELDS: Final = ("type", "id", "call_id", "name", "server_label", "status")
+_OUTPUT_ITEM_KEPT_FIELDS: Final = (*_OUTPUT_ITEM_NAME_FIELDS, "role")
+_OUTPUT_PART_TYPES: Final = frozenset({"output_text", "refusal", "summary_text", "reasoning_text"})
 
 
-def _redacted_output_part_value(key: str, value: object, fields: tuple[str, ...], redacted_str: str) -> object:
-    if key in fields and value is not None:
-        return redacted_str
-    if key == "annotations" and value:
-        return list[object]()
-    return value
+def _redacted_output(output: object) -> object:
+    if output is None:
+        return None
+    if not isinstance(output, (list, tuple)):
+        return REDACTED_BY_LITELLM
+    return [_redacted_output_item(item) for item in _RESPONSE_ITEMS.validate_python(output)]
 
 
-def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
-    if isinstance(item, BaseModel):
-        typed_copy: Final = item.model_copy(deep=True)
-        _redact_responses_api_output((typed_copy,))
-        return typed_copy
-    if (item_mapping := _as_mapping(item)) is None:
-        return item
-    content: Final = item_mapping.get("content")
-    summary: Final = item_mapping.get("summary")
-    return {
-        **item_mapping,
-        **({"text": redacted_str} if item_mapping.get("text") is not None else {}),
-        **(
-            {
-                "content": [
-                    _redacted_responses_api_output_part(part, ("text", "refusal"), redacted_str)
-                    for part in _RESPONSE_ITEMS.validate_python(content)
-                ]
-            }
-            if isinstance(content, list)
-            else {}
-        ),
-        **(
-            {
-                "summary": [
-                    _redacted_responses_api_output_part(part, ("text",), redacted_str)
-                    for part in _RESPONSE_ITEMS.validate_python(summary)
-                ]
-            }
-            if item_mapping.get("type") == "reasoning" and isinstance(summary, list)
-            else {}
-        ),
-        **(
-            {"encrypted_content": redacted_str}
-            if item_mapping.get("type") == "compaction" and "encrypted_content" in item_mapping
-            else {}
-        ),
-        **(
-            {"arguments": redacted_str}
-            if item_mapping.get("type") == "function_call" and "arguments" in item_mapping
-            else {}
-        ),
-        **(
-            {"input": redacted_str}
-            if item_mapping.get("type") == "custom_tool_call" and "input" in item_mapping
-            else {}
-        ),
-        **(
-            {"result": redacted_str}
-            if item_mapping.get("type") == "image_generation_call" and item_mapping.get("result") is not None
-            else {}
-        ),
-        **(
-            {"action": _redacted_web_search_action(item_mapping["action"])}
-            if item_mapping.get("type") == "web_search_call" and item_mapping.get("action") is not None
-            else {}
-        ),
-    }
+def _redacted_output_item(item: object) -> object:
+    """An item of a type with no rule here keeps only the fields that name it, so the input and output of a tool
+    added later never reach a redacted log."""
+    if not _is_logged_object(item):
+        return REDACTED_BY_LITELLM
+    item_type: Final = stream_item_field(item, "type")
+    if _is_unknown_type(item_type, _OUTPUT_ITEM_TEXT_FIELDS):
+        return _named_fields(item, _OUTPUT_ITEM_NAME_FIELDS)
+    text_fields: Final = _OUTPUT_ITEM_TEXT_FIELDS[item_type] if isinstance(item_type, str) else ("text",)
+    action: Final = stream_item_field(item, "action")
+    return _allowlisted(
+        item,
+        _OUTPUT_ITEM_KEPT_FIELDS,
+        {
+            **{field: REDACTED_BY_LITELLM for field in text_fields if stream_item_field(item, field) is not None},
+            **{
+                field: _redacted_output_parts(stream_item_field(item, field))
+                for field in ("content", "summary")
+                if stream_item_field(item, field) is not None
+            },
+            **({"action": _redacted_web_search_action(action)} if action is not None else {}),
+        },
+    )
 
 
-def _redact_responses_api_output_dict(output_items: Sequence[object], redacted_str: str) -> Sequence[object]:
-    return [_redacted_responses_api_output_item(item, redacted_str) for item in output_items]
+def _redacted_output_parts(parts: object) -> object:
+    if not isinstance(parts, (list, tuple)):
+        return REDACTED_BY_LITELLM
+    return [_redacted_output_part(part) for part in _RESPONSE_ITEMS.validate_python(parts)]
+
+
+def _redacted_output_part(part: object) -> object:
+    if not _is_logged_object(part):
+        return REDACTED_BY_LITELLM
+    if _is_unknown_type(stream_item_field(part, "type"), _OUTPUT_PART_TYPES):
+        return _named_fields(part, ("type",))
+    return _allowlisted(
+        part,
+        ("type",),
+        {
+            **{
+                field: REDACTED_BY_LITELLM
+                for field in ("text", "refusal")
+                if stream_item_field(part, field) is not None
+            },
+            **({"annotations": list[object]()} if stream_item_field(part, "annotations") is not None else {}),
+        },
+    )
+
+
+def _is_logged_object(value: object) -> bool:
+    return isinstance(value, BaseModel) or _as_mapping(value) is not None
+
+
+def _is_unknown_type(value: object, known: Iterable[str]) -> bool:
+    return value is not None and not (isinstance(value, str) and value in known)
+
+
+def _named_fields(holder: object, names: tuple[str, ...]) -> Mapping[str, object]:
+    return {name: value for name in names if isinstance(value := stream_item_field(holder, name), str)}
+
+
+def _allowlisted(holder: object, kept: tuple[str, ...], updates: Mapping[str, object]) -> object:
+    """The holder with only its string kept fields, its empty fields, and the updates. A model clears every other field
+    it holds and a mapping drops them, so a field added to a provider's item later never reaches a redacted log."""
+    named: Final = _named_fields(holder, kept)
+    if not isinstance(holder, BaseModel):
+        empty: Final = {key: None for key, value in (_as_mapping(holder) or {}).items() if value is None}
+        return {**empty, **named, **updates}
+    held: Final[Mapping[str, object]] = {**vars(holder), **(holder.__pydantic_extra__ or {})}
+    cleared: Final = {name: None for name, value in held.items() if value is not None and name not in named}
+    return _with_updates(holder, {**cleared, **updates})
+
+
+def _with_updates(holder: object, updates: Mapping[str, object]) -> object:
+    if not updates:
+        return holder
+    if isinstance(holder, BaseModel):
+        return holder.model_copy(update=dict(updates))
+    return {**(_as_mapping(holder) or {}), **updates}
 
 
 _REDACTED_REQUEST_FIELDS: Final = (
@@ -1269,13 +1260,7 @@ def redacted_request_text_entries(model_call_details: Mapping[str, object]) -> M
 def _redacted_responses_api_response(
     response: Mapping[str, object], *, redact_instructions: bool = True
 ) -> Mapping[str, object]:
-    output: Final = response.get("output")
-    redacted: Final = {
-        **response,
-        "output": _redact_responses_api_output_dict(_RESPONSE_ITEMS.validate_python(output), REDACTED_BY_LITELLM)
-        if isinstance(output, list)
-        else output,
-    }
+    redacted: Final = {**response, "output": _redacted_output(response.get("output"))}
     return _with_redacted_request_fields(redacted) if redact_instructions else redacted
 
 
@@ -1290,7 +1275,7 @@ def _redacted_response_dict(response: Mapping[str, object], *, redact_instructio
 
 def _redact_chat_response_dict(response: Mapping[str, object]) -> None:
     choices: Final = response.get("choices")
-    if isinstance(choices, list):
+    if isinstance(choices, (list, tuple)):
         _redact_model_response_dict_choices(choices, REDACTED_BY_LITELLM)
     _redact_prompt_derived_fields(response)
     _redact_bedrock_guardrail_trace(response)
@@ -1306,6 +1291,15 @@ def redacted_standard_logging_payload(
     return _redact_standard_logging_object(payload, keep_mcp_tool_call=keep_mcp_tool_call)
 
 
+def _standard_logging_copy(payload: Mapping[str, object]) -> Mapping[str, object]:
+    """A copy to redact. When part of the payload refuses to be copied, the response is replaced whole and every other
+    field the redaction touches is rebuilt at the top level, so the caller's payload is never edited."""
+    try:
+        return _logged_copy(dict(payload))
+    except DEEPCOPY_REFUSALS:
+        return {**payload, "response": None if payload.get("response") is None else {"text": REDACTED_BY_LITELLM}}
+
+
 def _redact_standard_logging_object(
     payload: Mapping[str, object],
     *,
@@ -1313,7 +1307,7 @@ def _redact_standard_logging_object(
     call_type: object = None,
     keep_mcp_tool_call: bool = False,
 ) -> dict[str, object]:
-    standard_logging_object: Final = _logged_copy(without_classifier_audit(payload))
+    standard_logging_object: Final = dict(_standard_logging_copy(without_classifier_audit(payload)))
     redacted_str: Final = REDACTED_BY_LITELLM
 
     if standard_logging_object.get("messages") is not None:
@@ -1357,10 +1351,12 @@ def _redact_standard_logging_object(
 def _redact_tool_calls_dict(message: Mapping[str, object]) -> None:
     """Redact tool call / function_call arguments in a dict-form message or delta."""
     tool_calls: Final = message.get("tool_calls")
-    if isinstance(tool_calls, list):
+    if isinstance(tool_calls, (list, tuple)):
         for tool_call in tool_calls:
             if isinstance(tool_call, dict) and isinstance(tool_call.get("function"), dict):
                 tool_call["function"]["arguments"] = REDACTED_BY_LITELLM
+            if isinstance(tool_call, dict) and "custom" in tool_call:
+                tool_call["custom"] = _redacted_custom_tool(tool_call["custom"])
 
     function_call: Final = message.get("function_call")
     if isinstance(function_call, dict) and "arguments" in function_call:
@@ -1617,9 +1613,16 @@ def perform_redaction(
     if redact_streaming_responses and model_call_details.get("stream", False) is True:
         model_call_details.update(
             {
-                streaming_key: _redact_streaming_response(model_call_details[streaming_key])
-                for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
-                if model_call_details.get(streaming_key) is not None
+                **{
+                    streaming_key: _redact_streaming_response(model_call_details[streaming_key])
+                    for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
+                    if model_call_details.get(streaming_key) is not None
+                },
+                **(
+                    {"complete_response": _redacted_streaming_response_copy(model_call_details["complete_response"])}
+                    if model_call_details.get("complete_response") is not None
+                    else {}
+                ),
             }
         )
 
@@ -1638,7 +1641,10 @@ def perform_redaction(
         if not _is_redactable_response(result):
             return {"text": REDACTED_BY_LITELLM}
 
-        _result: Final = _logged_copy(result)
+        try:
+            _result: Final = _logged_copy(result)
+        except DEEPCOPY_REFUSALS:
+            return {"text": REDACTED_BY_LITELLM}
         if isinstance(_result, (litellm.ModelResponse, litellm.TextCompletionResponse)):
             if hasattr(_result, "choices") and _result.choices is not None:
                 for choice in _result.choices:
@@ -1652,16 +1658,22 @@ def perform_redaction(
             return _redacted_response_dict(_result, redact_instructions=redact_streaming_responses)
         elif isinstance(_result, litellm.ResponsesAPIResponse):
             typed_result: Final = responses_api_response_typed_where_valid(_result)
-            output: Final[object] = getattr(typed_result, "output", None)
-            if isinstance(output, list):
-                _redact_responses_api_output(output)
+            hybrid_choices: Final = attribute_or_none(typed_result, "choices")
+            if isinstance(hybrid_choices, (list, tuple)):
+                _redact_model_response_dict_choices(hybrid_choices, REDACTED_BY_LITELLM)
             # Redact reasoning field in ResponsesAPIResponse
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None
+            output: Final = attribute_or_none(typed_result, "output")
             return typed_result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and typed_result.instructions is not None
-                else {}
+                update={
+                    **({} if output is None else {"output": _redacted_output(output)}),
+                    **(
+                        {"instructions": REDACTED_BY_LITELLM}
+                        if redact_streaming_responses and typed_result.instructions is not None
+                        else {}
+                    ),
+                }
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:

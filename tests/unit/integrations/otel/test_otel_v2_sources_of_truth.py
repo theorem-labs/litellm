@@ -1896,3 +1896,19 @@ def test_upstream_address_port(resource, expected):
     origin yields nothing at all because the redactor rebuilds it without its brackets;
     both are why the mapper gates ``rpc.system`` on the complete pair."""
     assert _upstream_address_port(resource) == expected
+
+
+def test_responses_output_without_text_or_tool_calls_names_each_item_and_never_its_content():
+    data = LLMCallSpanData.from_standard_logging_payload(
+        _responses_payload(
+            [
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque-compacted-state"},
+                {"type": "reasoning", "summary": []},
+            ]
+        ),
+        capture_content=True,
+    )
+
+    assert len(data.choices_out) == 1
+    assert json.loads(data.choices_out[0]["message"]["content"]) == [{"type": "compaction", "id": "cmp_1"}]
+    assert "opaque-compacted-state" not in json.dumps(data.choices_out)

@@ -90,7 +90,8 @@ def _as_gettable(value: object) -> _Gettable | None:
 
 
 def _attr(item: object, name: str, default: object = None) -> object:
-    return getattr(item, name, default)
+    fields: Final = as_str_mapping(item)
+    return fields.get(name, default) if fields is not None else getattr(item, name, default)
 
 
 def _mask_flag(value: object) -> bool:
@@ -414,6 +415,7 @@ class LangfuseOtelLogger(OpenTelemetry):
             _extract_output_items(response_obj)
             or _extract_choices_output(response_obj)
             or _extract_rerank_results(response_obj)
+            or _extract_output_item_stubs(response_obj)
         )
 
     @staticmethod
@@ -844,10 +846,13 @@ def _extract_rerank_results(response_obj: _Gettable) -> str | None:
 
 
 def _extract_output_items(response_obj: _Gettable) -> str | None:
-    items: Final = _response_output(response_obj)
-    rendered: Final = tuple(chain.from_iterable(map(_output_items, items)))
-    logged: Final = rendered or tuple(stub for stub in map(_item_stub, items) if stub)
-    return safe_dumps(list(logged), ensure_ascii=False) if logged else None
+    rendered: Final = tuple(chain.from_iterable(map(_output_items, _response_output(response_obj))))
+    return safe_dumps(list(rendered), ensure_ascii=False) if rendered else None
+
+
+def _extract_output_item_stubs(response_obj: _Gettable) -> str | None:
+    stubs: Final = tuple(stub for stub in map(_item_stub, _response_output(response_obj)) if stub)
+    return safe_dumps(list(stubs), ensure_ascii=False) if stubs else None
 
 
 def _response_output(response_obj: _Gettable) -> tuple[object, ...]:
@@ -861,11 +866,11 @@ def _joined_part_text(parts: tuple[object, ...], part_type: str, field: str) -> 
     return "".join(texts) if texts else None
 
 
-_ITEM_STUB_FIELDS: Final = ("type", "id", "status")
+_ITEM_STUB_FIELDS: Final = ("type", "id")
 
 
-def _item_stub(item: object) -> Mapping[str, object]:
-    return {name: value for name in _ITEM_STUB_FIELDS if (value := _attr(item, name)) is not None}
+def _item_stub(item: object) -> Mapping[str, str]:
+    return {name: value for name in _ITEM_STUB_FIELDS if isinstance(value := _attr(item, name), str)}
 
 
 def _output_items(item: object) -> tuple[dict[str, object], ...]:
@@ -877,7 +882,7 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
         return tuple(
             {"role": "reasoning_summary", "content": _attr(summary, "text")}
             for summary in summaries
-            if hasattr(summary, "text")
+            if _attr(summary, "text") is not None
         )
     if item_type == "message":
         content_items: Final = _attr(item, "content")

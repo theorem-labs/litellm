@@ -1,5 +1,6 @@
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter
@@ -14,7 +15,6 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     has_attributes,
     iter_items,
-    length_of,
     require_attributes,
     subscript,
 )
@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.redact_messages import (
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardLoggingPayload
 
 if TYPE_CHECKING:
@@ -49,26 +50,6 @@ class _SupportsGetWithDefault(Protocol):
 
 class _SupportsPop(Protocol):
     def pop(self, key: str, default: object, /) -> object: ...
-
-
-class _HasType(Protocol):
-    @property
-    def type(self) -> object: ...
-
-
-class _HasSummary(Protocol):
-    @property
-    def summary(self) -> object: ...
-
-
-class _HasText(Protocol):
-    @property
-    def text(self) -> object: ...
-
-
-class _HasContent(Protocol):
-    @property
-    def content(self) -> object: ...
 
 
 def _getter_of(value: object) -> _SupportsGetWithDefault:
@@ -270,37 +251,55 @@ def _set_embedding_outputs(
             )
 
 
+_RESPONSES_TOOL_CALL_ARGUMENT_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
+    {"function_call": "arguments", "custom_tool_call": "input"}
+)
+
+
 def _set_structured_outputs(
     span: "Span",
     response_obj: _SupportsGetWithDefault,
     msg_attrs: type[MessageAttributes],
     span_attrs: type[SpanAttributes],
 ):
-    output_items: Final = response_obj.get("output", [])
-    for i, item in enumerate(iter_items(output_items)):
+    output_items: Final = tuple(iter_items(response_obj.get("output", [])))
+    for i, item in enumerate(output_items):
         prefix = f"{span_attrs.LLM_OUTPUT_MESSAGES}.{i}"
-        if not has_attributes(item, _HasType, "type"):
-            continue
-
-        item_type = item.type
-        if item_type == "reasoning" and has_attributes(item, _HasSummary, "summary"):
-            for summary in iter_items(item.summary):
-                if has_attributes(summary, _HasText, "text"):
-                    safe_set_attribute(
-                        span,
-                        f"{prefix}.{msg_attrs.MESSAGE_REASONING_SUMMARY}",
-                        summary.text,
-                    )
-        elif item_type == "message" and has_attributes(item, _HasContent, "content"):
-            message_content: object = ""
-            content_list = item.content
-            if content_list and length_of(content_list) > 0:
-                first_content = subscript(content_list, 0)
-                message_content = getattr(first_content, "text", "")
-            message_role: object = getattr(item, "role", "assistant")
+        item_type = stream_item_field(item, "type")
+        tool_call = _responses_tool_call(item)
+        if item_type == "reasoning":
+            for summary in stream_item_items(item, "summary"):
+                if (summary_text := stream_item_field(summary, "text")) is not None:
+                    safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_REASONING_SUMMARY}", summary_text)
+        elif item_type == "message" and stream_item_field(item, "content") is not None:
+            message_content = "".join(_part_texts(stream_item_items(item, "content")))
+            message_role: object = stream_item_field(item, "role") or "assistant"
             safe_set_attribute(span, span_attrs.OUTPUT_VALUE, message_content)
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_CONTENT}", message_content)
             safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_ROLE}", message_role)
+        elif tool_call is not None:
+            safe_set_attribute(span, f"{prefix}.{msg_attrs.MESSAGE_ROLE}", "assistant")
+            _emit_message_tool_calls(span, prefix, {"tool_calls": [tool_call]})
+    tool_calls: Final = [call for call in map(_responses_tool_call, output_items) if call is not None]
+    if tool_calls and all(stream_item_field(item, "type") != "message" for item in output_items):
+        safe_set_attribute(span, span_attrs.OUTPUT_VALUE, _summarize_tool_calls_for_output(tool_calls))
+
+
+def _part_texts(parts: Sequence[object]) -> Iterator[str]:
+    output_text_parts: Final = (part for part in parts if stream_item_field(part, "type") == "output_text")
+    return (text for part in output_text_parts if isinstance(text := stream_item_field(part, "text"), str))
+
+
+def _responses_tool_call(item: object) -> Mapping[str, object] | None:
+    item_type: Final = stream_item_field(item, "type")
+    field: Final = _RESPONSES_TOOL_CALL_ARGUMENT_FIELDS.get(item_type) if isinstance(item_type, str) else None
+    if field is None:
+        return None
+    return {
+        "id": stream_item_field(item, "call_id"),
+        "type": "function",
+        "function": {"name": stream_item_field(item, "name"), "arguments": stream_item_field(item, field)},
+    }
 
 
 def _safe_get(obj: object, key: str, default: object = None) -> object:

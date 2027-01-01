@@ -5148,6 +5148,22 @@ class TestTransformResponsesAPIOutput(unittest.TestCase):
         self.assertEqual(result[0]["parts"][0]["name"], "search")
         self.assertEqual(result[0]["parts"][0]["id"], "call_1")
 
+    def test_custom_tool_call_item_renders_like_a_function_call(self):
+        otel = OpenTelemetry()
+        output = [{"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1", "input": "*** Begin Patch"}]
+        result = otel._transform_responses_api_output_to_otel(output)
+        self.assertEqual(
+            result,
+            [
+                {
+                    "role": "assistant",
+                    "parts": [
+                        {"type": "tool_call", "name": "apply_patch", "arguments": "*** Begin Patch", "id": "call_1"}
+                    ],
+                }
+            ],
+        )
+
     def test_function_call_without_call_id(self):
         otel = OpenTelemetry()
         output = [
@@ -9472,3 +9488,60 @@ async def test_async_cache_hit_span_keeps_a_model_name_that_starts_with_its_prov
         await asyncio.sleep(0.05)
 
     assert _llm_span_models(cached_otel_spans) == [(False, None, "openrouter/auto"), (True, True, "openrouter/auto")]
+
+
+def test_semantic_completion_events_render_responses_output() -> None:
+    log_exporter: Final = InMemoryLogExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    handler: Final = OpenTelemetry(
+        config=OpenTelemetryConfig(exporter="console", enable_events=True), logger_provider=logger_provider
+    )
+    handler.message_logging = True
+    reply: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "pong"}]}],
+    }
+
+    span: Final = handler.tracer.start_span("responses")
+    handler._emit_semantic_logs({"messages": [], "litellm_params": {"custom_llm_provider": "openai"}}, reply, span)
+    span.end()
+    handler._logger_provider.force_flush(2000)
+
+    completions: Final = [
+        record.log_record.body
+        for record in log_exporter.get_finished_logs()
+        if (record.log_record.attributes or {}).get("event_name") == "gen_ai.content.completion"
+    ]
+    assert completions == [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}]
+
+
+def test_responses_custom_tool_call_sets_the_flattened_tool_call_attributes() -> None:
+    otel: Final = OpenTelemetry()
+    span: Final = MagicMock()
+    reply: Final = {
+        "id": "resp_ctc",
+        "model": "gpt-4o",
+        "status": "completed",
+        "output": [
+            {"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1", "input": "*** Begin Patch"}
+        ],
+    }
+
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "litellm_params": {"custom_llm_provider": "openai"},
+        "standard_logging_object": {"id": "resp_ctc", "call_type": "responses", "metadata": {}},
+    }
+    otel.set_attributes(span=span, kwargs=kwargs, response_obj=reply)
+
+    attributes: Final = {
+        call.args[0]: call.args[1] for call in span.set_attribute.call_args_list if len(call.args) == 2
+    }
+    flattened: Final = {
+        key: value for key, value in attributes.items() if "function_call" in str(key) or "tool_calls" in str(key)
+    }
+    assert "apply_patch" in flattened.values()
+    assert "*** Begin Patch" in flattened.values()

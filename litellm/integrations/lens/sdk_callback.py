@@ -233,23 +233,6 @@ class LensLogger(OpenTelemetry):
         )
         return super()._transform_messages_to_otel_semantic_conventions(source)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Legacy OTel returns untyped message mappings.
 
-    def _transform_responses_api_output_to_otel(
-        self, output: Iterable[object]
-    ) -> list[dict[str, object]]:  # mutable-ok: the OTel base method declares a list of dicts.
-        def as_function_call(item: object) -> object:
-            if message_field(item, "type") != "custom_tool_call":
-                return item
-            return {
-                "type": "function_call",
-                "name": message_field(item, "name"),
-                "arguments": message_field(item, "input"),
-                "call_id": message_field(item, "call_id"),
-            }
-
-        return super()._transform_responses_api_output_to_otel(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Legacy OTel returns untyped message mappings.
-            map(as_function_call, output) if self.sends_as_gateway else output
-        )
-
     def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
         """With message capture off a gateway trace also leaves out the request metadata that quotes the conversation."""
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}

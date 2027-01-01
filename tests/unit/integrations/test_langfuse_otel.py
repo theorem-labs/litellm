@@ -1206,6 +1206,48 @@ class TestLangfuseOtelResponsesAPI:
             {"role": "assistant", "content": "done"},
         ]
 
+    def test_chat_choice_is_logged_before_an_item_stub(self) -> None:
+        """A reply with a chat choice and only unrendered Responses items logs the chat reply, as before."""
+        response_obj: Final = {
+            "choices": [{"message": {"role": "assistant", "content": "visible reply"}}],
+            "output": [{"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque-state"}],
+        }
+
+        logged: Final = json.dumps(self._logged_output(response_obj))
+
+        assert "visible reply" in logged
+        assert "compaction" not in logged
+
+    def test_dict_output_items_render_like_typed_ones(self) -> None:
+        from openai.types.responses import ResponseCustomToolCall
+
+        items: Final = [
+            ResponseCustomToolCall(
+                call_id="call_1", input="*** Begin Patch", name="apply_patch", type="custom_tool_call"
+            ),
+            ResponseOutputMessage(
+                id="msg_1",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[ResponseOutputText(type="output_text", text="done", annotations=[])],
+            ),
+        ]
+        typed: Final = self._logged_output(ResponsesAPIResponse.model_construct(id="r", created_at=1, output=items))
+
+        assert self._logged_output({"output": [item.model_dump() for item in items]}) == typed
+        assert [entry.get("type", entry.get("role")) for entry in typed] == ["custom_tool_call", "assistant"]
+
+    def test_item_stub_keeps_only_string_type_and_id(self) -> None:
+        response_obj: Final = {
+            "output": [
+                {"type": "compaction", "id": "cmp_1", "status": "completed", "encrypted_content": "x"},
+                {"type": "compaction", "id": {"debug": "provider text"}},
+            ]
+        }
+
+        assert self._logged_output(response_obj) == [{"type": "compaction", "id": "cmp_1"}, {"type": "compaction"}]
+
     @pytest.mark.parametrize(
         ("rendered_items", "as_dict", "expected_types"),
         [

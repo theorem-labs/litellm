@@ -49,7 +49,6 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     TokenDataCheckedFields,
-    _redact_responses_api_output,
     _redacted_responses_api_response,
     fully_redacted_response_obj_for_custom_logger,
     perform_redaction,
@@ -1125,7 +1124,7 @@ class TestPerformRedaction:
         assert redacted["usage"] == {"total_tokens": 1}
         assert redacted["output"][0]["text"] == "redacted-by-litellm"
         assert redacted["output"][1]["content"][0]["text"] == "redacted-by-litellm"
-        assert redacted["output"][1]["content"][1] == "non-dict content item"
+        assert redacted["output"][1]["content"][1] == "redacted-by-litellm"
         assert redacted["output"][2]["summary"][0]["text"] == "redacted-by-litellm"
         assert result["output"][0]["text"] == "top-level result"
 
@@ -1555,7 +1554,7 @@ class TestPerformRedaction:
 
         assert redacted["output"][0]["input"] == "redacted-by-litellm"
         assert redacted["output"][0]["name"] == "grep"
-        assert redacted["output"][1]["input"] == "not-a-custom-input"
+        assert redacted["output"][1] == {"type": "function_call", "name": "get_weather", "call_id": "call_2"}
 
     def test_redacts_responses_api_refusal_parts_dict(self):
         result = {
@@ -1634,73 +1633,63 @@ class TestPerformRedaction:
 
         assert redacted.choices[0].message.content is None
 
-    def test_redacts_responses_api_function_call_arguments_object(self):
-        output_item = SimpleNamespace(
-            type="function_call",
-            name="get_weather",
-            arguments='{"city": "sensitive-city"}',
-            call_id="call_1",
-        )
+    def test_redacts_responses_api_function_call_arguments(self):
+        output_item: Final = {
+            "type": "function_call",
+            "name": "get_weather",
+            "arguments": '{"city": "sensitive-city"}',
+            "call_id": "call_1",
+        }
 
-        _redact_responses_api_output([output_item])
+        redacted: Final = perform_redaction({}, {"output": [output_item]})
 
-        assert output_item.arguments == "redacted-by-litellm"
-        assert output_item.name == "get_weather"
+        assert redacted["output"] == [{**output_item, "arguments": "redacted-by-litellm"}]
 
-    def test_redacts_responses_api_custom_tool_call_input_object(self):
-        output_item = SimpleNamespace(type="custom_tool_call", name="grep", input="-r secret-token", call_id="call_1")
+    def test_redacts_responses_api_custom_tool_call_input(self):
+        output_item: Final = {
+            "type": "custom_tool_call",
+            "name": "grep",
+            "input": "-r secret-token",
+            "call_id": "call_1",
+        }
 
-        _redact_responses_api_output([output_item])
+        redacted: Final = perform_redaction({}, {"output": [output_item]})
 
-        assert output_item.input == "redacted-by-litellm"
-        assert output_item.name == "grep"
+        assert redacted["output"] == [{**output_item, "input": "redacted-by-litellm"}]
 
-    def test_redacts_responses_api_refusal_parts_object(self):
-        refusal = SimpleNamespace(type="refusal", refusal="I cannot share the secret")
-        output_item = SimpleNamespace(type="message", role="assistant", content=[refusal])
+    def test_redacts_responses_api_refusal_parts(self):
+        output_item: Final = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "refusal", "refusal": "I cannot share the secret"}],
+        }
 
-        _redact_responses_api_output([output_item])
+        redacted: Final = perform_redaction({}, {"output": [output_item]})
 
-        assert refusal.refusal == "redacted-by-litellm"
-        assert refusal.type == "refusal"
+        assert redacted["output"][0]["content"] == [{"type": "refusal", "refusal": "redacted-by-litellm"}]
 
-    def test_redacts_response_output_objects_with_top_level_text(self):
-        output_items = [
-            SimpleNamespace(text="top-level output"),
-            "non-dict output item",
+    def test_output_items_without_a_redaction_rule_keep_only_their_naming_fields(self):
+        """An item or part type the redactor has no rule for keeps only the fields that name it."""
+        output: Final = [
+            {
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "name": "lookup",
+                "server_label": "docs",
+                "arguments": "secret",
+                "status": {"detail": "secret"},
+            },
+            {"type": "message", "role": "assistant", "content": [{"type": "output_audio", "transcript": "secret"}]},
         ]
 
-        _redact_responses_api_output(output_items)
+        redacted: Final = perform_redaction({}, {"output": output})
 
-        assert output_items[0].text == "redacted-by-litellm"
-        assert output_items[1] == "non-dict output item"
-
-    def test_preserves_none_text_in_responses_output(self):
-        from litellm.litellm_core_utils.redact_messages import _redact_responses_api_output_dict
-
-        none_item = SimpleNamespace(type="output_text", text=None, content=[SimpleNamespace(text=None)])
-        real_item = SimpleNamespace(type="output_text", text="real answer", content=[SimpleNamespace(text="real part")])
-
-        _redact_responses_api_output([none_item, real_item])
-
-        assert none_item.text is None
-        assert none_item.content[0].text is None
-        assert real_item.text == "redacted-by-litellm"
-        assert real_item.content[0].text == "redacted-by-litellm"
-
-        none_dict = {"type": "output_text", "text": None, "content": [{"text": None}]}
-        real_dict = {"type": "output_text", "text": "real answer", "content": [{"text": "real part"}]}
-
-        redacted: Final = _redact_responses_api_output_dict([none_dict, real_dict], "redacted-by-litellm")
-
-        assert redacted == [
-            {"type": "output_text", "text": None, "content": [{"text": None}]},
-            {"type": "output_text", "text": "redacted-by-litellm", "content": [{"text": "redacted-by-litellm"}]},
+        assert redacted["output"] == [
+            {"type": "mcp_call", "id": "mcp_1", "name": "lookup", "server_label": "docs"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_audio"}]},
         ]
-        assert none_dict == {"type": "output_text", "text": None, "content": [{"text": None}]}
-        assert real_dict == {"type": "output_text", "text": "real answer", "content": [{"text": "real part"}]}
 
-    def test_skips_non_dict_response_output_items(self):
+    def test_non_object_response_output_items_are_replaced_by_the_marker(self):
         result = {
             "output": [
                 "non-dict output item",
@@ -1710,8 +1699,34 @@ class TestPerformRedaction:
 
         redacted = perform_redaction({}, result)
 
-        assert redacted["output"][0] == "non-dict output item"
+        assert redacted["output"][0] == "redacted-by-litellm"
         assert redacted["output"][1]["content"][0]["text"] == "redacted-by-litellm"
+
+    def test_preserves_none_text_in_responses_output_and_leaves_the_input_alone(self):
+        none_item: Final = {"type": "message", "text": None, "content": [{"type": "output_text", "text": None}]}
+        real_item: Final = {"type": "message", "text": "real", "content": [{"type": "output_text", "text": "part"}]}
+        original: Final = copy.deepcopy([none_item, real_item])
+
+        redacted: Final = perform_redaction({}, {"output": [none_item, real_item]})
+
+        assert redacted["output"] == [
+            none_item,
+            {
+                "type": "message",
+                "text": "redacted-by-litellm",
+                "content": [{"type": "output_text", "text": "redacted-by-litellm"}],
+            },
+        ]
+        assert [none_item, real_item] == original
+
+    @pytest.mark.parametrize("output", ["string output secret", {"text": "object output secret"}])
+    def test_non_list_responses_output_is_replaced_by_the_marker(self, output: object):
+        assert perform_redaction({}, {"output": output})["output"] == "redacted-by-litellm"
+
+    def test_non_list_message_content_is_replaced_by_the_marker(self):
+        redacted: Final = perform_redaction({}, {"output": [{"type": "message", "content": "content secret"}]})
+
+        assert redacted["output"] == [{"type": "message", "content": "redacted-by-litellm"}]
 
     def test_redacts_responses_api_response_object(self):
         response = mock_responses_api_response("sensitive output")
@@ -5577,3 +5592,205 @@ def test_responses_output_beside_chat_choices_is_redacted() -> None:
     assert _RESPONSE_DICT_SECRET not in json.dumps(perform_redaction({}, response))
     assert _RESPONSE_DICT_SECRET not in json.dumps(redacted_standard_logging_payload({"response": response})["response"])
     assert _RESPONSE_DICT_SECRET in json.dumps(response)
+
+def test_tuple_chat_choices_beside_responses_output_are_redacted() -> None:
+    """A logged dict whose choices are a tuple is redacted on both sides, like one whose choices are a list."""
+    response: Final = {
+        **_responses_result_dict(with_choices=False),
+        "choices": ({"message": {"role": "assistant", "content": _RESPONSE_DICT_SECRET}},),
+    }
+
+    assert _RESPONSE_DICT_SECRET not in repr(perform_redaction({}, copy.deepcopy(response)))
+    assert _RESPONSE_DICT_SECRET not in repr(redacted_standard_logging_payload({"response": response})["response"])
+
+
+def _typed_item_with_read_only_field() -> object:
+    from openai.types.responses import ResponseCustomToolCall
+
+    return ResponseCustomToolCall.model_construct(
+        call_id="call_1",
+        input=_RESPONSE_DICT_SECRET,
+        name="apply_patch",
+        type="custom_tool_call",
+        provider_fields=MappingProxyType({"region": "us"}),
+    )
+
+
+@pytest.mark.parametrize("entry_point", ["result", "streaming_slot", "standard_payload"])
+def test_typed_item_that_refuses_deepcopy_is_redacted(entry_point: str) -> None:
+    """An output item holding an object deepcopy refuses is still redacted, on every entry point."""
+    response: Final = {"id": "resp_dict", "output": [_typed_item_with_read_only_field()]}
+    match entry_point:
+        case "result":
+            logged: object = perform_redaction({}, response)
+        case "streaming_slot":
+            details: Final[dict[str, object]] = {"stream": True, "complete_streaming_response": response}
+            perform_redaction(details, None)
+            logged = details["complete_streaming_response"]
+        case _:
+            logged = redacted_standard_logging_payload({"response": response})["response"]
+
+    assert _RESPONSE_DICT_SECRET not in repr(logged)
+
+
+@pytest.mark.parametrize("slot", ["complete_streaming_response", "complete_response"])
+def test_typed_responses_reply_with_choices_in_a_streamed_slot_is_redacted(slot: str) -> None:
+    """A typed Responses reply that also carries choices has its output and choices redacted on both paths."""
+    from openai.types.responses import ResponseCustomToolCall
+
+    reply: Final = litellm.ResponsesAPIResponse(
+        id="resp_typed",
+        created_at=1,
+        output=[
+            ResponseCustomToolCall(
+                call_id="call_1", input=_RESPONSE_DICT_SECRET, name="apply_patch", type="custom_tool_call"
+            )
+        ],
+        choices=[{"index": 0, "message": {"role": "assistant", "content": f"choice {_RESPONSE_DICT_SECRET}"}}],
+    )
+    shared: Final = {"stream": True, slot: reply}
+    opted_out: Final = redacted_model_call_details_for_custom_logger(shared, CustomLogger(message_logging=False))
+
+    assert _RESPONSE_DICT_SECRET not in repr(opted_out[slot])
+
+    perform_redaction(shared, None)
+
+    assert _RESPONSE_DICT_SECRET not in repr(shared[slot])
+
+
+def test_dict_item_inside_a_typed_responses_reply_is_redacted() -> None:
+    reply: Final = litellm.ResponsesAPIResponse.model_construct(
+        id="resp_typed",
+        created_at=1,
+        output=[
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": _RESPONSE_DICT_SECRET}],
+            }
+        ],
+    )
+
+    assert _RESPONSE_DICT_SECRET not in repr(perform_redaction({}, reply))
+
+
+_LEAKED: Final = "text-that-must-not-reach-a-redacted-log"
+
+
+def _logged_text(value: object) -> str:
+    from pydantic_core import to_jsonable_python
+
+    return json.dumps(to_jsonable_python(value, serialize_unknown=True))
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param(
+            {"role": "assistant", "content": [{"type": "output_text", "text": _LEAKED}], "note": _LEAKED},
+            id="item_without_type",
+        ),
+        pytest.param(
+            {"type": "message", "role": "assistant", "content": [{"text": _LEAKED, "note": _LEAKED}]},
+            id="part_without_type",
+        ),
+        pytest.param(
+            {"type": "message", "role": "assistant", "content": [], "note": _LEAKED}, id="message_with_unlisted_field"
+        ),
+        pytest.param({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": _LEAKED}, id="reasoning"),
+        pytest.param(
+            {"type": "message", "role": "assistant", "content": [], "status": {"detail": _LEAKED}},
+            id="naming_field_that_is_not_a_string",
+        ),
+        pytest.param({"type": "web_search_call", "id": "ws_1", "action": _LEAKED}, id="scalar_web_search_action"),
+        pytest.param(
+            {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "q", "note": _LEAKED}},
+            id="web_search_action_with_unlisted_field",
+        ),
+    ],
+)
+@pytest.mark.parametrize("typed", [False, True], ids=["dict_reply", "typed_reply"])
+def test_redacted_output_items_keep_only_allowlisted_fields(item: dict[str, object], typed: bool) -> None:
+    import litellm
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+    reply: Final = {"id": "resp_1", "object": "response", "created_at": 1, "output": [item]}
+    redacted: Final = perform_redaction({}, litellm.ResponsesAPIResponse(**reply) if typed else reply)
+
+    logged: Final = json.loads(_logged_text(redacted))
+    assert logged["output"][0].get("type") == item.get("type")
+    assert _LEAKED not in _logged_text(redacted)
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_redaction_replaces_custom_tool_input_in_chat_choices(container: type) -> None:
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+    tool_call: Final = {"id": "call_1", "type": "custom", "custom": {"name": "run_shell", "input": _LEAKED}}
+    message: Final = {"role": "assistant", "tool_calls": container([tool_call])}
+    reply: Final = {"id": "resp_1", "choices": [{"index": 0, "message": message}]}
+
+    redacted: Final = perform_redaction({}, reply)
+
+    assert redacted["choices"][0]["message"]["tool_calls"][0]["custom"] == {
+        "name": "run_shell",
+        "input": "redacted-by-litellm",
+    }
+
+
+def test_redaction_logs_the_marker_when_the_reply_refuses_every_copy() -> None:
+    import litellm
+    from pydantic import BaseModel, ConfigDict
+
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+    class _RefusesCopy(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        kind: str = "blob"
+
+        def __deepcopy__(self, memo: dict[int, object]) -> "_RefusesCopy":
+            raise TypeError("this object cannot be copied")
+
+    response: Final = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": _LEAKED}}])
+    response.choices[0].message.provider_specific_fields = {"blob": _RefusesCopy()}
+
+    redacted: Final = perform_redaction({}, response)
+
+    assert redacted == {"text": "redacted-by-litellm"}
+    assert response.choices[0].message.content == _LEAKED
+
+
+def test_redacting_the_complete_response_slot_leaves_the_reply_it_held_unchanged() -> None:
+    import litellm
+
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+    reply: Final = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": _LEAKED}}])
+    details: Final[dict[str, object]] = {"stream": True, "complete_response": reply}
+
+    perform_redaction(details, None)
+
+    assert _LEAKED not in _logged_text(details["complete_response"])
+    assert reply.choices[0].message.content == _LEAKED
+
+
+def test_redaction_leaves_a_custom_tool_call_that_refuses_copies_unchanged() -> None:
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+
+    class _RefusesCopy:
+        def __init__(self) -> None:
+            self.name = "run_shell"
+            self.input = _LEAKED
+
+        def __deepcopy__(self, memo: dict[int, object]) -> "_RefusesCopy":
+            raise TypeError("this object cannot be copied")
+
+    custom: Final = _RefusesCopy()
+    tool_call: Final = {"id": "call_1", "type": "custom", "custom": custom}
+    reply: Final = {"id": "resp_1", "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [tool_call]}}]}
+
+    redacted: Final = perform_redaction({}, reply)
+
+    assert custom.input == _LEAKED
+    logged_custom: Final = redacted["choices"][0]["message"]["tool_calls"][0]["custom"]
+    assert (logged_custom["input"] if isinstance(logged_custom, dict) else logged_custom.input) == "redacted-by-litellm"
