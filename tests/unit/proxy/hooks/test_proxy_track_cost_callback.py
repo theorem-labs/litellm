@@ -3535,6 +3535,123 @@ async def test_a_retry_that_never_connected_is_not_billed_when_a_fallback_answer
     assert _request_ids(rows) == [_RETRIED_CALL_ID, *_attempt_rows(1)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("status", [408, 504, 500])
+@pytest.mark.parametrize("hop", ["retry", "fallback"])
+async def test_an_error_answer_between_read_timeouts_is_not_billed_as_a_read_timeout(status: int, hop: str) -> None:
+    answer: Final = httpx.Response(status, json={"error": {"message": "the provider answered with an error"}})
+    first: Final = httpx.ReadTimeout("the first attempt timed out")
+    last: Final = httpx.ReadTimeout("the last attempt timed out")
+    rows: Final = await (
+        _spend_rows(_retrying_router(2), (first, answer, last))
+        if hop == "retry"
+        else _spend_rows(_falling_back_router(1), (first, httpx.ReadTimeout("the retry timed out"), answer, last))
+    )
+
+    timed_out_before_the_last: Final = 1 if hop == "retry" else 2
+    assert _request_ids(rows) == sorted([_RETRIED_CALL_ID, *_attempt_rows(timed_out_before_the_last)])
+
+
+def _chained_fallback_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            _deployment("retried", "dep-retried"),
+            _deployment("backup", "dep-backup"),
+            _deployment("third", "dep-third"),
+        ],
+        fallbacks=[{"retried": ["backup"]}, {"backup": ["third"]}],
+        num_retries=0,
+        retry_after=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("status", [408, 504, 500])
+async def test_an_error_answer_from_a_fallback_is_not_billed_as_the_read_timeout_before_it(status: int) -> None:
+    answer: Final = httpx.Response(status, json={"error": {"message": "the provider answered with an error"}})
+    rows: Final = await _spend_rows(
+        _chained_fallback_router(), (httpx.ReadTimeout("the first group timed out"), answer, _chat_answer())
+    )
+
+    assert _request_ids(rows) == sorted([_RETRIED_CALL_ID, *_attempt_rows(1)])
+
+
+def _fallback_reply(kind: str) -> httpx.Response | httpx.TimeoutException:
+    replies: Final = {
+        "read timeout": httpx.ReadTimeout("the attempt timed out reading the answer"),
+        "connect timeout": httpx.ConnectTimeout("the attempt never connected"),
+        "408": httpx.Response(408, json={"error": {"message": "the provider answered 408"}}),
+        "answer": _chat_answer(),
+    }
+    return replies[kind]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize(
+    ("first", "last"), [("read timeout", "408"), ("408", "read timeout"), ("connect timeout", "408")]
+)
+async def test_a_fallback_without_retries_bills_its_final_attempt_by_its_own_error(first: str, last: str) -> None:
+    rows: Final = await _spend_rows(_falling_back_router(0), (_fallback_reply(first), _fallback_reply(last)))
+
+    assert _request_ids(rows) == sorted([_RETRIED_CALL_ID, *_attempt_rows(int(first == "read timeout"))])
+    assert (dict(rows)[_RETRIED_CALL_ID] > 0) is (last == "read timeout")
+
+
+def _same_deployment_fallback_router(num_retries: int, reached_by: str) -> litellm.Router:
+    model_lists: Final = {
+        "alias": [_deployment("retried", "dep-retried")],
+        "shared id": [_deployment("retried", "dep-shared"), _deployment("backup", "dep-shared")],
+    }
+    return litellm.Router(
+        model_list=model_lists[reached_by],
+        model_group_alias={"backup": "retried"} if reached_by == "alias" else {},
+        fallbacks=[{"retried": ["backup"]}],
+        num_retries=num_retries,
+        retry_after=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("reached_by", ["alias", "shared id"])
+@pytest.mark.parametrize(
+    ("num_retries", "replies"),
+    [
+        (1, ("read timeout", "408", "408", "read timeout")),
+        (0, ("408", "read timeout")),
+        (0, ("read timeout", "read timeout")),
+        (0, ("read timeout", "408")),
+    ],
+)
+async def test_a_fallback_to_the_same_deployment_bills_each_attempt_by_its_own_error(
+    reached_by: str, num_retries: int, replies: tuple[str, ...]
+) -> None:
+    """A fallback group can reach the deployment the request just left, through an alias or a shared deployment
+    id, so its attempts repeat the earlier group's deployment and retry counts. Every attempt that timed out
+    reading the answer is still billed once, and the final row by the final attempt's own error."""
+    rows: Final = await _spend_rows(
+        _same_deployment_fallback_router(num_retries, reached_by), tuple(map(_fallback_reply, replies))
+    )
+
+    assert _request_ids(rows) == sorted([_RETRIED_CALL_ID, *_attempt_rows(replies[:-1].count("read timeout"))])
+    assert (dict(rows)[_RETRIED_CALL_ID] > 0) is (replies[-1] == "read timeout")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("reached_by", ["alias", "shared id"])
+async def test_a_fallback_to_the_same_deployment_that_answers_bills_each_earlier_read_timeout(reached_by: str) -> None:
+    replies: Final = ("read timeout", "408", "read timeout", "answer")
+    rows: Final = await _spend_rows(
+        _same_deployment_fallback_router(1, reached_by), tuple(map(_fallback_reply, replies))
+    )
+
+    assert _request_ids(rows) == sorted([_RETRIED_CALL_ID, *_attempt_rows(2)])
+
+
 def _unpriced_router() -> litellm.Router:
     litellm_params: Final = {
         "model": "openai/model-without-a-price",
@@ -3760,12 +3877,13 @@ async def test_a_failed_answer_mapped_to_a_timeout_is_billed_once_from_its_own_u
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
-async def test_an_earlier_read_timeout_is_billed_next_to_another_attempts_reported_usage():
+@pytest.mark.parametrize("error_code", ["server_error", "vector_store_timeout"])
+async def test_an_earlier_read_timeout_is_billed_next_to_another_attempts_reported_usage(error_code: str) -> None:
     rows: Final = await _failed_responses_request_rows(
         2,
         (
             httpx.ReadTimeout("the first attempt timed out"),
-            _failed_responses_answer("server_error"),
+            _failed_responses_answer(error_code),
             httpx.ReadTimeout("the last attempt timed out"),
         ),
     )

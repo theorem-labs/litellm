@@ -1158,20 +1158,28 @@ def _record_deployment_id(record: Mapping[str, object]) -> str | None:
 
 
 def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | None]:
-    """What tells one provider call from another across the request: the deployment that served it
-    and the retry count within its model group. Two records with the same identity describe the
-    same call (the fallback handler re-logs the attempt that exhausted the previous group)."""
+    """The deployment that served a call and its retry count within its model group. A fallback hop can reach the
+    same deployment again with the count restarted at 0, so the identity alone cannot tell two calls apart."""
     attempted_retries: Final = record.get("attempted_retries")
     return _record_deployment_id(record), attempted_retries if isinstance(attempted_retries, int) else None
+
+
+def _final_attempt_record(
+    records: tuple[Mapping[str, object], ...], final_identity: tuple[str | None, int | None]
+) -> Mapping[str, object] | None:
+    """The router's record of the attempt the request ended on. The router records each attempt once, when it
+    fails, so that record is the newest one and carries the request's own identity."""
+    newest: Final = records[-1] if records else None
+    return newest if newest is not None and _attempt_identity(newest) == final_identity else None
 
 
 def _timed_out_earlier_records(
     litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None]
 ) -> tuple[Mapping[str, object], ...]:
     """The read-timeout breadcrumbs for calls other than the final attempt, one per provider call."""
-    return tuple(
-        record for record in _read_timeout_records(litellm_params) if _attempt_identity(record) != final_identity
-    )
+    records: Final = _retry_attempt_records(litellm_params)
+    final_record: Final = _final_attempt_record(records, final_identity)
+    return tuple(record for record in records if record is not final_record and record.get("read_timeout") is True)
 
 
 def _record_pricing(
@@ -1235,9 +1243,8 @@ def _billed_earlier_attempts(
 ) -> tuple[BilledFailedAttempt, ...]:
     """Every earlier retry attempt the provider also billed. The router records one
     ``RetryAttemptRecord`` per failed attempt in ``metadata.previous_models``, the final attempt
-    included, which the failure row itself bills. The final attempt is the record with the
-    request's own deployment and retry count (``attempted_retries`` restarts at 0 after a fallback
-    hop, so the count alone cannot tell the groups apart). An earlier attempt the router saw time
+    included, which the failure row itself bills. The final attempt is the newest record when it
+    has the request's own deployment and retry count. An earlier attempt the router saw time
     out reading the answer had the same prompt accepted by its deployment, so it is billed like the
     final attempt, at that deployment's input rate (else the cost map's rate for the record's own
     ``base_model`` or model, which a fallback hop can make a different model than the final one).
@@ -1261,10 +1268,7 @@ def _final_attempt_billed(
 ) -> bool:
     """Whether the provider billed the attempt the request ended on. After a retry the raised error's chain
     reaches only the first attempt's transport error, so the router's record of the final attempt decides."""
-    final_record: Final = next(
-        (record for record in _retry_attempt_records(litellm_params) if _attempt_identity(record) == final_identity),
-        None,
-    )
+    final_record: Final = _final_attempt_record(_retry_attempt_records(litellm_params), final_identity)
     return provider_billed if final_record is None else final_record.get("read_timeout") is True
 
 
@@ -1277,12 +1281,7 @@ def _str_keyed_dict(value: object) -> Mapping[str, object] | None:
 
 def _read_timeout_records(litellm_params: Mapping[str, object] | None) -> tuple[Mapping[str, object], ...]:
     """The retry breadcrumbs of attempts the router saw time out reading the answer, one per provider call."""
-    by_identity: Final = {
-        _attempt_identity(record): record
-        for record in _retry_attempt_records(litellm_params)
-        if record.get("read_timeout") is True
-    }
-    return tuple(by_identity.values())
+    return tuple(record for record in _retry_attempt_records(litellm_params) if record.get("read_timeout") is True)
 
 
 def earlier_read_timeouts(model_call_details: Mapping[str, object]) -> tuple[BilledFailedAttempt, ...]:
