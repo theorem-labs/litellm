@@ -581,6 +581,13 @@ def mask_api_base_credentials(api_base: str) -> str:
 
 
 FAILED_ATTEMPTS_SPEND_KEY: Final = "failed_attempts_spend"
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
+    {FAILED_ATTEMPTS_SPEND_KEY, "failed_attempts_usage", "combined_usage_object", "response_cost"}
+)
+
+
+def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1153,8 +1160,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **self.optional_params,
-                **additional_params,
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(additional_params)),
             }
         )
 
