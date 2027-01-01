@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast, get_type_hints
 
 import httpx
 from openai.types.responses import ResponseReasoningItem
@@ -48,6 +48,20 @@ if TYPE_CHECKING:
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj = Any
+
+_ERROR_BODY: Final = TypeAdapter(dict[str, object])
+
+
+def _provider_error_object(
+    error_message: str,
+) -> dict[str, object] | None:  # mutable-ok: BaseLLMException.body is a dict
+    try:
+        decoded: Final = _ERROR_BODY.validate_json(error_message)
+    except ValidationError:
+        return None
+    nested: Final = decoded.get("error")
+    return _ERROR_BODY.validate_python(nested) if isinstance(nested, dict) else None
+
 
 _NO_TOOL_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 _MODEL_FAMILIES_REJECTING_TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("gpt-4", "gpt-3.5", "chatgpt-4o", "o1", "o3", "o4")
@@ -111,6 +125,8 @@ def _json_object_body(response: _JsonObjectResponse) -> dict[str, object]:
 
 
 class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
+    relays_provider_error_object: ClassVar[bool] = True
+
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.OPENAI
@@ -631,6 +647,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         response.hidden_params["additional_headers"] = processed_headers
         response.hidden_params["headers"] = raw_response_headers
         return response
+
+    def provider_error_body(
+        self,
+        error_message: str,
+    ) -> dict[str, object] | None:  # mutable-ok: BaseLLMException.body is a dict
+        return _provider_error_object(error_message) if self.relays_provider_error_object else None
 
     def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:
         litellm_params = litellm_params or GenericLiteLLMParams()

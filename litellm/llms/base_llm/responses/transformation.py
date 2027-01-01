@@ -250,7 +250,14 @@ class BaseResponsesAPIConfig(ABC):
             status_code=status_code,
             message=error_message,
             headers=headers,
+            body=self.provider_error_body(error_message),
         )
+
+    def provider_error_body(
+        self,
+        error_message: str,
+    ) -> dict[str, object] | None:  # mutable-ok: BaseLLMException.body is a dict
+        return None
 
     def should_fake_stream(
         self,

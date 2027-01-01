@@ -1,4 +1,4 @@
-from typing import Final
+from typing import ClassVar, Final
 
 import httpx
 
@@ -24,6 +24,8 @@ def _responses_url(api_base: str) -> str:
 
 
 class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
+    relays_provider_error_object: ClassVar[bool] = True
+
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.AZURE_AI
