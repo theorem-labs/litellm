@@ -1,3 +1,4 @@
+import functools
 import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
@@ -123,7 +124,8 @@ class PassThroughStreamingHandler:
         # the tinyfish poller writes the one authoritative row; a failure row here would collide on its request_id
         if endpoint_type == EndpointType.TINYFISH and sse_poller_spawned(litellm_logging_obj):
             return
-        await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
+        record_usage: Final = functools.partial(
+            PassThroughStreamingHandler._record_partial_usage_for_failure,
             litellm_logging_obj=litellm_logging_obj,
             endpoint_type=endpoint_type,
             request_body=request_body,
@@ -131,11 +133,27 @@ class PassThroughStreamingHandler:
             stream_context=stream_context,
             relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
+        log_failure: Final = functools.partial(
+            PassThroughStreamingHandler._enqueue_failure_dispatch,
+            litellm_logging_obj,
+            exception,
+            traceback.format_exc(),
+        )
+        parked: Final = ParkedStreamFailure(record_usage=record_usage, log_failure=log_failure)
+        if litellm_logging_obj.park_stream_failure(parked) is True:
+            return
+        await asyncify(record_usage)()
         litellm_logging_obj.record_attempt_failure(exception)
+        log_failure()
+
+    @staticmethod
+    def _enqueue_failure_dispatch(
+        litellm_logging_obj: LiteLLMLoggingObj, exception: Exception, traceback_text: str
+    ) -> None:
         try:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=litellm_logging_obj.dispatch_failure_handlers(
-                    exception, traceback.format_exc(), prefer_async_handlers=True
+                    exception, traceback_text, prefer_async_handlers=True
                 )
             )
         except Exception as e:
@@ -348,6 +366,30 @@ class PassThroughStreamingHandler:
         return append_and_read_frame
 
     @staticmethod
+    def _left_usage_to_replacement(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        request_body: dict[str, object],  # mutable-ok: passed on to _record_partial_usage_for_failure
+        raw_bytes: Sequence[bytes],
+        status_code: int,
+        stream_context: PassThroughStreamContext,
+        relayed_to_client: bool,
+    ) -> bool:
+        """Whether the router closed this stream to replace its attempt. Its usage so far is then recorded for the
+        replacement to carry onto the attempt's own spend row, in place of this stream's own log."""
+        if litellm_logging_obj.is_closing_replaced_stream_attempt() is not True or status_code >= 400:
+            return False
+        PassThroughStreamingHandler._record_partial_usage_for_failure(
+            litellm_logging_obj=litellm_logging_obj,
+            endpoint_type=endpoint_type,
+            request_body=request_body,
+            raw_bytes=raw_bytes,
+            stream_context=stream_context,
+            relayed_to_client=relayed_to_client,
+        )
+        return True
+
+    @staticmethod
     async def chunk_processor(
         response: httpx.Response,
         request_body: dict | None,
@@ -515,7 +557,28 @@ class PassThroughStreamingHandler:
             # _log_passthrough_upstream_failure); logging them again here as
             # a success would double-log the same request.
             superseded: Final = stream is not None and litellm_logging_obj.stream_success_log_superseded(stream)
-            if not logging_scheduled and raw_bytes and response.status_code < 400 and not superseded:
+            left_to_replacement: Final = (
+                not logging_scheduled
+                and PassThroughStreamingHandler._left_usage_to_replacement(
+                    litellm_logging_obj=litellm_logging_obj,
+                    endpoint_type=endpoint_type,
+                    request_body=resolved_request_body,
+                    raw_bytes=raw_bytes,
+                    status_code=response.status_code,
+                    stream_context=PassThroughStreamContext(
+                        passthrough_success_handler_obj=passthrough_success_handler_obj,
+                        url_route=url_route,
+                        start_time=start_time,
+                    ),
+                    relayed_to_client=relayed_to_client,
+                )
+            )
+            if (
+                not (logging_scheduled or left_to_replacement)
+                and raw_bytes
+                and response.status_code < 400
+                and not superseded
+            ):
                 logging_scheduled = True
                 PassThroughStreamingHandler._forward_unclaimed_error_frame(
                     litellm_logging_obj, endpoint_type, raw_bytes, model_name or ""

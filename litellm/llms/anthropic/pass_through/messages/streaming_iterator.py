@@ -409,6 +409,8 @@ class BaseAnthropicMessagesStreamingIterator:
         self.start_time = datetime.now()
         self.completion_start_time: datetime | None = None
         self._stream_end_after_error_frame: tuple[bytes, ...] | None = None
+        self._collected_chunks: Sequence[bytes] = ()
+        self._replaced_by_another_attempt: bool = False
 
     async def _handle_streaming_logging(self, collected_chunks: list[bytes], *, stream_teardown: bool = False):
         """Handle the logging after all chunks have been collected."""
@@ -537,7 +539,9 @@ class BaseAnthropicMessagesStreamingIterator:
                 yield item
         finally:
             client_detached.set()
-            if not reached_end:
+            if self.litellm_logging_obj.is_closing_replaced_stream_attempt() is True:
+                self._leave_usage_to_replacement()
+            elif not reached_end:
                 await self._log_stream_end_after_error_frame(stream_teardown=True)
                 self._dispatch_pending_deferred_logging()
 
@@ -577,6 +581,21 @@ class BaseAnthropicMessagesStreamingIterator:
             )
         )
 
+    def _leave_usage_to_replacement(self) -> None:
+        """The router closed this attempt to replace it. Its usage so far is recorded for the replacement to carry
+        onto the attempt's own spend row, and the attempt bills nothing of its own, now or when the pump ends."""
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+            AnthropicPassthroughLoggingHandler,
+        )
+
+        self._replaced_by_another_attempt = True
+        self._stream_end_after_error_frame = None
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+            litellm_logging_obj=self.litellm_logging_obj,
+            request_body=self.request_body or {},
+            all_chunks=tuple(self._collected_chunks),
+            relayed_to_client=bool(self._collected_chunks),
+        )
     def _dispatch_pending_deferred_logging(self) -> None:
         """Fire deferred billing that a torn-down response would otherwise drop.
 
@@ -602,6 +621,8 @@ class BaseAnthropicMessagesStreamingIterator:
     ) -> None:
         from litellm._logging import verbose_proxy_logger
 
+        if self._replaced_by_another_attempt:
+            return
         try:
             await self._handle_streaming_logging(collected_chunks, stream_teardown=stream_teardown)
         except Exception as exc:  # noqa: BLE001  # billing is best-effort; never crash the pump
@@ -681,6 +702,7 @@ class BaseAnthropicMessagesStreamingIterator:
         from litellm._logging import verbose_proxy_logger
 
         collected_chunks: Final[list[bytes]] = []  # mutable-ok: SSE billing buffer appended to across the drain
+        self._collected_chunks = collected_chunks
         saw_terminal_event = False  # rebind-ok: accumulates across the upstream loop
         saw_error_frame = False  # rebind-ok: accumulates across the upstream loop
         draining_detached = False  # rebind-ok: set once this pump claims a detached-drain slot
@@ -734,7 +756,8 @@ class BaseAnthropicMessagesStreamingIterator:
         collected_chunks: Sequence[bytes],
         exc: Exception,
     ) -> None:
-        """Log the request as failed with its partial usage, then make sure the proxy's failure hook runs once.
+        """Log the request as failed with its partial usage, then make sure the proxy's failure hook runs once. An
+        attempt a router already replaced does neither, since the replacement carries its usage and its failure.
 
         A still-connected client gets the original exception through the queue,
         the relay re-raises it, and the proxy's own failure handling records the
@@ -744,6 +767,8 @@ class BaseAnthropicMessagesStreamingIterator:
         """
         from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 
+        if self._replaced_by_another_attempt:
+            return
         await PassThroughStreamingHandler.schedule_stream_failure_logging(
             litellm_logging_obj=self.litellm_logging_obj,
             endpoint_type=EndpointType.ANTHROPIC,
@@ -755,6 +780,8 @@ class BaseAnthropicMessagesStreamingIterator:
             await client_detached.wait()
             if not _exception_left_unconsumed(queue, exc):
                 return
+        if self._replaced_by_another_attempt:
+            return
         await self._fire_detached_failure_hook(exc)
 
     async def _fire_detached_failure_hook(self, exc: Exception) -> None:

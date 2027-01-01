@@ -755,6 +755,21 @@ def _mid_stream_retry_trigger(error: "MidStreamFallbackError") -> Exception:
     return error.original_exception if error.original_exception is not None else error
 
 
+async def _close_replaced_stream_attempt(attempt: object, kwargs: Mapping[str, object], failure: Exception) -> None:
+    """Closes the stream of an attempt a retry or a fallback takes over before the replacement opens, so the replaced
+    stream leaves its usage for the replacement to carry onto the attempt's own spend row, with this failure."""
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import aclose_if_supported
+
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    closing: Final = (
+        logging_obj.closing_replaced_stream_attempt(failure)
+        if isinstance(logging_obj, LiteLLMLogging)
+        else contextlib.nullcontext()
+    )
+    with anyio.CancelScope(shield=True), contextlib.suppress(BaseException), closing:
+        await aclose_if_supported(attempt)
+
+
 def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, buffered_chunk_count: int) -> bool:
     """
     Whether `chunk` should make Router._aanthropic_messages_streaming_iterator
@@ -5932,6 +5947,7 @@ class Router:
                     model,
                     initial_kwargs,
                     wrapper,
+                    source_iterator,
                 ):
                     yield item
             finally:
@@ -5940,10 +5956,22 @@ class Router:
                 with anyio.CancelScope(shield=True):
                     await _log_unclaimed_forwarded_failure(request_logging)
 
+        async def settled_stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
+            logging_obj: Final = initial_kwargs.get("litellm_logging_obj")
+            settling: Final = (
+                logging_obj.router_settles_stream_failures()
+                if isinstance(logging_obj, LiteLLMLogging)
+                else contextlib.nullcontext()
+            )
+            with settling:
+                async with contextlib.aclosing(stream_with_fallbacks()) as attempts:
+                    async for chunk in attempts:
+                        yield chunk
+
         # Referenced by stream_with_fallbacks via closure - assigned here, before
         # the generator body ever runs, so the reference resolves fine despite
         # being defined textually after the function that captures it.
-        wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator)
+        wrapper: Final = FallbackAwareAnthropicMessagesStream(settled_stream_with_fallbacks(), source_iterator)
         return wrapper
 
     async def _aanthropic_messages_recover_stream_error(
@@ -5954,6 +5982,7 @@ class Router:
         model: str,
         initial_kwargs: dict[str, Any],  # mutable-ok: handed to _aanthropic_messages_fallback_attempt, which mutates it
         wrapper: "FallbackAwareAnthropicMessagesStream",
+        replaced_attempt: object,
     ) -> AsyncGenerator[bytes, None]:
         """Turns a source-iterator failure into a fallback attempt or the error reaching the caller."""
         from litellm.exceptions import MidStreamFallbackError
@@ -5973,6 +6002,9 @@ class Router:
         )
         if fallback_error is None:
             raise stream_error
+        await _close_replaced_stream_attempt(
+            replaced_attempt, initial_kwargs, _mid_stream_retry_trigger(fallback_error)
+        )
         outcome: Final = await self._aanthropic_messages_retry_same_group(fallback_error, initial_kwargs)
         match outcome:
             case _AnthropicStreamRetryOpened(response=retried, attempted_retries=attempted, max_retries=budget):

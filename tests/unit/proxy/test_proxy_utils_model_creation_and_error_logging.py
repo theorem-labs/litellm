@@ -17,6 +17,8 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging, handle_exception_on_
 from litellm.types.guardrails import GuardrailEventHooks
 
 
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from litellm.proxy.utils import get_custom_url, join_paths
@@ -3476,6 +3478,346 @@ async def test_post_call_failure_hook_redacts_traceback_before_callbacks(monkeyp
     assert recorder.received_traceback is not None
     assert provider_key not in recorder.received_traceback
     assert "REDACTED" in recorder.received_traceback
+
+
+class TestAMessagesStreamRetryBillsTheReplacedAttemptOnItsOwnRow:
+    """A /v1/messages stream whose first attempt ends in an overloaded_error frame or a dropped connection before any
+    content, and whose retry answers, through the proxy with the logging worker's tasks run in both orders."""
+
+    FRAME_MESSAGE: Final = "the provider is overloaded"
+    DROP_MESSAGE: Final = "Not enough data to satisfy transfer length header"
+    READ_ERROR: Final = f"Response payload is not completed: <TransferEncodingError: 400, message='{DROP_MESSAGE}.'>"
+
+    class _Events(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.successes: list[tuple[object, object, object, object]] = []
+            self.failures: list[tuple[object, object, object]] = []
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            payload = kwargs["standard_logging_object"]
+            usage = (payload["status"], payload["prompt_tokens"], payload["completion_tokens"])
+            self.successes.append((payload["id"], *usage))
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            payload = kwargs["standard_logging_object"]
+            self.failures.append((payload["id"], payload["prompt_tokens"], payload["completion_tokens"]))
+
+    class _SpendRows:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, object]] = []
+
+        async def update_database(self, **values) -> bool:
+            from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+            payload = get_logging_payload(
+                values["kwargs"], values["completion_response"], values["start_time"], values["end_time"]
+            )
+            self.payloads.append(dict(payload))
+            return True
+
+    @staticmethod
+    def _deployment(provider: str, deployment_id: str) -> dict[str, object]:
+        provider_params: Final = {
+            "anthropic": {
+                "model": "anthropic/claude-sonnet-4-5",
+                "api_base": f"https://{deployment_id}.provider.test",
+                "api_key": "fixture-provider-key",
+            },
+            "bedrock invoke": {
+                "model": "bedrock/us.anthropic.claude-sonnet-5-5",
+                "aws_access_key_id": "fixture-access-key",
+                "aws_secret_access_key": "fixture-secret-key",
+                "aws_region_name": "us-east-1",
+            },
+        }[provider]
+        return {
+            "model_name": "fixture-group",
+            "model_info": {"id": deployment_id},
+            "litellm_params": {
+                **provider_params,
+                "max_retries": 0,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+            },
+        }
+
+    @classmethod
+    def _stream_events(cls, input_tokens: int, output_tokens: int | None) -> tuple[dict[str, object], ...]:
+        message: Final = {
+            "id": "msg_replaced" if output_tokens is None else "msg_retried",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": 1},
+        }
+        message_start: Final = {"type": "message_start", "message": message}
+        if output_tokens is None:
+            return message_start, {"type": "error", "error": {"type": "overloaded_error", "message": cls.FRAME_MESSAGE}}
+        return (
+            message_start,
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "retried reply"}},
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": output_tokens},
+            },
+            {"type": "message_stop"},
+        )
+
+    @staticmethod
+    def _bedrock_event_frame(event: dict[str, object]) -> bytes:
+        """One AWS event stream message of an invoke-with-response-stream body, carrying one Anthropic event."""
+        import base64
+        import json
+        import struct
+        from zlib import crc32
+
+        def header(name: str, value: str) -> bytes:
+            encoded_name, encoded_value = name.encode(), value.encode()
+            name_field = struct.pack("!B", len(encoded_name)) + encoded_name
+            return name_field + struct.pack("!BH", 7, len(encoded_value)) + encoded_value
+
+        payload: Final = json.dumps({"bytes": base64.b64encode(json.dumps(event).encode()).decode()}).encode()
+        headers: Final = (
+            header(":event-type", "chunk")
+            + header(":content-type", "application/json")
+            + header(":message-type", "event")
+        )
+        prelude: Final = struct.pack("!II", 16 + len(headers) + len(payload), len(headers))
+        message: Final = prelude + struct.pack("!I", crc32(prelude)) + headers + payload
+        return message + struct.pack("!I", crc32(message))
+
+    @classmethod
+    def _provider_stream(cls, provider: str, events: tuple[dict[str, object], ...]) -> httpx.Response:
+        import json
+
+        if provider == "anthropic":
+            body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            content=b"".join(cls._bedrock_event_frame(event) for event in events),
+        )
+
+    @classmethod
+    def _cut_off_stream(
+        cls, provider: str, events: tuple[dict[str, object], ...], before_the_drop: Callable[[], Awaitable[None]]
+    ) -> httpx.Response:
+        """The provider sends `events`, then the connection closes short of the declared length."""
+        sent: Final = cls._provider_stream(provider, events)
+
+        async def body() -> AsyncIterator[bytes]:
+            yield sent.content
+            await before_the_drop()
+            raise httpx.ReadError(cls.READ_ERROR)
+
+        return httpx.Response(200, headers=sent.headers, content=body())
+
+    @staticmethod
+    async def _drop_at_once() -> None:
+        return None
+
+    async def _run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: str,
+        drain_in_reverse: bool,
+        first_attempt: httpx.Response | None = None,
+        num_retries: int = 1,
+    ) -> SimpleNamespace:
+        import asyncio
+
+        import respx
+
+        import litellm
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+        from litellm.llms.anthropic.pass_through.messages import streaming_iterator
+        from litellm.proxy import proxy_server
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+        held: list[object] = []
+
+        def hold(async_coroutine) -> None:
+            held.append(async_coroutine)
+
+        events = self._Events()
+        spend_rows = self._SpendRows()
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        for name in ("success_callback", "failure_callback", "input_callback", "service_callback"):
+            monkeypatch.setattr(litellm, name, [])
+        monkeypatch.setattr(litellm, "_async_success_callback", [events])
+        monkeypatch.setattr(litellm, "_async_failure_callback", [events])
+        monkeypatch.setattr(litellm, "callbacks", [events, ProxyDBLogger()])
+        monkeypatch.setattr(proxy_server.proxy_logging_obj, "db_spend_update_writer", spend_rows)
+        router = litellm.Router(
+            model_list=[self._deployment(provider, "dep-1"), self._deployment(provider, "dep-2")],
+            num_retries=num_retries,
+            disable_cooldowns=True,
+        )
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        monkeypatch.setattr(proxy_server, "master_key", "sk-fixture-master")
+        answers = iter(
+            (
+                first_attempt or self._provider_stream(provider, self._stream_events(100, None)),
+                self._provider_stream(provider, self._stream_events(300, 3)),
+            )
+        )
+        body: Final = {
+            "model": "fixture-group",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        }
+        with respx.mock(assert_all_called=False) as provider_mock:
+            provider_mock.route(method="POST", url__startswith="https://").mock(side_effect=lambda _: next(answers))
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://proxy.test"
+            ) as client:
+                reply = await client.post(
+                    "/v1/messages", json=body, headers={"Authorization": "Bearer sk-fixture-master"}
+                )
+            await asyncio.gather(*tuple(streaming_iterator._UPSTREAM_PUMP_TASKS))
+            while held:
+                batch = held[::-1] if drain_in_reverse else held[:]
+                held.clear()
+                for late in batch:
+                    await late
+        return SimpleNamespace(reply=reply, events=events, payloads=spend_rows.payloads)
+
+    @staticmethod
+    async def _daily_counts(payload: dict[str, object]) -> tuple[object, ...]:
+        from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+        daily = await DBSpendUpdateWriter()._common_add_spend_log_transaction_to_daily_transaction(
+            payload=payload, prisma_client=object.__new__(PrismaClient), type="user"
+        )
+        assert daily is not None
+        return (
+            daily["api_requests"],
+            daily["successful_requests"],
+            daily["failed_requests"],
+            daily["prompt_tokens"],
+            daily["completion_tokens"],
+            daily["spend"],
+        )
+
+    async def _assert_replaced_attempt_billed_once_on_its_own_row(
+        self, run: SimpleNamespace, error_class: str, error_message: str
+    ) -> None:
+        import json
+
+        assert "retried reply" in run.reply.text
+        assert run.events.failures == []
+        [(call_id, status, prompt_tokens, completion_tokens)] = run.events.successes
+        assert (status, prompt_tokens, completion_tokens) == ("success", 300, 3)
+        [first_row, second_row] = run.payloads
+        rows = {first_row["request_id"]: first_row, second_row["request_id"]: second_row}
+        assert sorted(rows) == [call_id, f"{call_id}-attempt-0"]
+        answered, replaced = rows[call_id], rows[f"{call_id}-attempt-0"]
+        assert (answered["status"], answered["prompt_tokens"], answered["completion_tokens"]) == ("success", 300, 3)
+        assert (replaced["status"], replaced["prompt_tokens"], replaced["completion_tokens"]) == ("failure", 100, 1)
+        assert replaced["spend"] == pytest.approx(100 * 1e-06 + 1 * 5e-06)
+        replaced_error = json.loads(replaced["metadata"])["error_information"]
+        assert replaced_error["error_class"] == error_class
+        assert error_message in replaced_error["error_message"]
+        assert [await self._daily_counts(answered), await self._daily_counts(replaced)] == [
+            (1, 1, 0, 300, 3, answered["spend"]),
+            (0, 0, 0, 100, 1, replaced["spend"]),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_in_reverse", [False, True])
+    @pytest.mark.parametrize("provider", ["anthropic", "bedrock invoke"])
+    async def test_the_replaced_attempt_is_billed_once_on_its_own_attempt_row_beside_the_retrys_success(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, drain_in_reverse: bool
+    ) -> None:
+        run = await self._run(monkeypatch, provider, drain_in_reverse)
+
+        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "InternalServerError", self.FRAME_MESSAGE)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_in_reverse", [False, True])
+    @pytest.mark.parametrize("provider", ["anthropic", "bedrock invoke"])
+    async def test_an_attempt_whose_connection_drops_after_message_start_is_billed_once_on_its_own_attempt_row(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, drain_in_reverse: bool
+    ) -> None:
+        message_start_only: Final = self._stream_events(100, None)[:1]
+        dropped: Final = self._cut_off_stream(provider, message_start_only, self._drop_at_once)
+
+        run = await self._run(monkeypatch, provider, drain_in_reverse, dropped)
+
+        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "ReadError", self.DROP_MESSAGE)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_in_reverse", [False, True])
+    @pytest.mark.parametrize("router_closes_first", [False, True])
+    async def test_a_connection_drop_after_the_error_frame_keeps_the_frames_error_on_the_replaced_attempt_row(
+        self, monkeypatch: pytest.MonkeyPatch, router_closes_first: bool, drain_in_reverse: bool
+    ) -> None:
+        import asyncio
+
+        from litellm import router as router_module
+
+        may_drop: Final = asyncio.Event()
+        dropped: Final = asyncio.Event()
+        close: Final = router_module._close_replaced_stream_attempt
+
+        async def drop_when_allowed() -> None:
+            await may_drop.wait()
+            dropped.set()
+
+        async def close_in_order(attempt: object, kwargs: Mapping[str, object], failure: Exception) -> None:
+            if router_closes_first:
+                await close(attempt, kwargs, failure)
+                may_drop.set()
+                return
+            may_drop.set()
+            await dropped.wait()
+            for _ in range(50):
+                await asyncio.sleep(0)
+            await close(attempt, kwargs, failure)
+
+        monkeypatch.setattr(router_module, "_close_replaced_stream_attempt", close_in_order)
+        frame_then_drop: Final = self._cut_off_stream(
+            "bedrock invoke", self._stream_events(100, None), drop_when_allowed
+        )
+
+        run = await self._run(monkeypatch, "bedrock invoke", drain_in_reverse, frame_then_drop)
+
+        assert dropped.is_set()
+        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "InternalServerError", self.FRAME_MESSAGE)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["anthropic", "bedrock invoke"])
+    async def test_a_connection_drop_no_retry_replaces_logs_the_requests_failure_with_its_usage(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str
+    ) -> None:
+        import json
+
+        message_start_only: Final = self._stream_events(100, None)[:1]
+        dropped: Final = self._cut_off_stream(provider, message_start_only, self._drop_at_once)
+
+        run = await self._run(monkeypatch, provider, False, dropped, num_retries=0)
+
+        assert run.events.successes == []
+        [(call_id, prompt_tokens, completion_tokens)] = run.events.failures
+        assert (prompt_tokens, completion_tokens) == (100, 1)
+        [row] = run.payloads
+        assert (row["request_id"], row["status"], row["prompt_tokens"], row["completion_tokens"]) == (
+            call_id,
+            "failure",
+            100,
+            1,
+        )
+        assert self.DROP_MESSAGE in json.loads(row["metadata"])["error_information"]["error_message"]
 
 
 class TestPrismaClientTokenAuthBehindThePool:

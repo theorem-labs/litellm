@@ -1,6 +1,7 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import contextlib
 import copy
 import datetime
 import functools
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
@@ -590,6 +591,15 @@ class FailedAttemptSpend:
     exception: Exception | None
 
 
+@dataclass(frozen=True, slots=True)
+class ParkedStreamFailure:
+    """A failure a stream attempt raised while a router reads it. The router's decision settles it: an attempt the
+    router replaces leaves only its usage, for the replacement to carry, and any other attempt logs its failure."""
+
+    record_usage: Callable[[], None]
+    log_failure: Callable[[], None]
+
+
 def failed_attempts_spend(model_call_details: Mapping[str, object]) -> tuple[FailedAttemptSpend, ...]:
     """The usage each earlier attempt of the request was billed for before it failed and the router moved on."""
     carried: Final = model_call_details.get(FAILED_ATTEMPTS_SPEND_KEY)
@@ -841,6 +851,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self._attempt_failures_logged: tuple[tuple[FailureEvent, BaseException], ...] = ()
         self._attempt_failure: Exception | None = None
         self._forwarded_stream_failure: Exception | None = None
+        self._closing_replaced_stream_attempt: bool = False
+        self._router_settles_stream_failures: bool = False
+        self._parked_stream_failure: ParkedStreamFailure | None = None
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self._stream_generation: int = 0
         self._success_log_generation: int = 0
@@ -2486,6 +2499,50 @@ class Logging(LiteLLMLoggingBaseClass):
                 exception=self._attempt_failure,
             ),
         )
+
+    @contextlib.contextmanager
+    def closing_replaced_stream_attempt(self, failure: Exception) -> Generator[None, None, None]:
+        """The window in which the router closes the stream of an attempt a retry or a fallback replaced. The stream
+        records its usage instead of logging it, so the replacement carries that usage and this failure onto the
+        attempt's own spend row."""
+        self._attempt_failure = failure
+        self._closing_replaced_stream_attempt = True
+        try:
+            yield
+        finally:
+            self._closing_replaced_stream_attempt = False
+            self._settle_parked_stream_failure(replaced=True)
+
+    def is_closing_replaced_stream_attempt(self) -> bool:
+        return self._closing_replaced_stream_attempt
+
+    @contextlib.contextmanager
+    def router_settles_stream_failures(self) -> Generator[None, None, None]:
+        """The window in which a router reads stream attempts it may replace. A failure an attempt's stream raises
+        here waits for the router's decision, and whatever the router has not settled when it stops reading is
+        logged as the request's failure."""
+        self._router_settles_stream_failures = True
+        try:
+            yield
+        finally:
+            self._router_settles_stream_failures = False
+            self._settle_parked_stream_failure(replaced=False)
+
+    def park_stream_failure(self, parked: ParkedStreamFailure) -> bool:
+        """Whether a router will settle this stream failure, which then waits for its decision."""
+        if not self._router_settles_stream_failures:
+            return False
+        self._parked_stream_failure = parked
+        return True
+
+    def _settle_parked_stream_failure(self, *, replaced: bool) -> None:
+        parked: Final = self._parked_stream_failure
+        if parked is None:
+            return
+        self._parked_stream_failure = None
+        parked.record_usage()
+        if not replaced:
+            parked.log_failure()
 
     def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
