@@ -3796,6 +3796,23 @@ def _anthropic_text_events(text: str) -> tuple[dict[str, object], ...]:
     )
 
 
+def _text_relayed_before_the_error_frame(reply_text: str) -> str:
+    import json
+
+    events: Final = tuple(
+        json.loads(line.removeprefix("data:")) for line in reply_text.splitlines() if line.startswith("data:")
+    )
+    error_at: Final = next(index for index, event in enumerate(events) if event["type"] == "error")
+    deltas: Final = tuple(event.get("delta") or {} for event in events[:error_at])
+    return "".join(delta["text"] for delta in deltas if delta.get("type") == "text_delta")
+
+
+def _relayed_output_tokens(relayed: str) -> int:
+    from litellm import token_counter
+
+    return token_counter(model="claude-sonnet-4-5", text=relayed, count_response_tokens=True)
+
+
 def _bedrock_invoke_event_frame(event: dict[str, object]) -> bytes:
     """One AWS event stream message of an invoke-with-response-stream body, carrying one Anthropic event."""
     import base64
@@ -4188,9 +4205,12 @@ class TestOneFailureEventPerProxyRequest:
         (failure,) = run.events.failures
         assert "the provider ended the stream" in str(failure[1])
         assert (run.rows, run.events.successes) == ([failure], 0)
+        relayed: Final = _text_relayed_before_the_error_frame(run.reply.text)
+        assert relayed == ("" if ending == "rejected after a retried drop" else "partial reply")
         placeholder_output_tokens: Final = 1
+        output_tokens: Final = _relayed_output_tokens(relayed) if relayed else placeholder_output_tokens
         assert failure[2:] == pytest.approx(
-            (input_tokens + placeholder_output_tokens, input_tokens * 1e-06 + placeholder_output_tokens * 5e-06)
+            (input_tokens + output_tokens, input_tokens * 1e-06 + output_tokens * 5e-06)
         )
 
     @pytest.mark.asyncio
@@ -4282,9 +4302,12 @@ class TestOneFailureEventPerProxyRequest:
         (failure,) = run.events.failures
         assert _PROVIDER_ENDED_THE_STREAM in str(failure[1])
         assert (run.rows, run.events.successes) == ([failure], 0)
+        relayed: Final = _text_relayed_before_the_error_frame(run.reply.text)
+        assert relayed == ("" if ending == "overloaded before content" else "partial reply")
         placeholder_output_tokens: Final = 1
+        output_tokens: Final = _relayed_output_tokens(relayed) if relayed else placeholder_output_tokens
         assert failure[2:] == pytest.approx(
-            (input_tokens + placeholder_output_tokens, input_tokens * 1e-06 + placeholder_output_tokens * 5e-06)
+            (input_tokens + output_tokens, input_tokens * 1e-06 + output_tokens * 5e-06)
         )
 
     @pytest.mark.asyncio
