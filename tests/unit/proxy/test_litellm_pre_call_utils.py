@@ -1300,7 +1300,7 @@ async def test_a_caller_cannot_mark_its_own_request_as_a_billed_retry_attempt(
     send the mark would keep its own requests out of the request counts."""
     from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 
-    updated = await add_litellm_data_to_request(
+    updated = await _add_litellm_data_after_sign_in(
         data={
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "hello"}],
