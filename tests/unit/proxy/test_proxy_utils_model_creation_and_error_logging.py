@@ -2825,6 +2825,74 @@ def test_earlier_attempts_are_priced_from_the_prompt_estimate_not_the_final_stre
     assert estimate.prompt_tokens < recovered.prompt_tokens
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("sent", [{}, {"failed_attempts_usage": 1}], ids=["nothing-sent", "billing-field-sent"])
+async def test_an_earlier_read_timeout_keeps_its_row_whatever_billing_field_the_request_sends(
+    sent: dict[str, object],
+) -> None:
+    import respx
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import _failure_fields_to_lift, _provider_billed_the_failure
+
+    call_id: Final = "timed-out-behind-a-sent-billing-field"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini-group",
+                "litellm_params": {
+                    "model": "gemini/gemini-2.5-flash",
+                    "api_key": "fake",
+                    "api_base": "http://sent-usage-field.test/v1",
+                    "max_retries": 0,
+                },
+                "model_info": {"id": "dep-gemini"},
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    logging_obj: Final = Logging(
+        model="gemini-group",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=real_datetime.datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    with respx.mock(assert_all_called=True) as provider:
+        provider.route(host="sent-usage-field.test").mock(
+            side_effect=(httpx.ReadTimeout("attempt 0 timed out"), httpx.ReadTimeout("attempt 1 timed out"))
+        )
+        with pytest.raises(litellm.Timeout) as failure:
+            await router.acompletion(
+                model="gemini-group",
+                messages=[{"role": "user", "content": "ping"}],
+                litellm_call_id=call_id,
+                litellm_logging_obj=logging_obj,
+                **sent,
+            )
+    request_data: Final = {"litellm_call_id": call_id, "litellm_logging_obj": logging_obj}
+    lifted: Final = _failure_fields_to_lift(request_data, provider_billed=_provider_billed_the_failure(failure.value))
+    update_database: Final = AsyncMock(return_value=True)
+    logger: Final = ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=update_database))
+
+    await logger.async_post_call_failure_hook(
+        request_data={**request_data, **lifted, "metadata": {}},
+        original_exception=failure.value,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="u1"),
+    )
+
+    assert sorted(call.kwargs["kwargs"]["litellm_call_id"] for call in update_database.await_args_list) == [
+        call_id,
+        f"{call_id}-attempt-0",
+    ]
+
+
 def test_failure_row_lifts_the_charge_that_belongs_to_its_recovered_usage():
     from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
     from litellm.proxy.utils import _failure_fields_to_lift

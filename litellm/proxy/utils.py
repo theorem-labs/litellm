@@ -1717,7 +1717,6 @@ def _failure_fields_to_lift(
         if _timed_out_earlier_records(_litellm_params, _final_identity)
         and not _success_already_logged
         and _first_handoff is not None
-        and not _model_call_details.get("failed_attempts_usage")
         else None
     )
     _earlier_attempts: Final = (
