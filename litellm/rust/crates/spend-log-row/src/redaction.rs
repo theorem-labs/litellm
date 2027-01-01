@@ -13,6 +13,7 @@ use crate::RowConfig;
 use crate::consts::{
     BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MATCHED_TEXT_KEYS,
     MESSAGE_REDACTION_ENABLE_HEADERS, NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS,
+    OUTPUT_ITEM_KEPT_FIELDS, OUTPUT_ITEM_NAME_FIELDS, OUTPUT_ITEM_TEXT_FIELDS, OUTPUT_PART_TYPES,
     PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS,
     REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, SEARCH_CALL_TYPES,
     VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
@@ -81,6 +82,42 @@ fn map_list(value: &Value, item: impl Fn(&Value) -> Value) -> Value {
     }
 }
 
+/// `_named_fields(holder, names)`: the named fields that hold a `str`, in `names` order.
+fn named_fields(holder: &Value, names: &[&str]) -> Vec<(Value, Value)> {
+    names
+        .iter()
+        .filter_map(|name| match get_or_none(holder, name) {
+            value @ Value::Str(_) => Some((text(name), value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `_allowlisted(holder, kept, updates)` for a dict: its empty fields, its `str` kept fields, then
+/// the updates. Every other field is dropped, so a field a provider adds later never reaches a
+/// redacted row.
+fn allowlisted(holder: &Value, kept: &[&str], updates: Vec<(&str, Value)>) -> Value {
+    let empty = entries(holder)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(_, value)| matches!(value, Value::None))
+        .cloned();
+    let mut copy = Dict::from_entries(&[]);
+    for (key, value) in empty.chain(named_fields(holder, kept)) {
+        copy.set_value(key, value);
+    }
+    for (key, value) in updates {
+        copy.set(key, value);
+    }
+    copy.into_value()
+}
+
+/// `_is_unknown_type(value, known)`.
+fn is_unknown_type(value: &Value, known: &[&str]) -> bool {
+    !matches!(value, Value::None)
+        && !matches!(value, Value::Str(kind) if known.contains(&kind.as_str()))
+}
+
 /// `should_redact_message_logging(model_call_details)`, in its priority order: the request's
 /// dynamic param, then the redaction headers, then the global setting. A disable header wins over
 /// all of them.
@@ -118,33 +155,38 @@ fn without_classifier_audit(value: &Value) -> Value {
 
 /// `_redacted_tool_call_dict(call)`.
 fn redacted_tool_call_dict(call: &Value) -> Value {
-    match get_or_none(call, "function") {
-        function @ Value::Dict(_) => edit_dict(call, |_, copy| {
+    edit_dict(call, |source, copy| {
+        if let function @ Value::Dict(_) = get_or_none(source, "function") {
             copy.set(
                 "function",
                 edit_dict(function, |_, function| {
                     function.set("arguments", redaction_marker())
                 }),
             );
-        }),
-        _ => call.clone(),
-    }
-}
-
-/// `_redacted_web_search_action(action)`.
-fn redacted_web_search_action(action: &Value) -> Value {
-    edit_dict(action, |source, copy| {
-        for key in WEB_ACTION_TEXT_FIELDS {
-            if is_set(source, key) {
-                copy.set(key, redaction_marker());
-            }
         }
-        for key in WEB_ACTION_LIST_FIELDS {
-            if is_set(source, key) {
-                copy.set(key, Value::None);
-            }
+        if let custom @ Value::Dict(_) = get_or_none(source, "custom") {
+            copy.set(
+                "custom",
+                edit_dict(custom, |_, custom| custom.set("input", redaction_marker())),
+            );
         }
     })
+}
+
+/// `_redacted_web_search_action(action)`: only its type and empty fields are kept as they are.
+fn redacted_web_search_action(action: &Value) -> Value {
+    if !is_mapping(action) {
+        return redaction_marker();
+    }
+    let texts = WEB_ACTION_TEXT_FIELDS
+        .into_iter()
+        .filter(|key| is_set(action, key))
+        .map(|key| (key, redaction_marker()));
+    let lists = WEB_ACTION_LIST_FIELDS
+        .into_iter()
+        .filter(|key| is_set(action, key))
+        .map(|key| (key, Value::None));
+    allowlisted(action, &["type"], texts.chain(lists).collect())
 }
 
 /// `_redacted_web_search_call(item)`.
@@ -220,27 +262,22 @@ fn redacted_choice_body(body: &Value) -> Value {
                 copy.set(field, redaction_marker());
             }
         }
-        for field in ["thinking_blocks", "reasoning_items", "audio", "images"] {
+        for field in [
+            "thinking_blocks",
+            "reasoning_items",
+            "audio",
+            "images",
+            "annotations",
+        ] {
             if has(source, field) {
                 copy.set(field, Value::None);
             }
         }
         if let Value::List(calls) = get_or_none(source, "tool_calls") {
-            let calls = calls
-                .iter()
-                .map(|call| match get_or_none(call, "function") {
-                    function @ Value::Dict(_) => edit_dict(call, |_, call| {
-                        call.set(
-                            "function",
-                            edit_dict(function, |_, function| {
-                                function.set("arguments", redaction_marker())
-                            }),
-                        );
-                    }),
-                    _ => call.clone(),
-                })
-                .collect();
-            copy.set("tool_calls", Value::List(calls));
+            copy.set(
+                "tool_calls",
+                Value::List(calls.iter().map(redacted_message_tool_call).collect()),
+            );
         }
         if let function_call @ Value::Dict(_) = get_or_none(source, "function_call")
             && has(function_call, "arguments")
@@ -250,6 +287,29 @@ fn redacted_choice_body(body: &Value) -> Value {
                 edit_dict(function_call, |_, call| {
                     call.set("arguments", redaction_marker())
                 }),
+            );
+        }
+    })
+}
+
+/// One tool call of a dict message, as `_redact_tool_calls_dict` leaves it: its function
+/// arguments and its custom tool input redacted.
+fn redacted_message_tool_call(call: &Value) -> Value {
+    edit_dict(call, |source, copy| {
+        if let function @ Value::Dict(_) = get_or_none(source, "function") {
+            copy.set(
+                "function",
+                edit_dict(function, |_, function| {
+                    function.set("arguments", redaction_marker())
+                }),
+            );
+        }
+        if let custom @ Value::Dict(_) = get_or_none(source, "custom")
+            && is_set(custom, "input")
+        {
+            copy.set(
+                "custom",
+                edit_dict(custom, |_, custom| custom.set("input", redaction_marker())),
             );
         }
     })
@@ -393,98 +453,104 @@ fn with_redacted_request_fields(params: &Value, call_type: &Value) -> Value {
     })
 }
 
-/// `_redacted_responses_api_output_part(part, fields)`.
-fn redacted_output_part(part: &Value, fields: &[&str]) -> Value {
-    match part {
-        Value::Dict(items) => Value::Dict(
-            items
-                .iter()
-                .filter(|(key, _)| !matches!(key, Value::Str(name) if name == "logprobs"))
-                .map(|(key, value)| {
-                    let redacts = !matches!(value, Value::None)
-                        && matches!(key, Value::Str(name) if fields.contains(&name.as_str()));
-                    (
-                        key.clone(),
-                        if redacts {
-                            redaction_marker()
-                        } else {
-                            value.clone()
-                        },
-                    )
-                })
-                .collect(),
-        ),
-        other => other.clone(),
+/// `_redacted_output_part(part)`: a part of a type with no rule keeps only its type.
+fn redacted_output_part(part: &Value) -> Value {
+    if !is_mapping(part) {
+        return redaction_marker();
+    }
+    if is_unknown_type(get_or_none(part, "type"), &OUTPUT_PART_TYPES) {
+        return Value::Dict(named_fields(part, &["type"]));
+    }
+    let texts = ["text", "refusal"]
+        .into_iter()
+        .filter(|field| is_set(part, field))
+        .map(|field| (field, redaction_marker()));
+    let annotations = is_set(part, "annotations").then(|| ("annotations", Value::List(Vec::new())));
+    allowlisted(part, &["type"], texts.chain(annotations).collect())
+}
+
+/// `_redacted_output_parts(parts)`.
+fn redacted_output_parts(parts: &Value) -> Value {
+    match parts {
+        Value::List(items) => Value::List(items.iter().map(redacted_output_part).collect()),
+        _ => redaction_marker(),
     }
 }
 
-/// `_redacted_responses_api_output_item(item)`.
+/// `_redacted_output_item(item)`: an item of a type with no rule keeps only the fields that name
+/// it, so the input and output of a tool added later never reach a redacted row.
 fn redacted_output_item(item: &Value) -> Value {
-    edit_dict(item, |source, copy| {
-        let kind = match get_or_none(source, "type") {
-            Value::Str(kind) => kind.as_str(),
-            _ => "",
-        };
-        if is_set(source, "text") {
-            copy.set("text", redaction_marker());
-        }
-        if let content @ Value::List(_) = get_or_none(source, "content") {
-            copy.set(
-                "content",
-                map_list(content, |part| {
-                    redacted_output_part(part, &["text", "refusal"])
-                }),
-            );
-        }
-        if let summary @ Value::List(_) = get_or_none(source, "summary")
-            && kind == "reasoning"
+    if !is_mapping(item) {
+        return redaction_marker();
+    }
+    let text_fields: &[&str] = match get_or_none(item, "type") {
+        Value::None => &["text"],
+        Value::Str(kind) => match OUTPUT_ITEM_TEXT_FIELDS
+            .iter()
+            .find(|(known, _)| known == kind)
         {
-            copy.set(
-                "summary",
-                map_list(summary, |part| redacted_output_part(part, &["text"])),
-            );
-        }
-        let replaced_field = match kind {
-            "compaction" => Some("encrypted_content"),
-            "function_call" => Some("arguments"),
-            "custom_tool_call" => Some("input"),
-            _ => None,
-        };
-        if let Some(field) = replaced_field
-            && has(source, field)
-        {
-            copy.set(field, redaction_marker());
-        }
-        if kind == "image_generation_call" && is_set(source, "result") {
-            copy.set("result", redaction_marker());
-        }
-        if kind == "web_search_call" && is_set(source, "action") {
-            copy.set(
-                "action",
-                redacted_web_search_action(get_or_none(source, "action")),
-            );
-        }
-    })
+            Some((_, fields)) => fields,
+            None => return Value::Dict(named_fields(item, &OUTPUT_ITEM_NAME_FIELDS)),
+        },
+        _ => return Value::Dict(named_fields(item, &OUTPUT_ITEM_NAME_FIELDS)),
+    };
+    let texts = text_fields
+        .iter()
+        .filter(|field| is_set(item, field))
+        .map(|field| (*field, redaction_marker()));
+    let parts = ["content", "summary"]
+        .into_iter()
+        .filter(|field| is_set(item, field))
+        .map(|field| (field, redacted_output_parts(get_or_none(item, field))));
+    let action = is_set(item, "action").then(|| {
+        (
+            "action",
+            redacted_web_search_action(get_or_none(item, "action")),
+        )
+    });
+    allowlisted(
+        item,
+        &OUTPUT_ITEM_KEPT_FIELDS,
+        texts.chain(parts).chain(action).collect(),
+    )
 }
 
 /// `_redacted_responses_api_response(response)`.
 fn redacted_responses_api_response(response: &Value) -> Value {
     let with_output = edit_dict(response, |source, copy| {
-        if let output @ Value::List(_) = get_or_none(source, "output") {
-            copy.set("output", map_list(output, redacted_output_item));
+        match get_or_none(source, "output") {
+            Value::None => {}
+            Value::List(items) => copy.set(
+                "output",
+                Value::List(items.iter().map(redacted_output_item).collect()),
+            ),
+            _ => copy.set("output", redaction_marker()),
         }
     });
     with_redacted_request_fields(&with_output, &Value::None)
+}
+
+/// `_redacted_response_dict(response)`: a response dict can hold chat choices and Responses
+/// output side by side, so each is redacted.
+fn redacted_response_dict(response: &Value) -> Value {
+    let chat = if has(response, "choices") {
+        redacted_model_response(response)
+    } else {
+        response.clone()
+    };
+    if has(&chat, "output") {
+        redacted_responses_api_response(&chat)
+    } else {
+        chat
+    }
 }
 
 /// `perform_redaction({}, _convert_to_json_serializable_dict(result))`: the response the row
 /// stores when message logging is off.
 pub(crate) fn redacted_response(response: &Value) -> Value {
     let response = &json_serializable(response);
-    if has(response, "choices") {
-        redacted_model_response(response)
-    } else if has(response, "output") {
-        redacted_responses_api_response(response)
+    if has(response, "choices") || has(response, "output") {
+        redacted_response_dict(response)
     } else {
         Value::Dict(vec![(text("text"), redaction_marker())])
     }
@@ -571,10 +637,9 @@ fn redacted_standard_logging_object(payload: &Value) -> Value {
         let response = get_or_none(source, "response");
         let stored = match response {
             Value::None => return,
-            Value::Dict(_) if has(response, "output") => {
-                without_vertex_metadata(&redacted_responses_api_response(response))
+            Value::Dict(_) if has(response, "output") || has(response, "choices") => {
+                without_vertex_metadata(&redacted_response_dict(response))
             }
-            Value::Dict(_) if has(response, "choices") => redacted_model_response(response),
             Value::Str(_) => redaction_marker(),
             _ => Value::Dict(vec![(text("text"), redaction_marker())]),
         };

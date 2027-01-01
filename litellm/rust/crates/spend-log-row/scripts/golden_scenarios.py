@@ -36,15 +36,23 @@ _CHAT_RESPONSE: Final = {
                 "thinking_blocks": [{"type": "thinking", "thinking": "t"}],
                 "audio": {"data": "a"},
                 "images": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+                "annotations": [{"type": "url_citation", "url_citation": {"url": "https://example.com/a"}}],
                 "tool_calls": [
                     {"id": "t1", "type": "function", "function": {"name": "f", "arguments": '{"q": 1}'}},
                     {"id": "t2", "type": "function", "function": {"name": "g"}},
+                    {"id": "t3", "type": "custom", "custom": {"name": "c", "input": "payload"}},
+                    {"id": "t4", "type": "custom", "custom": {"name": "d"}},
                     "not-a-call",
                 ],
                 "function_call": {"name": "legacy", "arguments": "{}"},
                 "provider_specific_fields": {
                     "reasoning_content": "r",
-                    "server_tool_calls": [{"function": {"name": "s", "arguments": "x"}}, {"other": 1}],
+                    "server_tool_calls": [
+                        {"function": {"name": "s", "arguments": "x"}},
+                        {"custom": {"name": "s2", "input": "x"}},
+                        {"custom": {"name": "s3"}},
+                        {"other": 1},
+                    ],
                     "web_search_calls": [
                         {"action": {"query": "q", "url": None, "sources": ["s"], "type": "search"}},
                         {"id": "no-action"},
@@ -69,20 +77,46 @@ _RESPONSES_RESPONSE: Final = {
     "output": [
         {
             "type": "message",
+            "id": "msg_1",
+            "status": "completed",
             "role": "assistant",
             "content": [
-                {"type": "output_text", "text": "secret", "annotations": []},
+                {"type": "output_text", "text": "secret", "annotations": [{"type": "url_citation", "url": "u"}]},
                 {"type": "refusal", "refusal": "no"},
+                {"type": "output_audio", "data": "secret audio", "text": "secret words"},
                 "plain",
             ],
         },
-        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}], "text": "raw"},
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+            "text": "raw",
+            "encrypted_content": "opaque-reasoning",
+            "status": None,
+        },
+        {"type": "reasoning", "id": "rs_2", "summary": "flat summary"},
+        {
+            "type": "mcp_call",
+            "id": "mcp_1",
+            "server_label": "docs",
+            "name": "search",
+            "arguments": '{"q": "secret"}',
+            "output": "secret result",
+            "error": None,
+            "status": "completed",
+        },
+        {"text": "untyped secret", "extra": "dropped"},
+        "stray",
         {"type": "compaction", "id": "cmp_1", "encrypted_content": _compaction_content("conversation summary")},
         {"type": "function_call", "name": "f", "arguments": "{}"},
-        {"type": "custom_tool_call", "name": "c", "input": "payload"},
+        {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "c", "input": "payload"},
         {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": "base64-image"},
         {"type": "image_generation_call", "id": "ig_2", "status": "in_progress", "result": None},
-        {"type": "web_search_call", "action": {"type": "search", "query": "q", "queries": ["a"], "pattern": None}},
+        {
+            "type": "web_search_call",
+            "action": {"type": "search", "query": "q", "queries": ["a"], "pattern": None, "extra": "secret"},
+        },
     ],
 }
 
@@ -114,6 +148,22 @@ _REQUEST_BODY: Final = {
         "classifier_input": {"y": 2},
         "model_parameters": {"instructions": "mp"},
         "response": {"output": [{"type": "message", "text": "x"}], "vertex_ai_safety_results": [1]},
+    },
+}
+
+_HYBRID_RESPONSE: Final = {
+    "id": "resp_4",
+    "object": "response",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "secret answer"}}],
+    "output": [{"type": "message", "content": [{"type": "output_text", "text": "secret"}]}],
+}
+
+_HYBRID_REQUEST_BODY: Final = {
+    **_REQUEST_BODY,
+    "retried_request_body": {"messages": [{"role": "user", "content": "retried secret"}]},
+    "standard_logging_object": {
+        "messages": [{"role": "user", "content": "logged"}],
+        "response": {**_HYBRID_RESPONSE, "vertex_ai_safety_results": [1]},
     },
 }
 
@@ -202,6 +252,24 @@ _SCENARIOS: Final = {
         None,
         "metadata",
         False,
+    ),
+    "responses_hybrid_redacted": (
+        _HYBRID_REQUEST_BODY,
+        _HYBRID_RESPONSE,
+        "aresponses",
+        None,
+        None,
+        "metadata",
+        True,
+    ),
+    "responses_output_not_a_list": (
+        _RESPONSES_REQUEST_BODY,
+        {"id": "resp_5", "output": "secret output"},
+        "aresponses",
+        None,
+        None,
+        "metadata",
+        True,
     ),
     "compaction_redacted": (
         _RESPONSES_REQUEST_BODY,

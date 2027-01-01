@@ -85,6 +85,7 @@
   "query_image",
   "images",
   "inputs",
+  "retried_request_body",
   "retrievalQuery",
   "retrieval_query"
  ],
@@ -131,6 +132,32 @@
  "MESSAGE_REDACTION_ENABLE_HEADERS": [
   "litellm-enable-message-redaction",
   "x-litellm-enable-message-redaction"
+ ],
+ "_OUTPUT_ITEM_TEXT_FIELDS": [
+  "message:text",
+  "reasoning:text",
+  "web_search_call:text",
+  "compaction:text,encrypted_content",
+  "function_call:text,arguments",
+  "custom_tool_call:text,input",
+  "image_generation_call:text,result,revised_prompt"
+ ],
+ "_OUTPUT_ITEM_NAME_FIELDS": [
+  "type",
+  "id",
+  "call_id",
+  "name",
+  "server_label",
+  "status"
+ ],
+ "_OUTPUT_ITEM_KEPT_FIELDS": [
+  "type",
+  "id",
+  "call_id",
+  "name",
+  "server_label",
+  "status",
+  "role"
  ],
  "_STAMPED_METADATA_KEYS": [
   "agent_actor_chain",
@@ -305,5 +332,11 @@
   "guardrail_name",
   "guardrail_provider",
   "guardrail_usage"
+ ],
+ "_OUTPUT_PART_TYPES": [
+  "output_text",
+  "reasoning_text",
+  "refusal",
+  "summary_text"
  ]
 }

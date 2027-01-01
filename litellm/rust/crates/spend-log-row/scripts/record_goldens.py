@@ -275,6 +275,11 @@ def _constants() -> dict[str, list[str]]:
         "VERTEX_AI_PROVIDER_METADATA_FIELDS": list(vertex_ai.VERTEX_AI_PROVIDER_METADATA_FIELDS),
         "BEDROCK_GUARDRAIL_TRACE_FIELDS": list(redact_messages.BEDROCK_GUARDRAIL_TRACE_FIELDS),
         "MESSAGE_REDACTION_ENABLE_HEADERS": list(redact_messages.MESSAGE_REDACTION_ENABLE_HEADERS),
+        "_OUTPUT_ITEM_TEXT_FIELDS": [
+            f"{kind}:{','.join(fields)}" for kind, fields in redact_messages._OUTPUT_ITEM_TEXT_FIELDS.items()
+        ],
+        "_OUTPUT_ITEM_NAME_FIELDS": list(redact_messages._OUTPUT_ITEM_NAME_FIELDS),
+        "_OUTPUT_ITEM_KEPT_FIELDS": list(redact_messages._OUTPUT_ITEM_KEPT_FIELDS),
     }
     sets = {
         "_STAMPED_METADATA_KEYS": spend_tracking_utils._STAMPED_METADATA_KEYS,
@@ -297,6 +302,7 @@ def _constants() -> dict[str, list[str]]:
         "accounting._GUARDRAIL_METADATA_FIELDS": snapshot._GUARDRAIL_METADATA_FIELDS,
         "accounting._ACCOUNTING_FIELDS": snapshot._ACCOUNTING_FIELDS,
         "accounting._GUARDRAIL_ACCOUNTING_FIELDS": snapshot._GUARDRAIL_ACCOUNTING_FIELDS,
+        "_OUTPUT_PART_TYPES": redact_messages._OUTPUT_PART_TYPES,
     }
     return {**ordered, **{name: sorted(str(item) for item in values) for name, values in sets.items()}}
 

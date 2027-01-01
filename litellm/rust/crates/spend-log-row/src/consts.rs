@@ -221,11 +221,12 @@ pub(crate) const MESSAGE_REDACTION_ENABLE_HEADERS: [&str; 2] = [
 ];
 
 /// `_REDACTED_REQUEST_FIELDS` from `redact_messages.py`.
-pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 6] = [
+pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 7] = [
     "instructions",
     "query_image",
     "images",
     "inputs",
+    "retried_request_body",
     "retrievalQuery",
     "retrieval_query",
 ];
@@ -267,6 +268,42 @@ pub(crate) const WEB_ACTION_TEXT_FIELDS: [&str; 3] = ["query", "url", "pattern"]
 
 /// `_WEB_ACTION_LIST_FIELDS` from `redact_messages.py`.
 pub(crate) const WEB_ACTION_LIST_FIELDS: [&str; 2] = ["queries", "sources"];
+
+/// `_OUTPUT_ITEM_TEXT_FIELDS` from `redact_messages.py`: each Responses output item type the
+/// redaction knows, with the fields that carry its text.
+pub(crate) const OUTPUT_ITEM_TEXT_FIELDS: [(&str, &[&str]); 7] = [
+    ("message", &["text"]),
+    ("reasoning", &["text"]),
+    ("web_search_call", &["text"]),
+    ("compaction", &["text", "encrypted_content"]),
+    ("function_call", &["text", "arguments"]),
+    ("custom_tool_call", &["text", "input"]),
+    (
+        "image_generation_call",
+        &["text", "result", "revised_prompt"],
+    ),
+];
+
+/// `_OUTPUT_ITEM_NAME_FIELDS` from `redact_messages.py`: all an output item of an unknown type
+/// keeps.
+pub(crate) const OUTPUT_ITEM_NAME_FIELDS: [&str; 6] =
+    ["type", "id", "call_id", "name", "server_label", "status"];
+
+/// `_OUTPUT_ITEM_KEPT_FIELDS` from `redact_messages.py`: the fields a known output item keeps as
+/// they are.
+pub(crate) const OUTPUT_ITEM_KEPT_FIELDS: [&str; 7] = [
+    "type",
+    "id",
+    "call_id",
+    "name",
+    "server_label",
+    "status",
+    "role",
+];
+
+/// `_OUTPUT_PART_TYPES` from `redact_messages.py`.
+pub(crate) const OUTPUT_PART_TYPES: [&str; 4] =
+    ["output_text", "reasoning_text", "refusal", "summary_text"];
 
 /// `VERTEX_AI_PROVIDER_METADATA_FIELDS` from `types/llms/vertex_ai.py`.
 pub(crate) const VERTEX_AI_PROVIDER_METADATA_FIELDS: [&str; 5] = [
@@ -384,6 +421,8 @@ mod tests {
     #[case::nested_request_fields("_NESTED_REQUEST_FIELDS", &NESTED_REQUEST_FIELDS)]
     #[case::web_action_text_fields("_WEB_ACTION_TEXT_FIELDS", &WEB_ACTION_TEXT_FIELDS)]
     #[case::web_action_list_fields("_WEB_ACTION_LIST_FIELDS", &WEB_ACTION_LIST_FIELDS)]
+    #[case::output_item_name_fields("_OUTPUT_ITEM_NAME_FIELDS", &OUTPUT_ITEM_NAME_FIELDS)]
+    #[case::output_item_kept_fields("_OUTPUT_ITEM_KEPT_FIELDS", &OUTPUT_ITEM_KEPT_FIELDS)]
     #[case::vertex_ai_provider_metadata_fields(
         "VERTEX_AI_PROVIDER_METADATA_FIELDS",
         &VERTEX_AI_PROVIDER_METADATA_FIELDS
@@ -421,6 +460,7 @@ mod tests {
     #[case::scrubbed_error_text_fields("_SCRUBBED_ERROR_TEXT_FIELDS", &SCRUBBED_ERROR_TEXT_FIELDS)]
     #[case::client_ip_headers("_CLIENT_IP_HEADERS", &CLIENT_IP_HEADERS)]
     #[case::matched_text_keys("_MATCHED_TEXT_KEYS", &MATCHED_TEXT_KEYS)]
+    #[case::output_part_types("_OUTPUT_PART_TYPES", &OUTPUT_PART_TYPES)]
     #[case::accounting_metadata_fields("accounting._METADATA_FIELDS", &ACCOUNTING_METADATA_FIELDS)]
     #[case::guardrail_metadata_fields(
         "accounting._GUARDRAIL_METADATA_FIELDS",
@@ -435,5 +475,14 @@ mod tests {
         let rust: BTreeSet<String> = table.iter().map(|item| (*item).to_owned()).collect();
         assert_eq!(rust.len(), table.len(), "{name} repeats an entry");
         assert_eq!(recorded(name), rust.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn output_item_text_fields_match_python() {
+        let rust: Vec<String> = OUTPUT_ITEM_TEXT_FIELDS
+            .iter()
+            .map(|(kind, fields)| format!("{kind}:{}", fields.join(",")))
+            .collect();
+        assert_eq!(recorded("_OUTPUT_ITEM_TEXT_FIELDS"), rust);
     }
 }
