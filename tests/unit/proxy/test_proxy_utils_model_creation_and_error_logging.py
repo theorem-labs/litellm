@@ -1,5 +1,6 @@
 import datetime as real_datetime
 import smtplib
+from collections.abc import Coroutine
 from typing import Final
 
 import httpx
@@ -3670,6 +3671,199 @@ def _deployments_on_their_own_hosts(count: int) -> list[dict[str, object]]:
     ]
 
 
+def _responses_events(*events: dict[str, object]) -> httpx.Response:
+    import json
+
+    return httpx.Response(
+        200,
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"Content-Type": "text/event-stream"},
+    )
+
+
+_RESPONSE: Final = {"id": "resp_fixture", "object": "response", "created_at": 1, "model": "gpt-4.1", "output": []}
+_RESPONSE_CREATED: Final = {
+    "type": "response.created",
+    "sequence_number": 0,
+    "response": {**_RESPONSE, "status": "in_progress"},
+}
+_FLAGGED: Final = "Invalid prompt: your prompt was flagged as potentially violating our usage policy"
+
+
+def _responses_error_event_stream(code: str, message: str) -> httpx.Response:
+    error: Final = {"type": "invalid_request_error", "code": code, "message": message, "param": None}
+    return _responses_events(_RESPONSE_CREATED, {"type": "error", "sequence_number": 1, "error": error})
+
+
+def _anthropic_deployment(deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": "fixture-group",
+        "model_info": {"id": deployment_id},
+        "litellm_params": {
+            "model": "anthropic/claude-sonnet-4-5",
+            "api_base": f"https://{deployment_id}.provider.test",
+            "api_key": "fixture-provider-key",
+            "max_retries": 0,
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 5e-06,
+        },
+    }
+
+
+def _anthropic_sse(*events: dict[str, object]) -> bytes:
+    import json
+
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _anthropic_message_start(input_tokens: int) -> dict[str, object]:
+    message: Final = {
+        "id": "msg_fixture",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 1},
+    }
+    return {"type": "message_start", "message": message}
+
+
+class _StreamDroppedAfter(httpx.AsyncByteStream):
+    def __init__(self, sent: bytes) -> None:
+        self._sent: Final = sent
+
+    async def __aiter__(self):
+        yield self._sent
+        raise httpx.ReadError("provider dropped the stream")
+
+
+def _dropped_anthropic_stream(input_tokens: int) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_StreamDroppedAfter(_anthropic_sse(_anthropic_message_start(input_tokens))),
+    )
+
+
+def _complete_anthropic_stream(input_tokens: int, output_tokens: int) -> httpx.Response:
+    text_delta: Final = {"type": "text_delta", "text": "retried reply"}
+    message_delta: Final = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": output_tokens},
+    }
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(
+            _anthropic_message_start(input_tokens),
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": text_delta},
+            {"type": "content_block_stop", "index": 0},
+            message_delta,
+            {"type": "message_stop"},
+        ),
+    )
+
+
+def _anthropic_stream_ending_in_error(input_tokens: int, error_type: str, text: str | None) -> httpx.Response:
+    content: Final = (
+        ()
+        if text is None
+        else (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        )
+    )
+    error: Final = {"type": "error", "error": {"type": error_type, "message": "the provider ended the stream"}}
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(_anthropic_message_start(input_tokens), *content, error),
+    )
+
+
+_PROVIDER_ENDED_THE_STREAM: Final = "the provider ended the stream"
+_OVERLOADED_FRAME: Final = {"type": "error", "error": {"type": "overloaded_error", "message": _PROVIDER_ENDED_THE_STREAM}}
+
+
+def _anthropic_text_events(text: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+    )
+
+
+def _bedrock_invoke_event_frame(event: dict[str, object]) -> bytes:
+    """One AWS event stream message of an invoke-with-response-stream body, carrying one Anthropic event."""
+    import base64
+    import json
+    import struct
+    from zlib import crc32
+
+    def header(name: str, value: str) -> bytes:
+        string_value_type: Final = 7
+        encoded_name, encoded_value = name.encode(), value.encode()
+        return (
+            struct.pack("!B", len(encoded_name))
+            + encoded_name
+            + struct.pack("!BH", string_value_type, len(encoded_value))
+            + encoded_value
+        )
+
+    payload: Final = json.dumps({"bytes": base64.b64encode(json.dumps(event).encode()).decode()}).encode()
+    headers: Final = (
+        header(":event-type", "chunk") + header(":content-type", "application/json") + header(":message-type", "event")
+    )
+    prelude: Final = struct.pack("!II", 16 + len(headers) + len(payload), len(headers))
+    message: Final = prelude + struct.pack("!I", crc32(prelude)) + headers + payload
+    return message + struct.pack("!I", crc32(message))
+
+
+def _bedrock_invoke_stream(*events: dict[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        content=b"".join(_bedrock_invoke_event_frame(event) for event in events),
+    )
+
+
+def _bedrock_deployment(deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": "fixture-group",
+        "model_info": {"id": deployment_id},
+        "litellm_params": {
+            "model": "bedrock/us.anthropic.claude-sonnet-5-5",
+            "aws_access_key_id": "fixture-access-key",
+            "aws_secret_access_key": "fixture-secret-key",
+            "aws_region_name": "us-east-1",
+            "max_retries": 0,
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 5e-06,
+        },
+    }
+
+
+def _responses_text_then_failed_stream(text: str, message: str) -> httpx.Response:
+    item: Final = {"id": "msg_fixture", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+    position: Final = {"item_id": "msg_fixture", "output_index": 0, "content_index": 0}
+    failed: Final = {**_RESPONSE, "status": "failed", "error": {"code": "server_error", "message": message}}
+    return _responses_events(
+        _RESPONSE_CREATED,
+        {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": item},
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 2,
+            **position,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        },
+        {"type": "response.output_text.delta", "sequence_number": 3, **position, "delta": text},
+        {"type": "response.failed", "sequence_number": 4, "response": failed},
+    )
+
+
 class TestOneFailureEventPerProxyRequest:
     class _Capture(CustomLogger):
         def __init__(self) -> None:
@@ -3687,7 +3881,15 @@ class TestOneFailureEventPerProxyRequest:
                 (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
             )
 
-    async def _run(self, monkeypatch, provider_answers, deployments, path="/v1/chat/completions", **router_settings):
+    async def _run(
+        self,
+        monkeypatch,
+        provider_answers,
+        deployments,
+        path="/v1/chat/completions",
+        extra_callbacks: tuple[object, ...] = (),
+        **router_settings,
+    ):
         import json
         from types import SimpleNamespace
 
@@ -3717,7 +3919,7 @@ class TestOneFailureEventPerProxyRequest:
         monkeypatch.setattr(
             litellm,
             "callbacks",
-            [capture, ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_row))],
+            [capture, ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=write_row)), *extra_callbacks],
         )
         router = litellm.Router(model_list=deployments, **router_settings)
         monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -3893,6 +4095,298 @@ class TestOneFailureEventPerProxyRequest:
         )
 
         assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_retried_after_a_drop_logs_no_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_dropped_anthropic_stream(100), _complete_anthropic_stream(100, 3)],
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "retried reply" in run.reply.text
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("num_retries", [1, 2])
+    async def test_a_messages_stream_retried_after_a_drop_logs_no_failure_when_its_logging_runs_late(
+        self, monkeypatch, num_retries
+    ):
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        held: list[Coroutine[object, object, object]] = []
+
+        def hold(async_coroutine: Coroutine[object, object, object]) -> None:
+            held.append(async_coroutine)
+
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+        run = await self._run(
+            monkeypatch,
+            [_dropped_anthropic_stream(100), _complete_anthropic_stream(100, 3)],
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            num_retries=num_retries,
+            disable_cooldowns=True,
+        )
+        for late in held:
+            await late
+
+        assert "retried reply" in run.reply.text
+        assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_in_reverse", [False, True])
+    @pytest.mark.parametrize(
+        "ending",
+        [
+            "rejected after a retried drop",
+            "overloaded after content",
+            "overloaded after content with a post-call guardrail",
+        ],
+    )
+    async def test_a_native_messages_stream_that_forwards_an_error_frame_logs_one_failure_billing_its_usage(
+        self, monkeypatch, ending, drain_in_reverse
+    ):
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        held: list[Coroutine[object, object, object]] = []
+
+        def hold(async_coroutine: Coroutine[object, object, object]) -> None:
+            held.append(async_coroutine)
+
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+        input_tokens: Final = 200
+        after_content: Final = [_anthropic_stream_ending_in_error(input_tokens, "overloaded_error", "partial reply")]
+        post_call_guardrail: Final = CustomGuardrail(guardrail_name="fixture-post-call", event_hook="post_call")
+        provider_answers, extra_callbacks = {
+            "rejected after a retried drop": (
+                [
+                    _dropped_anthropic_stream(100),
+                    _anthropic_stream_ending_in_error(input_tokens, "invalid_request_error", None),
+                ],
+                (),
+            ),
+            "overloaded after content": (after_content, ()),
+            "overloaded after content with a post-call guardrail": (after_content, (post_call_guardrail,)),
+        }[ending]
+        run = await self._run(
+            monkeypatch,
+            provider_answers,
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            extra_callbacks=extra_callbacks,
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+        for late in reversed(held) if drain_in_reverse else held:
+            await late
+
+        assert "the provider ended the stream" in run.reply.text
+        (failure,) = run.events.failures
+        assert "the provider ended the stream" in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
+        placeholder_output_tokens: Final = 1
+        assert failure[2:] == pytest.approx(
+            (input_tokens + placeholder_output_tokens, input_tokens * 1e-06 + placeholder_output_tokens * 5e-06)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_native_messages_stream_that_drops_after_forwarding_an_error_frame_logs_one_failure(
+        self, monkeypatch
+    ):
+        frames: Final = _anthropic_sse(
+            _anthropic_message_start(200),
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial reply"}},
+            {"type": "error", "error": {"type": "overloaded_error", "message": "the provider ended the stream"}},
+        )
+        run = await self._run(
+            monkeypatch,
+            httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamDroppedAfter(frames)),
+            [_anthropic_deployment("dep-1"), _anthropic_deployment("dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "the provider ended the stream" in run.reply.text
+        (failure,) = run.events.failures
+        assert (run.rows, run.events.successes) == ([failure], 0)
+
+    class _ReadsOnAfterTheUpstreamDrains(CustomLogger):
+        """Holds the client's reads after the first frame until the upstream pump has drained the whole
+        provider stream, so the router reads the error frame only after the pump has finished."""
+
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            import asyncio
+
+            from litellm.llms.anthropic.pass_through.messages.streaming_iterator import _UPSTREAM_PUMP_TASKS
+
+            chunks: Final = aiter(response)
+            yield await anext(chunks)
+            loop: Final = asyncio.get_running_loop()
+            await asyncio.gather(*(task for task in _UPSTREAM_PUMP_TASKS if task.get_loop() is loop))
+            async for chunk in chunks:
+                yield chunk
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_in_reverse", [False, True])
+    @pytest.mark.parametrize(
+        "ending",
+        [
+            "overloaded before content",
+            "overloaded after content",
+            "overloaded after content with a post-call guardrail",
+            "overloaded after content read after the upstream drained",
+        ],
+    )
+    async def test_a_bedrock_invoke_messages_stream_that_ends_in_an_error_frame_logs_one_failure_billing_its_usage(
+        self, monkeypatch, ending, drain_in_reverse
+    ):
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        held: list[Coroutine[object, object, object]] = []
+
+        def hold(async_coroutine: Coroutine[object, object, object]) -> None:
+            held.append(async_coroutine)
+
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
+        input_tokens: Final = 200
+        after_content: Final = (*_anthropic_text_events("partial reply"), _OVERLOADED_FRAME)
+        post_call_guardrail: Final = CustomGuardrail(guardrail_name="fixture-post-call", event_hook="post_call")
+        events, extra_callbacks = {
+            "overloaded before content": ((_OVERLOADED_FRAME,), ()),
+            "overloaded after content": (after_content, ()),
+            "overloaded after content with a post-call guardrail": (after_content, (post_call_guardrail,)),
+            "overloaded after content read after the upstream drained": (
+                after_content,
+                (self._ReadsOnAfterTheUpstreamDrains(),),
+            ),
+        }[ending]
+        run = await self._run(
+            monkeypatch,
+            _bedrock_invoke_stream(_anthropic_message_start(input_tokens), *events),
+            [_bedrock_deployment("dep-1")],
+            path="/v1/messages",
+            extra_callbacks=extra_callbacks,
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+        for late in reversed(held) if drain_in_reverse else held:
+            await late
+
+        assert _PROVIDER_ENDED_THE_STREAM in run.reply.text
+        (failure,) = run.events.failures
+        assert _PROVIDER_ENDED_THE_STREAM in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
+        placeholder_output_tokens: Final = 1
+        assert failure[2:] == pytest.approx(
+            (input_tokens + placeholder_output_tokens, input_tokens * 1e-06 + placeholder_output_tokens * 5e-06)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_bedrock_invoke_messages_stream_cut_off_after_content_logs_one_failure_billing_its_usage(
+        self, monkeypatch
+    ):
+        from litellm.llms.anthropic.pass_through.messages.utils import INCOMPLETE_STREAM_ERROR_MESSAGE
+
+        input_tokens: Final = 200
+        run = await self._run(
+            monkeypatch,
+            _bedrock_invoke_stream(_anthropic_message_start(input_tokens), *_anthropic_text_events("partial reply")),
+            [_bedrock_deployment("dep-1")],
+            path="/v1/messages",
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert INCOMPLETE_STREAM_ERROR_MESSAGE in run.reply.text
+        (failure,) = run.events.failures
+        assert (run.rows, run.events.successes) == ([failure], 0)
+        _, _, total_tokens, response_cost = failure
+        assert isinstance(total_tokens, int) and isinstance(response_cost, float)
+        output_tokens: Final = total_tokens - input_tokens
+        assert output_tokens >= 1
+        assert response_cost == pytest.approx(input_tokens * 1e-06 + output_tokens * 5e-06)
+
+    @pytest.mark.asyncio
+    async def test_a_clean_bedrock_invoke_messages_stream_logs_one_success(self, monkeypatch):
+        message_delta: Final = {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 3},
+        }
+        run = await self._run(
+            monkeypatch,
+            _bedrock_invoke_stream(
+                _anthropic_message_start(200),
+                *_anthropic_text_events("full reply"),
+                {"type": "content_block_stop", "index": 0},
+                message_delta,
+                {"type": "message_stop"},
+            ),
+            [_bedrock_deployment("dep-1")],
+            path="/v1/messages",
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert "full reply" in run.reply.text
+        assert (run.events.failures, run.rows, run.events.successes) == ([], [], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_that_forwards_an_error_frame_no_retry_takes_logs_one_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            _responses_error_event_stream("invalid_prompt", _FLAGGED),
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert _FLAGGED in run.reply.text
+        (failure,) = run.events.failures
+        assert _FLAGGED in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_whose_retry_fails_logs_the_retry_error(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [
+                _responses_stream("failed", error={"code": "server_error", "message": "first attempt failed"}),
+                _responses_error_event_stream("invalid_prompt", _FLAGGED),
+            ],
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert _FLAGGED in run.reply.text
+        (failure,) = run.events.failures
+        assert _FLAGGED in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_that_fails_after_content_logs_one_failure(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            _responses_text_then_failed_stream("partial reply", "failed after content"),
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        assert "partial reply" in run.reply.text
+        (failure,) = run.events.failures
+        assert "failed after content" in str(failure[1])
+        assert (run.rows, run.events.successes) == ([failure], 0)
 
     @staticmethod
     def _failed_attempts_the_router_heard(run) -> int:

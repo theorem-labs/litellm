@@ -831,6 +831,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failure_logging: FailureLogging = "every_call"
         self._attempt_failures_logged: tuple[tuple[FailureEvent, BaseException], ...] = ()
         self._attempt_failure: Exception | None = None
+        self._forwarded_stream_failure: Exception | None = None
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
         self._stream_generation: int = 0
         self._success_log_generation: int = 0
@@ -2514,6 +2515,21 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["has_logged_async_failure"] = False
         self.model_call_details["has_logged_sync_failure"] = False
         await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
+
+    def forward_stream_failure(self, exception: Exception) -> None:
+        self._forwarded_stream_failure = exception
+
+    def take_forwarded_stream_failure(self) -> Exception | None:
+        failure: Final = self._forwarded_stream_failure
+        self._forwarded_stream_failure = None
+        return failure
+
+    async def log_forwarded_stream_failure(self, exception: Exception) -> None:
+        on_stream_failure: Final = self.on_detached_stream_failure
+        if on_stream_failure is None:
+            await self.log_request_failure(exception, "", None)
+            return
+        await on_stream_failure(exception)
 
     async def dispatch_failure_handlers(
         self,
