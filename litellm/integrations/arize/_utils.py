@@ -28,6 +28,11 @@ from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardL
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
+from litellm.cost.shared.cache_tokens import (
+    reported_cache_read_tokens,
+    reported_cache_write_tokens,
+    reported_token_count,
+)
 from litellm.integrations._types.open_inference import (
     AudioAttributes,
     EmbeddingAttributes,
@@ -334,14 +339,7 @@ def _anthropic_cache_tokens(usage: object) -> int:
     if _safe_get(usage, "prompt_tokens") is not None:
         return 0
     counts: Final = (_safe_get(usage, key) for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
-    return sum(count for count in counts if isinstance(count, int))
-
-
-def _token_count(*counts: object) -> int | None:
-    return next(
-        (count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0),
-        None,
-    )
+    return sum(reported_token_count(count) or 0 for count in counts)
 
 
 def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | None, span_attrs: type[SpanAttributes]):
@@ -377,21 +375,14 @@ def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | Non
             reasoning_tokens,
         )
 
-    prompt_token_details: Final = _safe_get(usage, "prompt_tokens_details") or _safe_get(usage, "input_tokens_details")
-    cache_read: Final = _token_count(
-        _safe_get(prompt_token_details, "cached_tokens"), _safe_get(usage, "cache_read_input_tokens")
-    )
+    cache_read: Final = reported_cache_read_tokens(usage)
     if cache_read is not None:
         safe_set_attribute(
             span,
             span_attrs.LLM_TOKEN_COUNT_PROMPT_DETAILS_CACHE_READ,
             cache_read,
         )
-    cache_write: Final = _token_count(
-        _safe_get(prompt_token_details, "cache_write_tokens"),
-        _safe_get(prompt_token_details, "cache_creation_tokens"),
-        _safe_get(usage, "cache_creation_input_tokens"),
-    )
+    cache_write: Final = reported_cache_write_tokens(usage)
     if cache_write is not None:
         safe_set_attribute(
             span,
@@ -399,6 +390,7 @@ def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | Non
             cache_write,
         )
 
+    prompt_token_details: Final = _safe_get(usage, "prompt_tokens_details") or _safe_get(usage, "input_tokens_details")
     audio_prompt_tokens: Final = _safe_get(prompt_token_details, "audio_tokens")
     if audio_prompt_tokens:
         safe_set_attribute(

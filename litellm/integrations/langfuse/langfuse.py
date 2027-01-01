@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_LANGFUSE_INITIALIZED_CLIENTS
+from litellm.cost.shared.cache_tokens import reported_cache_read_tokens, reported_cache_write_tokens
 from litellm.integrations.langfuse.langfuse_mock_client import (
     create_mock_langfuse_client,
     should_use_langfuse_mock,
@@ -216,32 +217,7 @@ def _chat_usage(raw_usage: _UsageObject | None) -> _UsageObject | None:
 
 
 def _extract_cache_read_input_tokens(usage_obj: _UsageObject) -> int:
-    """
-    Extract cache_read_input_tokens from usage object.
-
-    Checks both:
-    1. Top-level cache_read_input_tokens (Anthropic format)
-    2. prompt_tokens_details.cached_tokens (Gemini, OpenAI format)
-
-    See: https://github.com/BerriAI/litellm/issues/18520
-
-    Args:
-        usage_obj: Usage object from LLM response
-
-    Returns:
-        int: Number of cached tokens read, defaults to 0
-    """
-    cache_read_input_tokens = usage_obj.get("cache_read_input_tokens") or 0
-
-    # Check prompt_tokens_details.cached_tokens (used by Gemini and other providers)
-    if hasattr(usage_obj, "prompt_tokens_details"):
-        prompt_tokens_details: Final[object] = getattr(usage_obj, "prompt_tokens_details", None)
-        if prompt_tokens_details is not None and hasattr(prompt_tokens_details, "cached_tokens"):
-            cached_tokens: Final = getattr(prompt_tokens_details, "cached_tokens", None)
-            if cached_tokens is not None and isinstance(cached_tokens, (int, float)) and cached_tokens > 0:
-                cache_read_input_tokens = cached_tokens
-
-    return cache_read_input_tokens
+    return reported_cache_read_tokens(usage_obj) or 0
 
 
 def _logging_id(start_time: datetime | None, response_obj: object) -> str | None:
@@ -938,7 +914,7 @@ class LangFuseLogger:
                     completion_tokens: Final = getattr(_usage_obj, "completion_tokens", None) or 0
                     total_tokens: Final = getattr(_usage_obj, "total_tokens", None) or 0
 
-                    cache_creation_input_tokens: Final = _usage_obj.get("cache_creation_input_tokens") or 0
+                    cache_creation_input_tokens: Final = reported_cache_write_tokens(_usage_obj) or 0
                     cache_read_input_tokens: Final = _extract_cache_read_input_tokens(_usage_obj)
 
                     usage = {
@@ -946,8 +922,9 @@ class LangFuseLogger:
                         "completion_tokens": completion_tokens,
                         "total_cost": cost,
                     }
-                    # According to langfuse documentation: "the input value must be reduced by the number of cache_read_input_tokens"
-                    input_tokens: Final = prompt_tokens - cache_read_input_tokens
+                    # Langfuse adds the cache buckets to input, so input holds only the prompt tokens neither read from
+                    # nor written to the cache
+                    input_tokens: Final = max(prompt_tokens - cache_read_input_tokens - cache_creation_input_tokens, 0)
                     usage_details = LangfuseUsageDetails(
                         input=input_tokens,
                         output=completion_tokens,

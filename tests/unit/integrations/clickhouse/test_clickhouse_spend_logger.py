@@ -343,6 +343,20 @@ def test_anthropic_cache_fields_are_used_as_fallback():
     assert (row["cache_read_tokens"], row["cache_write_tokens"]) == (11, 3)
 
 
+def test_prompt_token_details_win_over_disagreeing_anthropic_fields() -> None:
+    usage: Final = {
+        "prompt_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 2},
+        "cache_read_input_tokens": 6,
+        "cache_creation_input_tokens": 5,
+    }
+    base: Final = _payload()
+    payload: Final = cast(StandardLoggingPayload, {**base, "metadata": {**base["metadata"], "usage_object": usage}})
+
+    row: Final = spend_log_row_from_payload(payload, {})
+
+    assert (row["cache_read_tokens"], row["cache_write_tokens"]) == (1, 2)
+
+
 def test_explicit_session_id_wins_over_trace_id():
     row = spend_log_row_from_payload(
         _payload(),  # type: ignore[arg-type]

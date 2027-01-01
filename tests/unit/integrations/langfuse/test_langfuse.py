@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 from collections.abc import Iterator, Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
@@ -27,6 +28,7 @@ from litellm.litellm_core_utils.litellm_logging import DynamicLoggingCache as Le
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.thread_pool_executor import MAX_THREADS, executor
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 
 _EXPORT_URL: Final = "https://langfuse.unit/api/public/otel/v1/traces"
 _VOLATILE_ATTRIBUTES: Final = frozenset(
@@ -533,6 +535,116 @@ async def test_langfuse_generation_input_drops_attachments_only_when_strip_base6
         if attributes.get("langfuse.observation.type") == "generation"
     )
     assert generation_inputs == ({"messages": [{"role": "user", "content": logged_content}]},)
+
+
+@pytest.mark.asyncio
+async def test_langfuse_logs_cache_writes_reported_in_responses_usage(
+    langfuse_export: tuple[respx.Route, str], respx_mock: respx.MockRouter
+) -> None:
+    route, _ = langfuse_export
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_cache_write",
+                "object": "response",
+                "created_at": 1767225600,
+                "status": "completed",
+                "model": "gpt-5.6",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 40,
+                    "output_tokens": 2,
+                    "total_tokens": 42,
+                    "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 7},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            },
+        )
+    )
+    await litellm.aresponses(model="openai/gpt-5.6", input="Hello!", api_key="test-key")
+    await _flush_langfuse()
+    generations: Final = [
+        TypeAdapter(dict[str, object]).validate_python(span["attributes"])
+        for span in _exported_spans(route)
+        if TypeAdapter(dict[str, object]).validate_python(span["attributes"]).get("langfuse.observation.type")
+        == "generation"
+    ]
+    assert len(generations) == 1
+    usage_details: Final = TypeAdapter(dict[str, object]).validate_python(
+        generations[0]["langfuse.observation.usage_details"]
+    )
+    assert (
+        usage_details["input"],
+        usage_details["output"],
+        usage_details["total"],
+        usage_details["cache_read_input_tokens"],
+        usage_details["cache_creation_input_tokens"],
+    ) == (30, 2, 42, 3, 7)
+
+
+def test_langfuse_logs_the_cache_buckets_of_a_native_responses_usage(langfuse_export: tuple[respx.Route, str]) -> None:
+    route, trace_id = langfuse_export
+    reply: Final = ResponsesAPIResponse(
+        id="resp_native_usage",
+        object="response",
+        created_at=1767225600,
+        status="completed",
+        model="gpt-5.6",
+        output=[],
+        usage=ResponseAPIUsage(
+            input_tokens=40,
+            output_tokens=2,
+            total_tokens=42,
+            input_tokens_details={"cached_tokens": 3, "cache_write_tokens": 7},
+            output_tokens_details={"reasoning_tokens": 0},
+        ),
+    )
+    now: Final = datetime.now(timezone.utc)
+    logger: Final = LangFuseLogger()
+    try:
+        logger.log_event_on_langfuse(
+            kwargs={
+                "litellm_call_id": "call-native-usage",
+                "call_type": "responses",
+                "litellm_params": {"metadata": {"trace_id": trace_id}},
+                "input": "Hello!",
+                "optional_params": {},
+            },
+            response_obj=reply,
+            start_time=now,
+            end_time=now,
+        )
+        assert flush_langfuse_tracing()
+    finally:
+        logger.stop()
+    generations: Final = [
+        attributes
+        for span in _exported_spans(route)
+        if (attributes := TypeAdapter(dict[str, object]).validate_python(span["attributes"])).get(
+            "langfuse.observation.type"
+        )
+        == "generation"
+    ]
+    assert len(generations) == 1
+    usage_details: Final = TypeAdapter(dict[str, object]).validate_python(
+        generations[0]["langfuse.observation.usage_details"]
+    )
+    assert (
+        usage_details["input"],
+        usage_details["output"],
+        usage_details["total"],
+        usage_details["cache_read_input_tokens"],
+        usage_details["cache_creation_input_tokens"],
+    ) == (30, 2, 42, 3, 7)
 
 
 def test_langfuse_chat_usage_keeps_cache_token_reads() -> None:
