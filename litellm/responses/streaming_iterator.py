@@ -99,6 +99,7 @@ from litellm.responses.litellm_completion_transformation.missing_role import mis
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.responses.sse_output_recovery import record_output_item_chunk, record_output_text_chunk
 from litellm.responses.utils import (
     ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
@@ -547,6 +548,8 @@ class BaseResponsesAPIStreamingIterator:
         self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
+        self._streamed_output_items: dict[int, dict[str, object]] = {}  # mutable-ok: filled per output_item.done
+        self._streamed_text_items: dict[int, dict[str, object]] = {}  # mutable-ok: filled per output_text.done
 
         # track request context for hooks
         self.litellm_metadata = litellm_metadata
@@ -701,6 +704,7 @@ class BaseResponsesAPIStreamingIterator:
                     if isinstance(_created, ResponsesAPIResponse):
                         self._created_response = _created
 
+                self._record_streamed_output(openai_responses_api_chunk)
                 return openai_responses_api_chunk
 
             return None
@@ -812,6 +816,29 @@ class BaseResponsesAPIStreamingIterator:
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
 
+    def _record_streamed_output(self, event: object) -> None:
+        if not isinstance(event, BaseModel):
+            return
+        match getattr(event, "type", None):
+            case ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
+                record_output_item_chunk(event.model_dump(), self._streamed_output_items)
+            case ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE:
+                record_output_text_chunk(event.model_dump(), self._streamed_output_items, self._streamed_text_items)
+            case _:
+                return
+
+    def _with_streamed_output(
+        self, event: ResponsesAPIStreamingResponse | None
+    ) -> ResponsesAPIStreamingResponse | None:
+        response: Final = getattr(event, "response", None)
+        if event is None or not isinstance(response, ResponsesAPIResponse) or getattr(response, "output", None):
+            return event
+        streamed: Final = {**self._streamed_text_items, **self._streamed_output_items}
+        if not streamed:
+            return event
+        output: Final = [item for _, item in sorted(streamed.items())]
+        return event.model_copy(update={"response": response.model_copy(update={"output": output})})
+
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
             return
@@ -820,7 +847,9 @@ class BaseResponsesAPIStreamingIterator:
         if self._persist_completed_response_before_logging:
             self._persist_completed_response_to_cache(is_async=is_async)
 
-        logging_response: Final[object] = self._with_missing_usage_counts_filled(_logging_copy(self.completed_response))
+        logging_response: Final[object] = self._with_missing_usage_counts_filled(
+            _logging_copy(self._with_streamed_output(self.completed_response))
+        )
         self._restore_provider_response_headers(logging_response)
 
         end_time: Final = datetime.now()
