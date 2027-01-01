@@ -1558,6 +1558,15 @@ def _hears_each_failed_attempt(callback: _FailureCallback, exception: BaseExcept
     return isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
 
 
+def _bills_the_failed_attempt(callbacks: Sequence[_FailureCallback], exception: BaseException) -> bool:
+    return any(
+        isinstance(callback, CustomLogger)
+        and not callback.logs_every_failed_attempt
+        and callback.logs_failed_attempt(exception)
+        for callback in callbacks
+    )
+
+
 def _as_billed(payload: Mapping[str, object]) -> Mapping[str, object]:
     return payload
 
@@ -4418,7 +4427,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def carry_failed_attempt_usage(self, *, content_policy_fallback: bool = False) -> None:
         """Move what a failed earlier attempt stashed off the retry sharing this logging object, so the retry logs its
-        own usage while the request's failure log still bills every attempt."""
+        own usage while the request's failure log still bills every attempt. A request that defers its failure log
+        sends none when a retry succeeds, so that retry's success log bills the attempt instead."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
         if self._carry_parked_success(content_policy_fallback):
@@ -4441,7 +4451,7 @@ class Logging(LiteLLMLoggingBaseClass):
             *self.model_call_details.get("failed_attempts_usage", ()),
             attempt,
         )
-        if not owed_on_success or billed_by_continuation:
+        if billed_by_continuation or not (owed_on_success or self.failure_logging == "deferred_to_request_end"):
             return
         self._owe_failed_attempt_on_success(attempt)
         if failure_logged:
@@ -7320,7 +7330,8 @@ class Logging(LiteLLMLoggingBaseClass):
         callbacks: Final = self._failure_callbacks_now(self._async_failure_callbacks(), exception)
         self._note_attempt_failure_heard_by(callbacks)
 
-        self._stash_failure_logged = True
+        if self.failure_logging != "deferred_to_request_end" or _bills_the_failed_attempt(callbacks, exception):
+            self._stash_failure_logged = True
         self._mark_failure_logged("async_failure")
         await _deliver_attempt_ended(
             callbacks,

@@ -6,7 +6,7 @@ anthropic_messages, embedding and rerank surfaces leave it unset, which used to 
 the callback raise before any spend was recorded, so those budgets never moved.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -22,8 +22,9 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+from litellm.llms.gemini.empty_image_response import UnservedImageError
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-from litellm.types.utils import BudgetConfig, CallTypes, ModelResponse, Usage
+from litellm.types.utils import BudgetConfig, CallTypes, ImageResponse, ModelResponse, Usage
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 import sys, os, asyncio, time, random
 
@@ -236,6 +237,53 @@ async def test_a_retry_counts_a_follow_up_whose_failure_the_budget_never_saw(dis
     assert after_failures == pytest.approx(_EARLIER_ATTEMPT[1])
     assert await _provider_spend(limiter) == pytest.approx(
         _EARLIER_ATTEMPT[1] + second_attempt[1] + litellm.completion_cost(_SERVED, model="gpt-4o-mini")
+    )
+
+
+def _served_round_stash(logging_obj: LitellmLogging) -> None:
+    logging_obj.record_served_rounds_for_failure((_EARLIER_ATTEMPT,))
+
+
+def _partial_stash(logging_obj: LitellmLogging) -> None:
+    logging_obj.record_partial_usage_for_failure(*_EARLIER_ATTEMPT)
+
+
+def _answer_without_an_image() -> Exception:
+    return UnservedImageError(
+        message="the image model answered without an image",
+        model="gpt-image-1",
+        llm_provider="openai",
+        response=httpx.Response(422, request=httpx.Request("POST", "https://api.openai.com/v1/images/generations")),
+        billed_answer=ImageResponse(created=1, data=[]),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stash", [_served_round_stash, _partial_stash], ids=["served-round", "partial"])
+@pytest.mark.parametrize(
+    "failure",
+    [partial(Exception, "overloaded"), _answer_without_an_image],
+    ids=["failure-the-budget-does-not-hear", "failure-the-budget-hears"],
+)
+async def test_a_request_deferring_its_failure_log_counts_a_failed_attempt_once_its_retry_succeeds(
+    disable_budget_sync: None,
+    stash: Callable[[LitellmLogging], None],
+    failure: Callable[[], Exception],
+):
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(), provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}}
+    )
+    logging_obj: Final = _openai_attempt(limiter, stream=False, call_id="deferred-failure-log")
+    logging_obj.defer_failure_logging_to_request_end()
+    now: Final = datetime.now()
+
+    stash(logging_obj)
+    await logging_obj.async_failure_handler(failure(), "", now, now)
+    logging_obj.carry_failed_attempt_usage()
+    await logging_obj.async_success_handler(_SERVED, now, now)
+
+    assert await _provider_spend(limiter) == pytest.approx(
+        _EARLIER_ATTEMPT[1] + litellm.completion_cost(_SERVED, model="gpt-4o-mini")
     )
 
 

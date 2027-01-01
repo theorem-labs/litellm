@@ -6816,6 +6816,7 @@ class TestOneFailureEventPerProxyRequest:
             super().__init__()
             self.failures: list[tuple[object, object, object, object, object, object]] = []
             self.successes = 0
+            self.success_costs: list[object] = []
             self.success_logged = asyncio.Event()
             self.model_group_failure_reports = 0
             self.failure_hook_errors: list[object] = []
@@ -6824,6 +6825,7 @@ class TestOneFailureEventPerProxyRequest:
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             self.successes += 1
+            self.success_costs.append(_logged_fields(kwargs.get("standard_logging_object")).get("response_cost"))
             self.success_logged.set()
 
         async def async_post_call_failure_hook(
@@ -7279,6 +7281,50 @@ class TestOneFailureEventPerProxyRequest:
         prompt_tokens: Final = TypeAdapter(int).validate_python(row[2])
         assert (prompt_tokens > 0, row[3]) == (True, pytest.approx(prompt_tokens * 1e-06 * 1.5))
         assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_billed_in_band_failure_before_a_fallback_counts_toward_the_provider_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+        from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
+
+        in_band_error: Final = _logged_fields(_provider_reply().json())
+        choice: Final = {
+            **_logged_fields(TypeAdapter(list[object]).validate_python(in_band_error["choices"])[0]),
+            "finish_reason": "error",
+            "error": {"code": 500, "message": "fixture upstream broke"},
+        }
+        billed_error: Final = {
+            **in_band_error,
+            "choices": [choice],
+            "usage": {**_logged_fields(in_band_error["usage"]), "cost": 0.002},
+        }
+        deployments: Final = [
+            _deployment("fixture-a", "dep-a", "https://a.provider.test/v1", model="openrouter/openai/gpt-4.1"),
+            _deployment("fixture-b", "dep-b", "https://b.provider.test/v1", model="openrouter/openai/gpt-4.1"),
+        ]
+        run = await self._run(
+            monkeypatch,
+            [httpx.Response(200, json=billed_error), _provider_reply()],
+            deployments,
+            fallbacks=[{"fixture-a": ["fixture-b"]}],
+            num_retries=0,
+            disable_cooldowns=True,
+            provider_budget_config={"openrouter": {"budget_limit": 10.0, "time_period": "1d"}},
+        )
+        await asyncio.wait_for(run.events.success_logged.wait(), timeout=5)
+        await GLOBAL_LOGGING_WORKER.flush()
+        limiter: Final = run.router.registry().plugins("budget_limiter")
+        assert isinstance(limiter, RouterBudgetLimiting)
+        counted: Final = await limiter.dual_cache.async_get_cache("provider_spend:openrouter:1d")
+
+        (billed,) = run.events.success_costs
+        assert (run.hosts, TypeAdapter(float).validate_python(billed) > 0.002) == (
+            ["a.provider.test", "b.provider.test"],
+            True,
+        )
+        assert counted == pytest.approx(billed)
 
     @pytest.mark.asyncio
     async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
