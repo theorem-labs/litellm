@@ -149,13 +149,16 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         exception: Exception,
         stream_context: PassThroughStreamContext,
+        relayed_to_client: bool | None = None,
     ) -> None:
+        """`relayed_to_client` left out means the bytes handed over are the bytes the client received"""
         await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
             litellm_logging_obj=litellm_logging_obj,
             endpoint_type=endpoint_type,
             request_body=request_body,
             raw_bytes=raw_bytes,
             stream_context=stream_context,
+            relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
         await litellm_logging_obj.log_forwarded_stream_failure(exception)
 
@@ -309,6 +312,7 @@ class PassThroughStreamingHandler:
                     url_route=url_route,
                     start_time=start_time,
                 ),
+                relayed_to_client=relayed_to_client,
             )
 
         logging_scheduled = False
