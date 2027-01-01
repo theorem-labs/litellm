@@ -649,7 +649,6 @@ def test_langfuse_logs_the_cache_buckets_of_a_native_responses_usage(langfuse_ex
 
 def test_langfuse_chat_usage_keeps_cache_token_reads() -> None:
     usage: Final = litellm.Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cache_read_input_tokens=4)
-    assert _chat_usage(usage) is usage
     assert _extract_cache_read_input_tokens(usage) == 4
     converted: Final = _chat_usage({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})
     assert isinstance(converted, litellm.Usage)

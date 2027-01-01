@@ -922,11 +922,11 @@ class LangFuseLogger:
                         "completion_tokens": completion_tokens,
                         "total_cost": cost,
                     }
-                    # Langfuse adds the cache buckets to input, so input holds only the prompt tokens neither read from
-                    # nor written to the cache
-                    input_tokens: Final = max(prompt_tokens - cache_read_input_tokens - cache_creation_input_tokens, 0)
+                    uncached_input_tokens: Final = max(
+                        prompt_tokens - cache_read_input_tokens - cache_creation_input_tokens, 0
+                    )
                     usage_details = LangfuseUsageDetails(
-                        input=input_tokens,
+                        input=uncached_input_tokens,
                         output=completion_tokens,
                         total=total_tokens,
                         cache_creation_input_tokens=cache_creation_input_tokens,
