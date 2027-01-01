@@ -5774,10 +5774,50 @@ def test_redacting_the_complete_response_slot_leaves_the_reply_it_held_unchanged
     assert reply.choices[0].message.content == _LEAKED
 
 
+class _SdkObject:
+    """A plain attribute object, like one from a provider SDK, that is neither a dict nor a Pydantic model."""
+
+    def __init__(self, **fields: object) -> None:
+        vars(self).update(fields)
+
+
+def _typed_chat_reply_with_a_tool_call_holding_a_lock(kind: str) -> tuple[litellm.ModelResponse, _SdkObject]:
+    fields: Final = {"name": "apply_patch", "arguments" if kind == "function" else "input": SECRET}
+    call: Final = _SdkObject(id="call_1", type=kind, **{kind: SimpleNamespace(**fields)}, opaque=threading.Lock())
+    message: Final = litellm.Message(role="assistant", content=None)
+    message.tool_calls = [call]
+    choice: Final = litellm.Choices(index=0, message=message, finish_reason="tool_calls")
+    return litellm.ModelResponse(id="chat_1", choices=[choice]), call
+
+
+@pytest.mark.parametrize("kind", ["function", "custom"])
+@pytest.mark.parametrize("path", ["opted_out_logger", "callback_result"])
+def test_redaction_never_writes_into_a_tool_call_the_copy_fallback_shares(path: str, kind: str) -> None:
+    """A tool call that holds a value deepcopy refuses is copied around that value, so redaction masks the copy
+    and leaves the caller's tool call as it was."""
+    reply, call = _typed_chat_reply_with_a_tool_call_holding_a_lock(kind)
+    payload: Final = vars(call)[kind]
+    fields_before: Final = dict(vars(payload))
+
+    logged: Final = (
+        redacted_model_call_details_for_custom_logger(
+            {"stream": True, "complete_response": reply}, CustomLogger(message_logging=False)
+        )["complete_response"]
+        if path == "opted_out_logger"
+        else perform_redaction({}, reply)
+    )
+
+    assert (vars(call)[kind] is payload, vars(payload)) == (True, fields_before)
+    assert SECRET not in repr(logged)
+    assert logged.choices[0].message.tool_calls[0] is not call
+
+
 def test_redaction_leaves_a_custom_tool_call_that_refuses_copies_unchanged() -> None:
     from litellm.litellm_core_utils.redact_messages import perform_redaction
 
     class _RefusesCopy:
+        __slots__ = ("input", "name")
+
         def __init__(self) -> None:
             self.name = "run_shell"
             self.input = _LEAKED
