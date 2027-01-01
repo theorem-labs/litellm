@@ -123,6 +123,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
+from litellm.proxy.spend_tracking.cost_finalization import charged_failure_payload
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_db_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
@@ -5626,6 +5627,7 @@ class ProxyLogging:
                 _request_failure_traceback(original_exception, traceback_str),
                 _billed_usage(lifted),
                 _request_failure_attribution(logging_obj),
+                partial(charged_failure_payload, logging_obj),
             )
             if isinstance(logging_obj, Logging) and not reply_logs_success
             else None

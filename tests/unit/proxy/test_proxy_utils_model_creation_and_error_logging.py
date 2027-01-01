@@ -7248,6 +7248,39 @@ class TestOneFailureEventPerProxyRequest:
         assert run.events.failures == [request_row]
 
     @pytest.mark.asyncio
+    async def test_a_billed_failure_event_carries_the_customer_surcharge_its_row_bills(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+
+        class StampCustomer(CustomLogger):
+            async def async_pre_call_hook(
+                self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+            ) -> dict[str, object]:
+                metadata: Final = _logged_fields(data.get("metadata"))
+                data["metadata"] = {
+                    **metadata,
+                    "user_api_key_customer_org_id": "org-fixture",
+                    "user_api_key_customer_usage": json.dumps({"customer_org_id": "org-fixture"}),
+                }
+                return data
+
+        monkeypatch.setattr(litellm, "cost_margin_config", {"customer": 0.5})
+        run = await self._run(
+            monkeypatch,
+            httpx.ReadTimeout("fixture-group timed out"),
+            [_deployment("fixture-group", "dep-1")],
+            extra_callbacks=(StampCustomer(),),
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        (row,) = run.rows
+        prompt_tokens: Final = TypeAdapter(int).validate_python(row[2])
+        assert (prompt_tokens > 0, row[3]) == (True, pytest.approx(prompt_tokens * 1e-06 * 1.5))
+        assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
     async def test_a_one_deployment_group_reports_its_failure_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run = await self._run(
             monkeypatch,

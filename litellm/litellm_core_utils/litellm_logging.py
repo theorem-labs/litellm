@@ -1558,10 +1558,20 @@ def _hears_each_failed_attempt(callback: _FailureCallback, exception: BaseExcept
     return isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
 
 
+def _as_billed(payload: Mapping[str, object]) -> Mapping[str, object]:
+    return payload
+
+
 def _with_attribution(payload: object, attribution: Mapping[str, object]) -> object:
     if not attribution or not isinstance(payload, dict):
         return payload
     return {**cast("Mapping[str, object]", payload), **attribution}  # cast-ok: the failure payload dict
+
+
+def _charged(payload: object, charged: Callable[[Mapping[str, object]], Mapping[str, object]]) -> object:
+    if not isinstance(payload, dict):
+        return payload
+    return charged(cast("Mapping[str, object]", payload))  # cast-ok: the failure payload dict
 
 
 class Logging(LiteLLMLoggingBaseClass):
@@ -4720,11 +4730,13 @@ class Logging(LiteLLMLoggingBaseClass):
         traceback_exception: str,
         billed: tuple[Usage, float] | None,
         attribution: Mapping[str, object] = MappingProxyType({}),
+        charged: Callable[[Mapping[str, object]], Mapping[str, object]] = _as_billed,
     ) -> object:
         """The request's one failure event: the exception the request failed with, and the usage and cost its
         spend row bills, rebuilt over whatever the first failed attempt logged. attribution names the deployment
-        whose error the request returns when the router's last attempt went to another one. Returns the payload
-        the event carried, or None when each failure was already logged as it happened."""
+        whose error the request returns when the router's last attempt went to another one, and charged adds
+        what the caller is charged beyond the provider cost. Returns the payload before that charge, which the
+        spend rows bill from, or None when each failure was already logged as it happened."""
         if self.failure_logging != "deferred_to_request_end":
             return None
         self.failure_logging = "request_end"
@@ -4735,7 +4747,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["has_logged_sync_failure"] = False
         _ = self._failure_handler_helper_fn(exception, traceback_exception)
         payload: Final = _with_attribution(self.model_call_details.get("standard_logging_object"), attribution)
-        self.model_call_details["standard_logging_object"] = payload
+        self.model_call_details["standard_logging_object"] = _charged(payload, charged)
         await self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
         return payload
 

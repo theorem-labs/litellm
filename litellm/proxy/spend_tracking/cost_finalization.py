@@ -12,6 +12,7 @@ from litellm.cost.shared.finalization import FinalizedCost, PreparedCost, finali
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.hooks.search_free_tier import SharedCounter, allocate_search_free_tier
 from litellm.proxy.spend_tracking.customer_cost_margin import (
+    apply_callback_customer_cost_margin,
     apply_customer_cost_margin,
     request_customer_attribution,
     request_customer_cost_margin,
@@ -28,10 +29,25 @@ def _request_fields(value: object) -> Mapping[str, object]:
         return {}
 
 
-def _customer_attribution(logging_obj: Logging, payload: StandardLoggingPayload) -> Mapping[str, object]:
+def _customer_attribution(logging_obj: Logging, payload: Mapping[str, object]) -> Mapping[str, object]:
     return request_customer_attribution(
         logging_obj.model_call_details.get("litellm_params"), _request_fields(payload["metadata"])
     )
+
+
+def charged_failure_payload(logging_obj: Logging, payload: Mapping[str, object]) -> Mapping[str, object]:
+    """A failure event's payload with the customer surcharge a completed request's cost would carry, which is also
+    what the failure spend row bills."""
+    cost: Final = payload.get("response_cost")
+    if not isinstance(cost, int | float) or cost <= 0:
+        return payload
+    charged: Final = {**payload}
+    _ = apply_callback_customer_cost_margin(
+        charged,  # pyright: ignore[reportArgumentType]  # a copy of the failure event's standard logging payload
+        float(cost),
+        request_customer_cost_margin(_customer_attribution(logging_obj, charged)),
+    )
+    return charged
 
 
 def prepare_response_cost(logging_obj: Logging, response: object, now: datetime) -> PreparedCost | None:
