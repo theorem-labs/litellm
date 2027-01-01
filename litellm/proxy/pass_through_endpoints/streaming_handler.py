@@ -20,7 +20,7 @@ from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import StandardPassThroughResponseObject, Usage
+from litellm.types.utils import ModelResponse, StandardPassThroughResponseObject, TextCompletionResponse, Usage
 
 from .llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
@@ -149,13 +149,16 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         exception: Exception,
         stream_context: PassThroughStreamContext,
+        relayed_to_client: bool | None = None,
     ) -> None:
+        """`relayed_to_client` left out means the bytes handed over are the bytes the client received"""
         await asyncify(PassThroughStreamingHandler._record_partial_usage_for_failure)(
             litellm_logging_obj=litellm_logging_obj,
             endpoint_type=endpoint_type,
             request_body=request_body,
             raw_bytes=raw_bytes,
             stream_context=stream_context,
+            relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
         await litellm_logging_obj.log_forwarded_stream_failure(exception)
 
@@ -181,6 +184,66 @@ class PassThroughStreamingHandler:
         litellm_logging_obj.mark_stream_success_log_scheduled(stream)
         if not isinstance(forwarded_failure, Exception):
             bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
+
+    @staticmethod
+    def _record_unpriced_partial_usage(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        model_name: str,
+        raw_bytes: Sequence[bytes],
+        url_route: str,
+    ) -> None:
+        """The usage a failed stream reported, for a stream its handler could not price, so the failure row bills
+        those tokens at an unknown cost instead of dropping them."""
+        try:
+            partial_response: Final = PassThroughStreamingHandler._assemble_partial_stream(
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                model_name=model_name,
+                raw_bytes=raw_bytes,
+                url_route=url_route,
+            )
+        except Exception as e:  # noqa: BLE001  # a recovery error must not skip the failure log or mask its exception
+            verbose_proxy_logger.warning(
+                "Could not recover the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
+            )
+            return
+        usage: Final = getattr(partial_response, "usage", None)
+        if isinstance(usage, Usage):
+            litellm_logging_obj.record_partial_usage_for_failure(usage=usage, response_cost=None)
+
+    @staticmethod
+    def _assemble_partial_stream(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        model_name: str,
+        raw_bytes: Sequence[bytes],
+        url_route: str,
+    ) -> ModelResponse | TextCompletionResponse | None:
+        all_chunks: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes)
+        match endpoint_type:
+            case EndpointType.VERTEX_AI:
+                return VertexPassthroughLoggingHandler._build_complete_streaming_response(  # pyright: ignore[reportPrivateUsage]  # the assembly the priced handler runs
+                    all_chunks=all_chunks,
+                    litellm_logging_obj=litellm_logging_obj,
+                    model=VertexPassthroughLoggingHandler.extract_model_from_url(url_route),
+                    url_route=url_route,
+                )
+            case EndpointType.GEMINI:
+                return GeminiPassthroughLoggingHandler._build_complete_streaming_response(  # pyright: ignore[reportPrivateUsage]  # the assembly the priced handler runs
+                    all_chunks=all_chunks,
+                    litellm_logging_obj=litellm_logging_obj,
+                    model=GeminiPassthroughLoggingHandler.extract_model_from_url(url_route),
+                    url_route=url_route,
+                )
+            case EndpointType.OPENAI if not OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route):
+                return OpenAIPassthroughLoggingHandler()._build_complete_streaming_response(  # pyright: ignore[reportPrivateUsage]  # the assembly the priced handler runs
+                    all_chunks=all_chunks,
+                    litellm_logging_obj=litellm_logging_obj,
+                    model=model_name,
+                )
+            case _:
+                return None
 
     @staticmethod
     def _record_partial_usage_for_failure(
@@ -215,16 +278,23 @@ class PassThroughStreamingHandler:
             )
         except Exception as e:
             verbose_proxy_logger.warning(
-                "Could not recover the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
+                "Could not price the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
             )
-            return
-        usage: Final = getattr(partial_response, "usage", None)
-        if not isinstance(usage, Usage):
-            return
-        response_cost: Final = kwargs.get("response_cost")
-        litellm_logging_obj.record_partial_usage_for_failure(
-            usage=usage,
-            response_cost=float(response_cost) if isinstance(response_cost, (int, float)) else 0.0,
+        else:
+            usage: Final = getattr(partial_response, "usage", None)
+            if isinstance(usage, Usage):
+                response_cost: Final = kwargs.get("response_cost")
+                litellm_logging_obj.record_partial_usage_for_failure(
+                    usage=usage,
+                    response_cost=float(response_cost) if isinstance(response_cost, (int, float)) else None,
+                )
+                return
+        PassThroughStreamingHandler._record_unpriced_partial_usage(
+            litellm_logging_obj=litellm_logging_obj,
+            endpoint_type=endpoint_type,
+            model_name=str(request_body.get("model", "gpt-4o")),
+            raw_bytes=raw_bytes,
+            url_route=stream_context.url_route,
         )
 
     @staticmethod
@@ -309,6 +379,7 @@ class PassThroughStreamingHandler:
                     url_route=url_route,
                     start_time=start_time,
                 ),
+                relayed_to_client=relayed_to_client,
             )
 
         logging_scheduled = False
