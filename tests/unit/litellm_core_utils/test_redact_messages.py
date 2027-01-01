@@ -5593,8 +5593,11 @@ def test_responses_output_beside_chat_choices_is_redacted() -> None:
     response: Final = _responses_result_dict(with_choices=True)
 
     assert _RESPONSE_DICT_SECRET not in json.dumps(perform_redaction({}, response))
-    assert _RESPONSE_DICT_SECRET not in json.dumps(redacted_standard_logging_payload({"response": response})["response"])
+    assert _RESPONSE_DICT_SECRET not in json.dumps(
+        redacted_standard_logging_payload({"response": response})["response"]
+    )
     assert _RESPONSE_DICT_SECRET in json.dumps(response)
+
 
 def test_tuple_chat_choices_beside_responses_output_are_redacted() -> None:
     """A logged dict whose choices are a tuple is redacted on both sides, like one whose choices are a list."""
@@ -5836,7 +5839,10 @@ def test_redaction_leaves_a_custom_tool_call_that_refuses_copies_unchanged() -> 
 
     custom: Final = _RefusesCopy()
     tool_call: Final = {"id": "call_1", "type": "custom", "custom": custom}
-    reply: Final = {"id": "resp_1", "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [tool_call]}}]}
+    reply: Final = {
+        "id": "resp_1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [tool_call]}}],
+    }
 
     redacted: Final = perform_redaction({}, reply)
 
