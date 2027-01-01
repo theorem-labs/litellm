@@ -25355,6 +25355,37 @@ class _SharedRowCollector(CustomLogger):
         return row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], source
 
 
+class _SharedRowAndSpendCollector(_SharedRowCollector):
+    """The success and failure events, and each spend row the proxy's DB logger writes from them"""
+
+    def __init__(self) -> None:
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+        super().__init__()
+        self.spend_rows: tuple[tuple[object, ...], ...] = ()
+        self._db_logger: Final = ProxyDBLogger(spend_writer=lambda: SimpleNamespace(update_database=self._write))
+
+    async def _write(self, **values) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        row: Final = get_logging_payload(
+            kwargs=values["kwargs"],
+            response_obj=values["completion_response"],
+            start_time=values["start_time"],
+            end_time=values["end_time"],
+        )
+        written: Final = (row["request_id"], row["prompt_tokens"], row["completion_tokens"], row["spend"])
+        self.spend_rows = (*self.spend_rows, written)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        await self._db_logger.async_log_success_event(kwargs, response_obj, start_time, end_time)
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        await self._db_logger.async_log_failure_event(kwargs, response_obj, start_time, end_time)
+        await super().async_log_failure_event(kwargs, response_obj, start_time, end_time)
+
+
 async def _run_on_a_shared_logging_object(
     monkeypatch: pytest.MonkeyPatch,
     collector: _SharedRowCollector,
@@ -25429,8 +25460,9 @@ async def test_responses_mid_stream_fallback_bills_each_attempt_its_own_usage_on
 ):
     """
     The proxy hands every attempt of a request one logging object. A primary that relays text and then gets an
-    `error` event, or a `response.failed` that reports 77/5/82, writes a failure row with its estimate or its usage,
-    and the fallback that completes with 1234/56/1290 bills its own usage as the provider's, never the dead attempt's
+    `error` event, or a `response.failed` that reports 77/5/82, is recovered by the fallback, so no failure callback
+    fires. The primary's estimate or usage is billed on its own -attempt-0 spend row, and the fallback that completes
+    with 1234/56/1290 bills its own usage as the provider's, never the dead attempt's
     """
     relayed: Final = "hello primary"
     respx_mock.post("https://primary.example/v1/responses").mock(
@@ -25451,18 +25483,22 @@ async def test_responses_mid_stream_fallback_bills_each_attempt_its_own_usage_on
     usage: Final = {"input_tokens": 1234, "output_tokens": 56, "total_tokens": 1290}
     completed: Final = {"type": "response.completed", "response": _shared_response_body("completed", [answer], usage)}
     respx_mock.post("https://fallback.example/v1/responses").mock(return_value=_shared_sse("hello world", completed))
-    collector: Final = _SharedRowCollector()
+    collector: Final = _SharedRowAndSpendCollector()
 
-    events, _ = await _run_on_a_shared_logging_object(monkeypatch, collector, want_rows=2)
+    events, _ = await _run_on_a_shared_logging_object(monkeypatch, collector, want_rows=1)
 
     prompt, relayed_tokens = _shared_counted(relayed)
+    primary_usage: Final = (prompt, relayed_tokens) if primary_end == "error-event" else (77, 5)
+    rates: Final = litellm.model_cost["gpt-4o-mini"]
     assert events[-1] == "response.completed"
-    assert collector.rows["failure"] == (
-        (prompt, relayed_tokens, prompt + relayed_tokens, "estimated")
-        if primary_end == "error-event"
-        else (77, 5, 82, "provider")
-    )
+    assert "failure" not in collector.rows
     assert collector.rows["success"] == (1234, 56, 1290, "provider")
+    ((request_id, prompt_tokens, completion_tokens, spend),) = collector.spend_rows
+    assert str(request_id).endswith("-attempt-0")
+    assert (prompt_tokens, completion_tokens) == primary_usage
+    assert spend == pytest.approx(
+        prompt_tokens * rates["input_cost_per_token"] + completion_tokens * rates["output_cost_per_token"]
+    )
 
 
 _FALLBACK_TEXT: Final = "a considerably longer relayed answer from the second deployment " * 5
