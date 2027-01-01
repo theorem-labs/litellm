@@ -82,6 +82,12 @@ IGNORE_FUNCTIONS = [
     "_replace_string_leaves",  # bounded by the nesting depth of a safe_json_structure output (a finite JSON tree, no cycles possible).
     "_sort_processed_sets",  # bounded by the nesting depth of the log-record extra it walks (a finite JSON tree, no cycles possible).
     "scrub_json_strings",  # max depth set (MAX_SCRUB_DEPTH); fails closed by returning "[Filtered]" for anything nested past the cap.
+    "_available_deployments_for_model",  # max depth 1: the specific path calls it once, passing False.
+    "_strip_overrides_from_fallback_list",  # max depth 2 * ROUTER_MAX_FALLBACKS; fails closed with a 400.
+    "without_nulls",  # bounded by the depth of a provider's usage object (parsed JSON, no cycles).
+    "reports_a_usage_count",  # bounded by the depth of a usage object or its model_dump (no cycles).
+    "_value_snapshot",  # bounded by the depth of an Azure setting in the operator's acyclic config.
+    "_by_value",  # recurses only into exact tuples, which cannot contain themselves.
 ]
 
 

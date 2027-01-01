@@ -38,6 +38,7 @@ from litellm.constants import (
 )
 from litellm.cost_calculator import ocr_batch_cost
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import USAGE_SOURCE_HIDDEN_PARAM, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
@@ -11932,3 +11933,38 @@ def test_a_failure_payload_rebuilt_for_a_later_attempt_keeps_the_error_its_failu
     assert rebuilt["error_str"] == logged["error_str"]
     assert rebuilt["error_information"] == logged["error_information"]
     assert rebuilt["error_information"]["error_class"] == "InternalServerError"
+
+
+@pytest.mark.parametrize(
+    ("response_marks_an_estimate", "billed", "response_holds_the_usage", "recovered", "expected"),
+    [
+        (True, None, False, False, "none"),
+        (True, "provider", True, True, "provider"),
+        (True, "provider", True, False, "estimated"),
+        (False, "estimated", True, False, "estimated"),
+        (False, "provider", True, False, "provider"),
+        (False, "estimated", False, False, "estimated"),
+    ],
+    ids=[
+        "no-billed-usage",
+        "recovered-usage-keeps-its-own-source",
+        "response-estimate-outranks-the-usage",
+        "estimated-usage",
+        "provider-usage",
+        "usage-the-response-does-not-hold",
+    ],
+)
+def test_the_usage_source_a_row_records(
+    response_marks_an_estimate: bool,
+    billed: Literal["provider", "estimated"] | None,
+    response_holds_the_usage: bool,
+    recovered: bool,
+    expected: str,
+) -> None:
+    reported: Final = litellm.Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5)
+    billed_usage: Final = {None: None, "provider": reported, "estimated": reported.as_estimate()}[billed]
+    response: Final = litellm.ModelResponse(usage=billed_usage) if response_holds_the_usage else litellm.ModelResponse()
+    if response_marks_an_estimate:
+        set_hidden_param(response, USAGE_SOURCE_HIDDEN_PARAM, "estimated")
+
+    assert StandardLoggingPayloadSetup.get_usage_source(response, billed_usage, recovered) == expected
