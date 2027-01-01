@@ -1552,6 +1552,19 @@ FailureEvent: TypeAlias = Literal["async_failure", "sync_failure"]
 _FailureCallback: TypeAlias = str | Callable[..., object] | CustomLogger
 
 
+@dataclass(slots=True, eq=False)
+class _AttemptFailureHearing:
+    """The callbacks that heard a request's failed attempts, shared by every attempt-scoped copy of its logger."""
+
+    callbacks: tuple[_FailureCallback, ...] = ()
+
+    def heard_by(self, callback: _FailureCallback) -> bool:
+        return any(callback is heard for heard in self.callbacks)
+
+    def note(self, callbacks: Sequence[_FailureCallback]) -> None:
+        self.callbacks = (*self.callbacks, *callbacks)
+
+
 def _hears_each_failed_attempt(callback: _FailureCallback, exception: BaseException) -> bool:
     if isinstance(callback, CustomLoggerV2):
         return True
@@ -1879,7 +1892,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_owed_on_success: bool = False
         self._stash_failure_logged: bool = False
         self.failure_logging: FailureLogging = "every_call"
-        self._attempt_failure_callbacks: tuple[_FailureCallback, ...] = ()
+        self._attempt_failure_hearing: _AttemptFailureHearing = _AttemptFailureHearing()
         self._deferred_failures_logged: frozenset[FailureEvent] = frozenset()
         self._deferred_failure_logged_attempt: object = None
         self._stash_billed_by_continuation: bool = False
@@ -4713,11 +4726,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 return tuple(callback for callback in callbacks if not self._heard_an_attempt_fail(callback))
 
     def _heard_an_attempt_fail(self, callback: _FailureCallback) -> bool:
-        return any(callback is heard for heard in self._attempt_failure_callbacks)
+        return self._attempt_failure_hearing.heard_by(callback)
 
     def _note_attempt_failure_heard_by(self, callbacks: Sequence[_FailureCallback]) -> None:
         if self.failure_logging == "deferred_to_request_end":
-            self._attempt_failure_callbacks = (*self._attempt_failure_callbacks, *callbacks)
+            self._attempt_failure_hearing.note(callbacks)
 
     def _should_log_failure(self, event_type: FailureEvent) -> bool:
         if self.failure_logging != "deferred_to_request_end":

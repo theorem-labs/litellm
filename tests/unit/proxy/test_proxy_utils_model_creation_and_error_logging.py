@@ -3,7 +3,7 @@ import datetime as real_datetime
 import json
 import smtplib
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, TypeAlias
 
@@ -6802,6 +6802,12 @@ def _deployment(
 _ProviderAnswer: TypeAlias = httpx.Response | Exception
 
 
+class _StreamCutBeforeItsFirstChunk(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        raise httpx.ReadError("fixture stream cut before its first chunk")
+        yield b""
+
+
 def _logged_fields(value: object) -> dict[str, object]:
     return TypeAdapter(dict[str, object]).validate_python(value or {})
 
@@ -6858,6 +6864,23 @@ class TestOneFailureEventPerProxyRequest:
                     payload["api_base"],
                 )
             )
+
+    class _EachAttemptRecorder(CustomLogger):
+        logs_every_failed_attempt = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.error_classes: tuple[object, ...] = ()
+            self.read_error_heard = asyncio.Event()
+
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = _logged_fields(kwargs.get("standard_logging_object"))
+            error_class: Final = _logged_fields(payload.get("error_information")).get("error_class")
+            self.error_classes = (*self.error_classes, error_class)
+            if error_class == "ReadError":
+                self.read_error_heard.set()
 
     class _AttemptCapture(CustomLogger):
         logs_every_failed_attempt = True
@@ -7095,6 +7118,27 @@ class TestOneFailureEventPerProxyRequest:
         )
 
         assert (run.events.failures, run.events.successes) == ([], 1)
+
+    @pytest.mark.asyncio
+    async def test_a_stream_cut_before_its_first_chunk_reaches_a_logger_of_failed_attempts_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        recorder: Final = self._EachAttemptRecorder()
+        run: Final = await self._run(
+            monkeypatch,
+            httpx.Response(200, stream=_StreamCutBeforeItsFirstChunk(), headers={"content-type": "text/event-stream"}),
+            [_deployment("fixture-group", "dep-1")],
+            extra_callbacks=(recorder,),
+            extra_body={"stream": True},
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+        await asyncio.wait_for(recorder.read_error_heard.wait(), timeout=5)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+        assert (run.reply.status_code, recorder.error_classes, len(run.events.failures)) == (500, ("ReadError",), 1)
 
     @pytest.mark.asyncio
     async def test_a_logger_of_failed_attempts_hears_each_attempt_of_a_request_that_succeeds(
