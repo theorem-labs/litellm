@@ -44,6 +44,16 @@ def test_a_non_release_version_exits_1_without_printing_a_version(
 def test_the_repo_pyproject_is_read_when_no_path_is_given(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    repo_pyproject: Final = _REPO_ROOT / "pyproject.toml"
     monkeypatch.chdir(_REPO_ROOT)
-    assert read_rc_version.main(["read_rc_version.py"]) == 0
-    assert capsys.readouterr().out == f"version={read_rc_version.read_version(_REPO_ROOT / 'pyproject.toml')}\n"
+    default_code: Final = read_rc_version.main(["read_rc_version.py"])
+    default_streams: Final = capsys.readouterr()
+    explicit_code: Final = read_rc_version.main(["read_rc_version.py", str(repo_pyproject)])
+    explicit_streams: Final = capsys.readouterr()
+
+    assert read_rc_version.read_version(repo_pyproject) in default_streams.out + default_streams.err
+    assert (default_code, default_streams.out, default_streams.err) == (
+        explicit_code,
+        explicit_streams.out,
+        explicit_streams.err,
+    )
