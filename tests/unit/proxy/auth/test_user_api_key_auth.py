@@ -1433,9 +1433,10 @@ async def test_jwt_user_model_budget_is_enforced_before_the_jwt_path_returns(ove
 
 def test_jwt_path_enforces_the_user_model_budget_before_returning():
     """
-    The JWT branch returns early, so the enforcement call has to sit before that
-    return rather than in the virtual-key block. Assert on the call graph, since
-    a helper-level test passes whether or not the JWT path ever calls it.
+    The JWT branch returns early through `_jwt_sign_in_and_enforce`, so the
+    enforcement call has to sit in that helper before its return rather than in
+    the virtual-key block. Assert on the call graph, since a helper-level test
+    passes whether or not the JWT path ever calls it.
     """
     import ast
     import inspect
@@ -1443,32 +1444,28 @@ def test_jwt_path_enforces_the_user_model_budget_before_returning():
 
     from litellm.proxy.auth import user_api_key_auth as auth_module
 
-    tree = ast.parse(
-        textwrap.dedent(inspect.getsource(auth_module._user_api_key_auth_builder))
-        + "\n"
-        + textwrap.dedent(inspect.getsource(auth_module.validate_resolved_virtual_key))
-    )
-
-    def calls_before_each_return(node):
-        seen_check = []
-        for child in ast.walk(node):
-            if isinstance(child, ast.Call):
-                fn = child.func
-                name = getattr(fn, "id", None) or getattr(fn, "attr", None)
-                if name == "_check_user_model_budget":
-                    seen_check.append(child.lineno)
-        return seen_check
-
-    check_lines = calls_before_each_return(tree)
-    assert check_lines, "_user_api_key_auth_builder never enforces the user model budget"
-
-    jwt_returns = [
-        n.lineno
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Return) and isinstance(n.value, ast.Call) and getattr(n.value.func, "id", None) == "cast"
+    builder = ast.parse(textwrap.dedent(inspect.getsource(auth_module._user_api_key_auth_builder)))
+    jwt_branch_returns = [
+        n
+        for n in ast.walk(builder)
+        if isinstance(n, ast.Return)
+        and isinstance(n.value, ast.Await)
+        and isinstance(n.value.value, ast.Call)
+        and getattr(n.value.value.func, "id", None) == "_jwt_sign_in_and_enforce"
     ]
-    assert jwt_returns, "expected the JWT branch's `return cast(UserAPIKeyAuth, valid_token)`"
-    assert any(check < jwt_return for check in check_lines for jwt_return in jwt_returns), (
+    assert jwt_branch_returns, "expected the JWT branch to return what `_jwt_sign_in_and_enforce` gives back"
+
+    jwt_helper = ast.parse(textwrap.dedent(inspect.getsource(auth_module._jwt_sign_in_and_enforce)))
+    check_lines = [
+        n.lineno
+        for n in ast.walk(jwt_helper)
+        if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_check_user_model_budget"
+    ]
+    assert check_lines, "the JWT path never enforces the user model budget"
+
+    helper_returns = [n.lineno for n in ast.walk(jwt_helper) if isinstance(n, ast.Return)]
+    assert helper_returns, "expected `_jwt_sign_in_and_enforce` to return the signed-in token"
+    assert all(any(check < helper_return for check in check_lines) for helper_return in helper_returns), (
         "the user model-budget check must run before the JWT branch returns"
     )
 
@@ -1628,23 +1625,27 @@ def test_zero_cost_models_skip_the_user_budget_check_on_every_path():
     tree = ast.parse(
         textwrap.dedent(inspect.getsource(auth_module._user_api_key_auth_builder))
         + "\n"
+        + textwrap.dedent(inspect.getsource(auth_module._jwt_sign_in_and_enforce))
+        + "\n"
         + textwrap.dedent(inspect.getsource(auth_module.validate_resolved_virtual_key))
     )
 
+    def is_skip_flag(expr: ast.expr) -> bool:
+        return isinstance(expr, ast.Name) and expr.id == "skip_budget_checks"
+
+    def guarded_statements(parent: ast.If) -> list[ast.stmt]:
+        test = parent.test
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and is_skip_flag(test.operand):
+            return parent.body
+        if is_skip_flag(test):
+            return parent.orelse
+        return []
+
     def guarded_by_skip(node: ast.AST, target: ast.AST) -> bool:
-        for parent in ast.walk(node):
-            if not isinstance(parent, ast.If):
-                continue
-            test = parent.test
-            is_skip_guard = (
-                isinstance(test, ast.UnaryOp)
-                and isinstance(test.op, ast.Not)
-                and isinstance(test.operand, ast.Name)
-                and test.operand.id == "skip_budget_checks"
-            )
-            if is_skip_guard and any(sub is target for sub in ast.walk(parent)):
-                return True
-        return False
+        guards = [
+            ast.Module(body=guarded_statements(n), type_ignores=[]) for n in ast.walk(node) if isinstance(n, ast.If)
+        ]
+        return any(any(sub is target for sub in ast.walk(guard)) for guard in guards)
 
     calls = [
         node
