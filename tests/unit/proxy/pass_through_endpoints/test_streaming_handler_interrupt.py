@@ -2742,39 +2742,48 @@ async def test_a_stream_the_proxy_rejects_with_its_own_error_keeps_the_row_that_
 
 
 class _SloStatuses(CustomLogger):
-    """The status on the standard logging object each success event carried, which LiteLLM's own prometheus callback
-    reads to count the request."""
+    """The status on the standard logging object each success or failure event carried, which LiteLLM's own
+    prometheus callback reads to count the request."""
 
     def __init__(self) -> None:
         super().__init__()
         self.statuses: tuple[object, ...] = ()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        standard_logging_object: Final = kwargs.get("standard_logging_object") or {}
-        self.statuses = (*self.statuses, standard_logging_object.get("status"))
+        self._record(kwargs)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+    def _record(self, kwargs: Mapping[str, object]) -> None:
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
+        status: Final = standard_logging_object.get("status") if isinstance(standard_logging_object, Mapping) else None
+        self.statuses = (*self.statuses, status)
 
 
 @pytest.mark.asyncio
-async def test_an_error_ended_streams_per_attempt_callbacks_hear_the_success_event(monkeypatch: pytest.MonkeyPatch):
-    # Known limit, unchanged from the base: the spend row carries the failure; the attempt's own callbacks still hear
-    # a success event. Green on v1.106.3's handler and on the member head, which proves it is the base's behaviour.
+async def test_an_error_ended_streams_per_attempt_callbacks_hear_its_failure_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     call: Final = await _stream_through_proxy(
         monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0
     )
 
-    assert call.heard == (("success", "hdo", None),)
+    assert call.heard == (("failure", "hdo", 500),)
 
 
 @pytest.mark.asyncio
-async def test_an_error_ended_streams_standard_logging_object_status_stays_success(monkeypatch: pytest.MonkeyPatch):
-    # Known limit, unchanged from the base: the standard logging object LiteLLM's own prometheus callback reads keeps
-    # status "success", so that callback counts the request a success. Green on v1.106.3's handler and the member head.
+async def test_an_error_ended_streams_standard_logging_object_status_is_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     slo: Final = _SloStatuses()
     await _stream_through_proxy(
         monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME]}, num_retries=0, extra_callbacks=(slo,)
     )
 
-    assert slo.statuses == ("success",)
+    assert slo.statuses == ("failure",)
 
 
 @pytest.mark.asyncio
