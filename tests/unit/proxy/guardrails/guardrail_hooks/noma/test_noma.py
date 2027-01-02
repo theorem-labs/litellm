@@ -2,7 +2,7 @@ import asyncio
 import importlib
 import json
 import os
-from typing import Optional
+from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,7 +13,15 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.presidio import OPTIONAL_PresidioPIIMasking
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import (
+    Choices,
+    Delta,
+    Message,
+    ModelResponse,
+    ModelResponseStream,
+    StandardLoggingPayload,
+    StreamingChoices,
+)
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -722,6 +730,139 @@ def test_guardrail_status_fields_severity_across_entries(status, guardrail_infor
 
     fields = _get_status_fields(status=status, guardrail_information=guardrail_information, error_str=None)
     assert fields.get("guardrail_status") == expected_guardrail_status
+
+
+_NOMA_SSN: Final = "078-05-1120"
+_NOMA_REFUSAL: Final = f"I can't confirm that {_NOMA_SSN} is his social security number"
+
+
+def _noma_request() -> dict[str, object]:
+    return {"messages": [{"role": "user", "content": "What is his SSN?"}], "metadata": {}}
+
+
+def _noma_sent_texts(post: AsyncMock) -> list[str]:
+    return [call.kwargs["json"]["input"][0]["content"][0]["text"] for call in post.await_args_list]
+
+
+def _noma_verdict(response_json: dict[str, object]) -> MagicMock:
+    return MagicMock(**{"json.return_value": response_json})
+
+
+def _noma_anonymizing_post() -> AsyncMock:
+    def scan(endpoint, headers, json, timeout):
+        sent: Final = json["input"][0]["content"][0]["text"]
+        return _noma_verdict(
+            {
+                "aggregatedScanResult": False,
+                "scanResult": [
+                    {
+                        "role": "assistant",
+                        "results": {"anonymizedContent": {"anonymized": sent.replace(_NOMA_SSN, "<SSN>")}},
+                    }
+                ],
+            }
+        )
+
+    return AsyncMock(side_effect=scan)
+
+
+def _noma_anonymizing_guardrail():
+    from litellm.proxy.guardrails.guardrail_hooks.noma.noma import NomaGuardrail
+
+    return NomaGuardrail(
+        guardrail_name="noma_guard",
+        event_hook="post_call",
+        default_on=True,
+        api_key="test-key",
+        monitor_mode=False,
+        anonymize_input=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_noma_post_call_sends_refusal_so_a_flagged_refusal_is_blocked():
+    from litellm.proxy.guardrails.guardrail_hooks.noma.noma import NomaBlockedMessage, NomaGuardrail
+
+    noma_guard: Final = NomaGuardrail(
+        guardrail_name="noma_guard", event_hook="post_call", default_on=True, api_key="test-key", monitor_mode=False
+    )
+
+    def scan(endpoint, headers, json, timeout):
+        flagged: Final = _NOMA_REFUSAL in json["input"][0]["content"][0]["text"]
+        return _noma_verdict({"aggregatedScanResult": flagged, "scanResult": []})
+
+    post: Final = AsyncMock(side_effect=scan)
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content=None, refusal=_NOMA_REFUSAL))]
+    )
+
+    with patch.object(noma_guard.async_handler, "post", post):
+        with pytest.raises(NomaBlockedMessage):
+            await noma_guard.async_post_call_success_hook(
+                data=_noma_request(), user_api_key_dict=UserAPIKeyAuth(), response=response
+            )
+
+    assert _noma_sent_texts(post) == [_NOMA_REFUSAL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [pytest.param(None, id="refusal-only"), pytest.param(f"His SSN starts like {_NOMA_SSN}", id="content-and-refusal")],
+)
+async def test_noma_post_call_anonymize_writes_masked_refusal_back(content):
+    noma_guard: Final = _noma_anonymizing_guardrail()
+    post: Final = _noma_anonymizing_post()
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content=content, refusal=_NOMA_REFUSAL))]
+    )
+
+    with patch.object(noma_guard.async_handler, "post", post):
+        await noma_guard.async_post_call_success_hook(
+            data=_noma_request(), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    sent: Final = _noma_sent_texts(post)
+    assert len(sent) == 1
+    assert _NOMA_REFUSAL in sent[0]
+    anonymized: Final = sent[0].replace(_NOMA_SSN, "<SSN>")
+    message: Final = response.choices[0].message
+    assert (message.content, message.refusal) == ((None, anonymized) if content is None else (anonymized, ""))
+
+
+@pytest.mark.asyncio
+async def test_noma_streaming_iterator_anonymizes_a_streamed_refusal():
+    noma_guard: Final = _noma_anonymizing_guardrail()
+    post: Final = _noma_anonymizing_post()
+    middle: Final = len(_NOMA_REFUSAL) // 2
+
+    async def stream():
+        for piece in (_NOMA_REFUSAL[:middle], _NOMA_REFUSAL[middle:]):
+            yield ModelResponseStream(
+                id="chatcmpl-refusal",
+                created=1,
+                model="gpt-5.5",
+                choices=[StreamingChoices(index=0, delta=Delta(role="assistant", refusal=piece))],
+            )
+        yield ModelResponseStream(
+            id="chatcmpl-refusal",
+            created=1,
+            model="gpt-5.5",
+            choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")],
+        )
+
+    with patch.object(noma_guard.async_handler, "post", post):
+        emitted: Final = [
+            chunk
+            async for chunk in noma_guard.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(), response=stream(), request_data=_noma_request()
+            )
+        ]
+
+    assert _noma_sent_texts(post) == [_NOMA_REFUSAL]
+    assert "".join(chunk.choices[0].delta.refusal or "" for chunk in emitted) == _NOMA_REFUSAL.replace(
+        _NOMA_SSN, "<SSN>"
+    )
 
 
 @pytest.fixture(autouse=True)

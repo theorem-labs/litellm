@@ -11,7 +11,7 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from re import Pattern
@@ -45,6 +45,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     ModelResponseStream,
+    StreamingChoices,
 )
 
 if TYPE_CHECKING:
@@ -125,6 +126,26 @@ class _CategoryConfigView(TypedDict):
     enabled: object
     action: object
     category_file: str | None
+
+
+_STREAMED_DELTA_FIELDS: Final = ("content", "refusal")
+
+
+def _as_text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _streamed_delta_texts(choice: StreamingChoices) -> tuple[tuple[str, str], ...]:
+    delta: Final[object] = getattr(choice, "delta", None)
+    if not delta:
+        return ()
+    return tuple((field, _as_text(getattr(delta, field, None))) for field in _STREAMED_DELTA_FIELDS)
+
+
+def _streamed_texts(choices: Sequence[StreamingChoices]) -> Iterator[tuple[StreamingChoices, str, str]]:
+    for choice in choices:
+        for field, text in _streamed_delta_texts(choice):
+            yield choice, field, text
 
 
 @dataclass(frozen=True, slots=True)
@@ -2048,7 +2069,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         and the UI Request Lifecycle panel. Mirrors apply_guardrail's finally-block
         contract.
         """
-        state_by_choice: Final[dict[int, _StreamedChoiceState]] = {}
+        state_by_choice: Final[dict[tuple[int, str], _StreamedChoiceState]] = {}
         plan: Final = self._streamed_scan_plan()
 
         start_time: Final = datetime.now()
@@ -2065,21 +2086,17 @@ class ContentFilterGuardrail(CustomGuardrail):
         try:
             async for item in response:
                 if isinstance(item, ModelResponseStream) and item.choices:
-                    for choice in item.choices:
-                        if not (hasattr(choice, "delta") and choice.delta):
-                            continue
-
+                    for choice, field, new_content in _streamed_texts(item.choices):
                         choice_index = getattr(choice, "index", 0)
                         if not isinstance(choice_index, int):
                             choice_index = 0
+                        state_key = (choice_index, field)
 
-                        content = getattr(choice.delta, "content", None)
                         is_final = bool(getattr(choice, "finish_reason", None))
-                        new_content = content if isinstance(content, str) else ""
                         if not new_content and not is_final:
                             continue
 
-                        previous_state = state_by_choice.get(choice_index, _StreamedChoiceState())
+                        previous_state = state_by_choice.get(state_key, _StreamedChoiceState())
                         buffered_text = previous_state.buffered_text + new_content
                         if not buffered_text:
                             continue
@@ -2095,7 +2112,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                                 masked_text = masked_text[:-1]
                             latest_detections = tuple(choice_detections)
                         except HTTPException:
-                            state_by_choice[choice_index] = replace(
+                            state_by_choice[state_key] = replace(
                                 previous_state, latest_detections=tuple(choice_detections)
                             )
                             raise
@@ -2110,7 +2127,9 @@ class ContentFilterGuardrail(CustomGuardrail):
                             previous_state.yielded_masked_text_len,
                             len(masked_text) - (0 if is_final else CONTENT_FILTER_STREAMING_HOLDBACK_CHARS),
                         )
-                        choice.delta.content = masked_text[previous_state.yielded_masked_text_len : safe_to_yield_len]
+                        setattr(
+                            choice.delta, field, masked_text[previous_state.yielded_masked_text_len : safe_to_yield_len]
+                        )
                         next_state = replace(
                             previous_state,
                             buffered_text=buffered_text,
@@ -2118,11 +2137,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                             latest_detections=latest_detections,
                         )
                         if is_final:
-                            state_by_choice[choice_index] = next_state
+                            state_by_choice[state_key] = next_state
                             continue
 
                         trim_started = time.perf_counter()
-                        state_by_choice[choice_index] = self._trim_streamed_choice_buffer(next_state, masked_text, plan)
+                        state_by_choice[state_key] = self._trim_streamed_choice_buffer(next_state, masked_text, plan)
                         scan_seconds += time.perf_counter() - trim_started
 
                     yield item

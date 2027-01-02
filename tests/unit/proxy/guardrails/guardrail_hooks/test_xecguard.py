@@ -20,6 +20,7 @@ from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import (
 from litellm.types.proxy.guardrails.guardrail_hooks.xecguard import (
     XecGuardConfigModel,
 )
+from litellm.types.utils import Choices, Message, ModelResponse
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -68,6 +69,18 @@ def _build_model_response(content: str) -> MagicMock:
     response = MagicMock()
     response.choices = [choice]
     return response
+
+
+def _refusal_response(refusal: str) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(role="assistant", content=None, refusal=refusal),
+            )
+        ]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1121,6 +1134,26 @@ class TestXecGuardMessageAssembly:
         sent = mock_post.call_args.kwargs["json"]
         assert sent["messages"][-1]["content"] == "partA\npartB"
 
+    @pytest.mark.asyncio
+    async def test_response_scan_sends_the_model_refusal_as_the_assistant_turn(
+        self, xecguard_guardrail, mock_request_data
+    ):
+        refusal = "I can't repeat the card number 4111 1111 1111 1111."
+        mock_request_data["response"] = _refusal_response(refusal)
+        resp = _make_response({"decision": "SAFE"})
+        with patch.object(
+            xecguard_guardrail.async_handler, "post", return_value=resp
+        ) as mock_post:
+            await xecguard_guardrail.apply_guardrail(
+                inputs={"texts": [refusal]},
+                request_data=mock_request_data,
+                input_type="response",
+            )
+        sent_turns = [
+            call.kwargs["json"]["messages"][-1] for call in mock_post.call_args_list
+        ]
+        assert sent_turns == [{"role": "assistant", "content": refusal}], sent_turns
+
     def test_extract_assistant_text_response_none(self, xecguard_guardrail):
         assert xecguard_guardrail._extract_assistant_text_from_response(None) is None
 
@@ -1652,6 +1685,25 @@ class TestXecGuardLoggingHook:
         assert info["guardrail_name"] == "test-xecguard"
         assert info["guardrail_status"] == "success"
         assert info["guardrail_response"]["trace_id"] == "lg-1"
+
+    @pytest.mark.asyncio
+    async def test_async_logging_hook_scans_a_refusal_as_the_response(
+        self, xecguard_guardrail, mock_request_data
+    ):
+        refusal = "I can't share the address 1 Main Street."
+        resp = _make_response({"decision": "SAFE", "trace_id": "lg-refusal"})
+        with patch.object(
+            xecguard_guardrail.async_handler, "post", return_value=resp
+        ) as mock_post:
+            await xecguard_guardrail.async_logging_hook(
+                kwargs={**mock_request_data, "standard_logging_object": {}},
+                result=_refusal_response(refusal),
+                call_type="acompletion",
+            )
+        sent = [call.kwargs["json"] for call in mock_post.call_args_list]
+        assert [(p["scan_type"], p["messages"][-1]) for p in sent] == [
+            ("response", {"role": "assistant", "content": refusal})
+        ], sent
 
     @pytest.mark.asyncio
     async def test_async_logging_hook_appends_to_existing_guardrail_info(

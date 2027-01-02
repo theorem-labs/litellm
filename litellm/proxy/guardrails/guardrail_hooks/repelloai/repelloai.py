@@ -12,6 +12,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]
     httpxSpecialProvider,
@@ -528,6 +529,8 @@ class RepelloAIGuardrail(CustomGuardrail):
                 content = message.get("content")
                 if isinstance(content, str) and content:
                     parts.append(content)
+                if (refusal := choice_refusal(choice)) is not None:
+                    parts.append(refusal)
                 parts.extend(cls._extract_tool_call_args_from_message(message))
             text = choice.get("text")
             if isinstance(text, str) and text:

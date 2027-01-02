@@ -29,6 +29,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal, write_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -254,8 +255,10 @@ class NomaGuardrail(CustomGuardrail):
 
         content = None
         for choice in response.choices:
-            if isinstance(choice, litellm.Choices) and choice.message.content:
-                content = choice.message.content
+            if isinstance(choice, litellm.Choices) and (choice.message.content or choice_refusal(choice)):
+                content = "\n".join(
+                    part for part in (choice.message.content, choice_refusal(choice)) if isinstance(part, str) and part
+                )
                 break
 
         if not content or not isinstance(content, str):
@@ -499,7 +502,11 @@ class NomaGuardrail(CustomGuardrail):
 
         # Replace content in all choices
         for choice in response.choices:
-            if isinstance(choice, litellm.Choices) and choice.message.content:
+            if not isinstance(choice, litellm.Choices):
+                continue
+            if choice_refusal(choice):
+                write_refusal(choice.message, "" if choice.message.content else anonymized_content)
+            if choice.message.content:
                 choice.message.content = anonymized_content
 
     async def _check_user_message_background(

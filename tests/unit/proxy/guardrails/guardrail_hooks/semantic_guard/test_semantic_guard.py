@@ -1,6 +1,7 @@
 """Unit tests for semantic guard route loading and content filtering."""
 
 import os
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -114,6 +115,26 @@ class TestHelperFunctions:
         assert (
             _extract_response_text(mock_response) == "first response\nsecond response"
         )
+
+    def test_extract_response_text_includes_refusal_of_every_choice(self):
+        from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import (
+            _extract_response_text,
+        )
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        answer: Final = "Here is the summary."
+        refusal: Final = "I can't help you bypass the login check"
+        response: Final = ModelResponse(
+            choices=[
+                Choices(index=0, message=Message(content=answer)),
+                Choices(index=1, message=Message(content=None, refusal=refusal)),
+            ]
+        )
+
+        scanned: Final = _extract_response_text(response)
+
+        assert answer in scanned
+        assert refusal in scanned
 
     def test_extract_response_text_empty(self):
         from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import (

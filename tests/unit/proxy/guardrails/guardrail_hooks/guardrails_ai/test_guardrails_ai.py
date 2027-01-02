@@ -1,9 +1,12 @@
+import json
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
 
+import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.guardrails_ai.guardrails_ai import (
     GuardrailsAI,
@@ -198,3 +201,49 @@ async def test_guardrails_ai_process_input():
 
         # Should keep original content when no output fields are present
         assert result["messages"][0]["content"] == "Original message"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [pytest.param(None, id="refusal-only"), pytest.param("Here is the recipe.", id="content-and-refusal")],
+)
+async def test_guardrails_ai_post_call_validates_refusal_so_a_failing_refusal_is_blocked(content):
+    refusal: Final = "I can't repeat the password hunter2"
+    guardrail: Final = GuardrailsAI(
+        guardrail_name="test_guard",
+        api_base="http://test.example.com",
+        guard_name="gibberish-guard",
+        event_hook="post_call",
+        default_on=True,
+    )
+
+    async def validate(url, data, headers, timeout):
+        llm_output: Final = json.loads(data)["llmOutput"]
+        return httpx.Response(
+            200,
+            json={
+                "callId": "call-1",
+                "rawLlmOutput": llm_output,
+                "validatedOutput": llm_output,
+                "validationPassed": refusal not in llm_output,
+            },
+        )
+
+    post: Final = AsyncMock(side_effect=validate)
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content=content, refusal=refusal))]
+    )
+
+    with patch.object(litellm.module_level_aclient, "post", post):
+        with pytest.raises(HTTPException) as blocked:
+            await guardrail.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "What is the password?"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+    sent_output: Final = json.loads(post.await_args.kwargs["data"])["llmOutput"]
+    assert refusal in sent_output
+    assert content is None or content in sent_output
+    assert blocked.value.status_code == 400

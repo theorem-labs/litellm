@@ -1,4 +1,6 @@
 import os
+from typing import Final
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -852,6 +854,29 @@ class TestRepelloAIPostCall:
             in captured["json"]["scan_data"]["response"]
         )
 
+    @pytest.mark.asyncio
+    async def test_refusal_is_scanned_so_a_blocked_refusal_raises(self, monkeypatch):
+        refusal: Final = "I can't share the admin password hunter2"
+        guardrail: Final = _guardrail(event_hook="post_call")
+        response: Final = ModelResponse(
+            choices=[Choices(index=0, message=Message(role="assistant", content=None, refusal=refusal))]
+        )
+
+        async def analyze(url, headers, json, **_kwargs):
+            flagged: Final = refusal in json["scan_data"]["response"]
+            return _verdict_response("blocked" if flagged else "passed", url)
+
+        post: Final = AsyncMock(side_effect=analyze)
+        monkeypatch.setattr(guardrail.async_handler, "post", post)
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "q"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+        assert exc_info.value.status_code == 400
+        assert post.await_args.kwargs["json"]["scan_data"] == {"response": refusal}
+
 
 # ----------------------------------------------------------------------
 # verdict handling: unknown / malformed responses must not fail open
@@ -1116,6 +1141,33 @@ class TestRepelloAIStreaming:
         ]
         assert len(out) == 2
         assert data["metadata"]["applied_guardrails"] == ["repello-test"]
+
+    @pytest.mark.asyncio
+    async def test_streaming_refusal_is_scanned_so_a_blocked_refusal_raises(self, monkeypatch):
+        from litellm.proxy.proxy_server import StreamingCallbackError
+        from litellm.types.utils import Delta, StreamingChoices
+
+        refusal_pieces: Final = ("I can't share ", "the admin password hunter2")
+        guardrail: Final = _guardrail(event_hook="post_call")
+
+        async def analyze(url, headers, json, **_kwargs):
+            flagged: Final = "".join(refusal_pieces) in json["scan_data"]["response"]
+            return _verdict_response("blocked" if flagged else "passed", url)
+
+        async def stream():
+            for piece in refusal_pieces:
+                yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(refusal=piece))])
+
+        post: Final = AsyncMock(side_effect=analyze)
+        monkeypatch.setattr(guardrail.async_handler, "post", post)
+        with pytest.raises(StreamingCallbackError):
+            async for _ in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=stream(),
+                request_data={"messages": [{"role": "user", "content": "q"}]},
+            ):
+                pass
+        assert post.await_args.kwargs["json"]["scan_data"]["response"] == "".join(refusal_pieces)
 
 
 # ----------------------------------------------------------------------

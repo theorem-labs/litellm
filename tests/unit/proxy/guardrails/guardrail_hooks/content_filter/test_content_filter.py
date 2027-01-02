@@ -524,6 +524,80 @@ class TestContentFilterGuardrail:
         assert content_by_choice[1] == "Email [EMAIL_REDACTED] for support"
 
     @pytest.mark.asyncio
+    async def test_streaming_hook_masks_a_refusal_beside_content_in_its_own_field(self):
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        mask: Final = "<hidden>"
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-mask-refusal",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)
+            ],
+            event_hook=GuardrailEventHooks.during_call,
+            pattern_redaction_format=mask,
+        )
+        deltas: Final = (
+            Delta(content="Mail first@ex"),
+            Delta(refusal="I cannot write to second@ex"),
+            Delta(content="ample.com now", refusal="ample.com"),
+            Delta(),
+        )
+
+        async def refusal_stream():
+            for position, delta in enumerate(deltas, start=1):
+                yield ModelResponseStream(
+                    id=f"chunk{position}",
+                    choices=[
+                        StreamingChoices(
+                            delta=delta, index=0, finish_reason="stop" if position == len(deltas) else None
+                        )
+                    ],
+                    model="gpt-4",
+                )
+
+        delivered: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=MagicMock(), response=refusal_stream(), request_data={}
+            )
+        ]
+
+        def streamed(field: str) -> str:
+            return "".join(getattr(chunk.choices[0].delta, field, None) or "" for chunk in delivered)
+
+        assert (streamed("content"), streamed("refusal")) == (f"Mail {mask} now", f"I cannot write to {mask}")
+
+    @pytest.mark.asyncio
+    async def test_streaming_hook_blocks_a_refusal_that_carries_blocked_content(self):
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        blocked_pattern: Final = "us_ssn"
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-block-refusal",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="prebuilt", pattern_name=blocked_pattern, action=ContentFilterAction.BLOCK
+                )
+            ],
+            event_hook=GuardrailEventHooks.during_call,
+        )
+
+        async def refusal_stream():
+            yield ModelResponseStream(
+                id="chunk1",
+                choices=[StreamingChoices(delta=Delta(refusal="I cannot repeat 123-45-6789"), index=0)],
+                model="gpt-4",
+            )
+
+        with pytest.raises(HTTPException) as blocked:
+            async for _ in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=MagicMock(), response=refusal_stream(), request_data={}
+            ):
+                pass
+
+        assert blocked_pattern in str(blocked.value.detail)
+
+    @pytest.mark.asyncio
     async def test_streaming_hook_block(self):
         """
         Test streaming hook with BLOCK action

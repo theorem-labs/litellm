@@ -12,6 +12,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
@@ -261,11 +262,13 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
             for choice in response.choices:
                 if not isinstance(choice, Choices):
                     continue
-                content = _message_content_to_text(choice.message.content)
-                if not content:
+                text = "\n".join(
+                    part for part in (_message_content_to_text(choice.message.content), choice_refusal(choice)) if part
+                )
+                if not text:
                     continue
                 await self.async_make_request(
-                    text=content,
+                    text=text,
                 )
         return response
 

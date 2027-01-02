@@ -387,6 +387,31 @@ async def test_azure_text_moderation_guardrail_post_call_checks_all_choices():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content", [None, "Here is a summary."], ids=["refusal-only", "content-and-refusal"])
+async def test_azure_text_moderation_post_call_blocks_a_flagged_refusal(content: str | None) -> None:
+    guardrail: Final = _moderation_guardrail()
+    flagged: Final = "I refuse, flagged refusal text"
+
+    def azure_flags_refusal(*args: object, **kwargs: object) -> Mock:
+        body: Final = kwargs["json"]
+        assert isinstance(body, dict)
+        return _moderation_response(6 if flagged in body["text"] else 0)
+
+    with patch.object(guardrail.async_handler, "post", side_effect=azure_flags_refusal) as post:
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_hook(
+                data={},
+                user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
+                response=ModelResponse(
+                    choices=[Choices(index=0, message=Message(content=content, refusal=flagged))]
+                ),
+            )
+
+    assert exc_info.value.status_code == 400
+    assert any(flagged in call.kwargs["json"]["text"] for call in post.call_args_list)
+
+
+@pytest.mark.asyncio
 async def test_azure_text_moderation_guardrail_post_call_streaming_hook():
 
     azure_text_moderation_guardrail = AzureContentSafetyTextModerationGuardrail(

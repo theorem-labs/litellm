@@ -19,6 +19,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -40,6 +41,10 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 GUARDRAIL_NAME: Final = "enkryptai"
+
+
+def _choice_output_texts(choice: litellm.Choices) -> tuple[str, ...]:
+    return tuple(text for text in (choice.message.content, choice_refusal(choice)) if isinstance(text, str) and text)
 
 
 class EnkryptAIGuardrails(CustomGuardrail):
@@ -390,7 +395,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
             has_text_content = False
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
-                    if choice.message.content and isinstance(choice.message.content, str):
+                    if _choice_output_texts(choice):
                         has_text_content = True
                         break
 
@@ -401,9 +406,9 @@ class EnkryptAIGuardrails(CustomGuardrail):
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
                     verbose_proxy_logger.debug("async_post_call_success_hook choice: %s", choice)
-                    if choice.message.content and isinstance(choice.message.content, str):
+                    for text in _choice_output_texts(choice):
                         result = await self._call_enkryptai_guardrails(
-                            prompt=choice.message.content,
+                            prompt=text,
                             request_data=data,
                         )
 

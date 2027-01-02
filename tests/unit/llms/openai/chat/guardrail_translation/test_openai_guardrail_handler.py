@@ -7,10 +7,10 @@ with guardrail transformations, including tool calls.
 
 import json
 from collections.abc import Mapping
-from typing import Any, Literal, Optional
+from typing import Any, Final, Literal, Optional
 
 import pytest
-
+from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
@@ -20,10 +20,13 @@ from litellm.llms.openai.chat.guardrail_translation.handler import (
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
+    Delta,
     Function,
     GenericGuardrailAPIInputs,
     Message,
     ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
 )
 
 
@@ -2365,3 +2368,183 @@ class TestStreamingScanKey:
         for released in (text_only, finished_tool_call):
             ended = handler.released_stream_as_ended(released)
             assert len(ended) == len(released) and all(a is b for a, b in zip(ended, released, strict=True))
+
+
+_REFUSED_EMAIL: Final = "alice@example.com"
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace(_REFUSED_EMAIL, "<EMAIL>") for text in inputs.get("texts", [])]}
+
+
+class _EmailClearingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": ["" if _REFUSED_EMAIL in text else text for text in inputs.get("texts", [])]}
+
+
+class _EmailBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(_REFUSED_EMAIL in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail="blocked")
+        return inputs
+
+
+def _refused_response(content: str | None, refusal: str) -> ModelResponse:
+    return ModelResponse(
+        id="chatcmpl-refusal",
+        created=1,
+        model="gpt-4",
+        object="chat.completion",
+        choices=[
+            Choices(
+                index=0, finish_reason="stop", message=Message(role="assistant", content=content, refusal=refusal)
+            )
+        ],
+    )
+
+
+def _refusal_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-refusal",
+        created=1,
+        model="gpt-4",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+    )
+
+
+def _ended_refusal_stream(head: str, tail: str) -> list[ModelResponseStream]:
+    return [
+        _refusal_chunk(Delta(refusal=head)),
+        _refusal_chunk(Delta(refusal=tail)),
+        _refusal_chunk(Delta(), finish_reason="stop"),
+    ]
+
+
+def _streamed_refusal(chunks: list[ModelResponseStream]) -> str:
+    return "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in chunks)
+
+
+class TestRefusalText:
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_a_refusal_with_no_content(self):
+        refusal: Final = f"I cannot help {_REFUSED_EMAIL}"
+        response: Final = _refused_response(content=None, refusal=refusal)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert response.choices[0].message.refusal == refusal.replace(_REFUSED_EMAIL, "<EMAIL>")
+        assert response.choices[0].message.content is None
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_keeps_content_and_refusal_in_their_own_fields(self):
+        content: Final = f"Write to {_REFUSED_EMAIL}"
+        refusal: Final = f"I cannot help {_REFUSED_EMAIL}"
+        response: Final = _refused_response(content=content, refusal=refusal)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert response.choices[0].message.content == content.replace(_REFUSED_EMAIL, "<EMAIL>")
+        assert response.choices[0].message.refusal == refusal.replace(_REFUSED_EMAIL, "<EMAIL>")
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_a_refusal(self):
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=_refused_response(content=None, refusal=f"I cannot help {_REFUSED_EMAIL}"),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_delivers_the_masked_refusal_over_its_deltas(self):
+        head: Final = "I cannot help "
+        chunks: Final = _ended_refusal_stream(head, _REFUSED_EMAIL)
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_refusal(chunks) == head + "<EMAIL>"
+        assert _REFUSED_EMAIL not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_clears_a_refusal_the_guardrail_empties(self):
+        chunks: Final = _ended_refusal_stream("I cannot help ", _REFUSED_EMAIL)
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailClearingGuardrail(guardrail_name="clear"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_refusal(chunks) == ""
+        assert _REFUSED_EMAIL not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_a_streamed_refusal(self):
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                responses_so_far=_ended_refusal_stream("I cannot help ", _REFUSED_EMAIL),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+                litellm_logging_obj=None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_mid_stream_scan_masks_the_refusal_across_the_chunks_it_scanned(self):
+        head: Final = "write to "
+        chunks: Final = [_refusal_chunk(Delta(refusal=head)), _refusal_chunk(Delta(refusal=_REFUSED_EMAIL))]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+        )
+
+        assert [chunk.choices[0].delta.refusal for chunk in chunks] == [head + "<EMAIL>", ""]
+
+    @pytest.mark.asyncio
+    async def test_a_mid_stream_scan_masks_a_refusal_beside_a_relayed_error_string(self):
+        refusal: Final = f"write to {_REFUSED_EMAIL}"
+        chunk: Final = _refusal_chunk(Delta(refusal=refusal))
+        relayed_error: Final = 'data: {"error": {"message": "upstream failed"}}'
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[chunk, relayed_error],  # pyright: ignore[reportArgumentType]  # the proxy relays raw SSE error strings beside chunks
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+        )
+
+        assert chunk.choices[0].delta.refusal == refusal.replace(_REFUSED_EMAIL, "<EMAIL>")
+
+    def test_a_streamed_refusal_gives_a_sampled_round_something_to_scan(self):
+        refusal: Final = "I cannot help with that"
+        key: Final = OpenAIChatCompletionsHandler().get_streaming_scan_key([_refusal_chunk(Delta(refusal=refusal))])
+
+        assert key is not None and key.texts == (refusal,) and not key.has_nothing_to_scan, key

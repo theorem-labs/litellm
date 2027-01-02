@@ -5,6 +5,7 @@
 #
 # +-------------------------------------------------------------+
 
+import itertools
 import json
 import os
 import uuid
@@ -39,6 +40,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.integrations.custom_guardrail import dc as global_cache
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -62,6 +64,27 @@ class LassoResponse(TypedDict):
 
 if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+
+_REFUSAL_FIELD: Final = "refusal"
+
+
+def _masked_text_targets(choices: Sequence[object]) -> tuple[tuple[object, str], ...]:
+    return tuple(
+        itertools.chain.from_iterable(_choice_text_targets(choice) for choice in choices if hasattr(choice, "message"))
+    )
+
+
+def _write_masked_texts(targets: Sequence[tuple[object, str]], masked_text: Sequence[str]) -> None:
+    for (target, field), text in zip(targets, masked_text, strict=True):
+        setattr(target, field, text)
+        verbose_proxy_logger.debug("Applied masked text to the %s of a choice", field)
+
+
+def _choice_text_targets(choice: object) -> tuple[tuple[object, str], ...]:
+    message: Final[object] = getattr(choice, "message", None)
+    content_target: Final = ((message, "content"),) if getattr(message, "content", None) else ()
+    refusal_target: Final = ((message, _REFUSAL_FIELD),) if choice_refusal(choice) is not None else ()
+    return content_target + refusal_target
 
 
 class LassoGuardrailMissingSecrets(Exception):
@@ -258,6 +281,8 @@ class LassoGuardrail(CustomGuardrail):
                 msg = choice.message
                 if msg.content:
                     response_messages.append({"role": "assistant", "content": msg.content})
+                if (refusal := choice_refusal(choice)) is not None:
+                    response_messages.append({"role": "assistant", "content": refusal})
                 for call in getattr(msg, "tool_calls", None) or []:
                     call_id, name, input_data = self._extract_tool_call_fields(call)
                     if not call_id or not name:
@@ -937,27 +962,23 @@ class LassoGuardrail(CustomGuardrail):
                 masked_text.append(content)
 
         # Count text-bearing choices to verify 1:1 mapping with masked texts.
-        original_text_count = sum(1 for c in model_response.choices if hasattr(c, "message") and c.message.content)
-        apply_text: Final = original_text_count == len(masked_text)
+        text_targets: Final = _masked_text_targets(model_response.choices)
+        apply_text: Final = len(text_targets) == len(masked_text)
         if not apply_text and masked_text:
             verbose_proxy_logger.warning(
                 "Lasso masked-text count mismatch in model response; skipping text remap",
                 extra={
-                    "original_text_count": original_text_count,
+                    "original_text_count": len(text_targets),
                     "masked_text_count": len(masked_text),
                 },
             )
+        if apply_text:
+            _write_masked_texts(text_targets, masked_text)
 
-        text_cursor = 0
         for choice in model_response.choices:
             if not hasattr(choice, "message"):
                 continue
             msg = choice.message
-
-            if msg.content and apply_text and text_cursor < len(masked_text):
-                msg.content = masked_text[text_cursor]
-                text_cursor += 1
-                verbose_proxy_logger.debug("Applied masked text content to choice %s", text_cursor)
 
             for call in getattr(msg, "tool_calls", None) or []:
                 call_id = self._get_field(call, "id")

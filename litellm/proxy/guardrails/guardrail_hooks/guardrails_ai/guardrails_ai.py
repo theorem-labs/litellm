@@ -20,6 +20,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 
@@ -212,7 +213,10 @@ class GuardrailsAI(CustomGuardrail):
         if not isinstance(response, litellm.ModelResponse):
             return
 
-        response_str: Final[str] = get_content_from_model_response(response)
+        refusals: Final = tuple(refusal for choice in response.choices if (refusal := choice_refusal(choice)))
+        response_str: Final[str] = "\n".join(
+            part for part in (get_content_from_model_response(response), *refusals) if part
+        )
         if response_str is not None and len(response_str) > 0:
             await self.make_guardrails_ai_api_request(llm_output=response_str, request_data=data)
 

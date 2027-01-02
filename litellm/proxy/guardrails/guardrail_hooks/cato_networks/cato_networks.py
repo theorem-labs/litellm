@@ -23,6 +23,7 @@ from litellm import DualCache
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_ssl_configuration,
@@ -40,7 +41,6 @@ from litellm.types.utils import (
     CallTypesLiteral,
     Choices,
     LLMResponseTypes,
-    Message,
     ModelResponse,
     ModelResponseStream,
     ResponsesAPIResponse,
@@ -512,15 +512,18 @@ class CatoNetworksGuardrail(CustomGuardrail):
         )
 
     @staticmethod
-    def _output_fragments(message: Message) -> Sequence[tuple[tuple[str, int | None], str]]:
-        """Assistant text the proxy returns to the caller: ``content`` plus every
+    def _output_fragments(choice: Choices) -> Sequence[tuple[tuple[str, int | None], str]]:
+        """Assistant text the proxy returns to the caller: ``content``, the refusal, plus every
         ``tool_calls[].function.arguments`` string, each tagged with where a
         redaction must be written back. ``content`` is only included when present
         so a tool-call-only choice keeps its ``None`` content (the text-vs-tool-call
         signal downstream consumers rely on) while its arguments are still inspected."""
-        fragments: Final[list] = []
+        message: Final = choice.message
+        fragments: Final[list[tuple[tuple[str, int | None], str]]] = []
         if message.content is not None:
             fragments.append((("content", None), message.content))
+        if (refusal := choice_refusal(choice)) is not None:
+            fragments.append((("refusal", None), refusal))
         for idx, tool_call in enumerate(message.tool_calls or []):
             function = getattr(tool_call, "function", None)
             arguments = getattr(function, "arguments", None)
@@ -533,6 +536,8 @@ class CatoNetworksGuardrail(CustomGuardrail):
         kind, idx = target
         if kind == "content":
             message.content = redacted
+        elif kind == "refusal":
+            message.refusal = redacted  # rebind-ok: Cato redaction rewrites the returned response in place
         else:
             message.tool_calls[idx].function.arguments = redacted
 
@@ -602,7 +607,7 @@ class CatoNetworksGuardrail(CustomGuardrail):
             for choice in response.choices:
                 if not isinstance(choice, Choices):
                     continue
-                for target, text in self._output_fragments(choice.message):
+                for target, text in self._output_fragments(choice):
                     redacted_output = await self._inspect_output_text(data, text, user_api_key_dict, user_email)
                     if redacted_output is not None:
                         self._apply_output_fragment(choice.message, target, redacted_output)

@@ -66,6 +66,7 @@ from litellm.types.utils import (
     ImageResponse,
     LlmProviders,
     LLMResponseTypes,
+    Message,
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
@@ -9762,3 +9763,22 @@ def test_the_sync_responses_retry_policy_honours_single_attempt(
         )
 
     assert paths == ["/v1/responses"] * sends
+
+
+_REFUSAL: Final = "I can't help with that."
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        (ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(refusal=_REFUSAL))]), _REFUSAL),
+        (ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="hi"))]), "hi"),
+        (ModelResponse(choices=[Choices(index=0, message=Message(content=None, refusal=_REFUSAL))]), _REFUSAL),
+        (ModelResponse(choices=[Choices(index=0, message=Message(content="hi", refusal=_REFUSAL))]), "hi" + _REFUSAL),
+    ],
+    ids=["refusal_chunk", "content_chunk", "refusal_message", "content_and_refusal_message"],
+)
+def test_get_response_string_reads_the_refusal_beside_the_content(
+    response: ModelResponse | ModelResponseStream, expected: str
+) -> None:
+    assert litellm.get_response_string(response) == expected

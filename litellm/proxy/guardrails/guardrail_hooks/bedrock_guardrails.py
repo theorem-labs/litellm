@@ -43,7 +43,9 @@ from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
+    write_refusal,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
 from litellm.llms.custom_httpx.http_handler import (
@@ -441,6 +443,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                     qualifier="guard_content" if has_grounding else None,
                 )
                 items.append(self._build_content_item(block))
+            if isinstance(choice, litellm.Choices) and (refusal := choice_refusal(choice)) is not None:
+                items.append(
+                    self._build_content_item(
+                        QualifiedTextBlock(text=refusal, qualifier="guard_content" if has_grounding else None)
+                    )
+                )
         return items
 
     def convert_to_bedrock_format(
@@ -2647,7 +2655,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             has_text_content = False
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
-                    if choice.message.content and isinstance(choice.message.content, str):
+                    if (choice.message.content and isinstance(choice.message.content, str)) or choice_refusal(choice):
                         has_text_content = True
                         break
 
@@ -3049,6 +3057,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                         choice.message.content = masked_texts[masking_index]
                         masking_index += 1
                         verbose_proxy_logger.debug("Applied masking to choice message content")
+                if choice_refusal(choice) and masking_index < len(masked_texts):
+                    write_refusal(choice.message, masked_texts[masking_index])
+                    masking_index += 1
             elif isinstance(choice, StreamingChoices):
                 # For streaming responses, modify delta content
                 if choice.delta.content and isinstance(choice.delta.content, str):

@@ -7,6 +7,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import (
     Final,
+    Literal,
     TypeAlias,
 )
 
@@ -38,21 +39,25 @@ RESPONSES_STRUCTURAL_FIELDS: Final = frozenset(
 
 RESPONSES_TERMINAL_EVENTS: Final = frozenset(("response.completed", "response.incomplete"))
 
-CarryKey: TypeAlias = tuple[int, int | None]
+DeltaTextField: TypeAlias = Literal["content", "refusal"]
+DELTA_TEXT_FIELDS: Final[tuple[DeltaTextField, ...]] = ("content", "refusal")
+TEXT_WINDOW_ORDER: Final = MappingProxyType({"content": -2, "refusal": -1})
+
+CarryKey: TypeAlias = tuple[int, int | DeltaTextField]
 CarryWindows: TypeAlias = dict[CarryKey, str]
 
 ResponsesStreamKey: TypeAlias = tuple[str, object, object, object]
 
 
 def carry_sort_key(key: CarryKey) -> tuple[int, int]:
-    """Orders streaming windows without ever comparing None to an int.
+    """Orders streaming windows without ever comparing a field name to an int.
 
-    `sorted()` over the raw keys raises as soon as one choice holds both a content window
-    and a tool-call window, because `None < 0` is not orderable. Content sorts first, then
-    tool calls by their index.
+    `sorted()` over the raw keys raises as soon as one choice holds both a text window
+    and a tool-call window, because `"content" < 0` is not orderable. Content sorts first,
+    then refusal, then tool calls by their index.
     """
-    choice_index, tool_index = key
-    return (choice_index, -1 if tool_index is None else tool_index)
+    choice_index, stream = key
+    return (choice_index, stream if isinstance(stream, int) else TEXT_WINDOW_ORDER[stream])
 
 
 def continuation_delta(tool_index: int, text: str) -> list[dict[str, object]]:

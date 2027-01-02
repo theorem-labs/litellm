@@ -1,6 +1,7 @@
 import os
 import pytest
 import uuid
+from typing import Final
 from unittest.mock import patch, MagicMock
 from httpx import Response, Request
 from fastapi import HTTPException
@@ -899,6 +900,55 @@ class TestLassoGuardrail:
             result.choices[0].message.content
             == "My email is <EMAIL_ADDRESS> and phone is 555-0123"
         )
+
+    @pytest.mark.asyncio
+    async def test_post_call_masking_inspects_refusal_and_writes_masked_refusal_back(self):
+        guardrail: Final = LassoGuardrail(
+            lasso_api_key="test-api-key",
+            mask=True,
+            guardrail_name="test-guard",
+            event_hook="post_call",
+            default_on=True,
+        )
+        email, mask = "support@lasso.security", "<EMAIL_ADDRESS>"
+        content, refusal = f"Write to {email}", f"I won't email {email} for you"
+        response: Final = litellm.ModelResponse(
+            choices=[
+                {"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": content}},
+                {
+                    "finish_reason": "stop",
+                    "index": 1,
+                    "message": {"role": "assistant", "content": None, "refusal": refusal},
+                },
+            ]
+        )
+
+        async def classifix(url, headers, json, timeout):
+            masked: Final = [
+                {**message, "content": message["content"].replace(email, mask)} for message in json["messages"]
+            ]
+            return Response(
+                status_code=200,
+                json={"deputies": {}, "findings": {}, "violations_detected": True, "messages": masked},
+                request=Request(method="POST", url=url),
+            )
+
+        with patch(
+            "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+            side_effect=classifix,
+        ) as post:
+            result: Final = await guardrail.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "How do I reach support?"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        inspected: Final = [message["content"] for message in post.call_args.kwargs["json"]["messages"]]
+        assert inspected == [content, refusal]
+        assert result.choices[0].message.content == content.replace(email, mask)
+        assert getattr(result.choices[0].message, "refusal", None) is None
+        assert result.choices[1].message.content is None
+        assert result.choices[1].message.refusal == refusal.replace(email, mask)
 
     def test_check_for_blocking_actions(self):
         """Test the _check_for_blocking_actions method."""

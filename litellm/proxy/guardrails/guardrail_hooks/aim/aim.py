@@ -18,6 +18,7 @@ from litellm import DualCache
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -100,6 +101,20 @@ class AimStreamMessage(TypedDict, total=False):
 
 
 AimStreamChunk: TypeAlias = BaseModel | Mapping[str, object] | str | bytes
+
+_REFUSAL_FIELD: Final = "refusal"
+
+
+def _choice_output_text(choice: Choices) -> str:
+    return "\n".join(part for part in (choice.message.content, choice_refusal(choice)) if part)
+
+
+def _write_redacted_output(choice: Choices, redacted_output: str) -> None:
+    refused: Final = choice_refusal(choice) is not None
+    if refused:
+        setattr(choice.message, _REFUSAL_FIELD, "" if choice.message.content else redacted_output)
+    if choice.message.content or not refused:
+        choice.message.content = redacted_output  # rebind-ok: Aim redaction rewrites the returned response in place
 
 
 class AimGuardrail(CustomGuardrail):
@@ -380,6 +395,7 @@ class AimGuardrail(CustomGuardrail):
         choices_to_inspect: Final = [c for c in response.choices if isinstance(c, Choices)]
         if not choices_to_inspect:
             return response
+        inspected_outputs: Final = tuple(_choice_output_text(choice) for choice in choices_to_inspect)
         # ``return_exceptions=True`` lets every inspection finish even if
         # one fails — without it, the first exception would propagate and
         # leave the remaining tasks running in the background.
@@ -387,15 +403,15 @@ class AimGuardrail(CustomGuardrail):
             *(
                 self.call_aim_guardrail_on_output(
                     data,
-                    choice.message.content or "",
+                    output,
                     hook="output",
                     key_alias=user_api_key_dict.key_alias,
                 )
-                for choice in choices_to_inspect
+                for output in inspected_outputs
             ),
             return_exceptions=True,
         )
-        for choice, aim_output_guardrail_result in zip(choices_to_inspect, results):
+        for choice, output, aim_output_guardrail_result in zip(choices_to_inspect, inspected_outputs, results):
             if isinstance(aim_output_guardrail_result, BaseException):
                 raise aim_output_guardrail_result
             if aim_output_guardrail_result and (
@@ -405,8 +421,12 @@ class AimGuardrail(CustomGuardrail):
                     detection_message,
                     openai_code="content_policy_violation",
                 )
-            if aim_output_guardrail_result and aim_output_guardrail_result.get("redacted_output"):
-                choice.message.content = aim_output_guardrail_result.get("redacted_output")
+            if (
+                aim_output_guardrail_result
+                and (redacted_output := aim_output_guardrail_result.get("redacted_output"))
+                and redacted_output != output
+            ):
+                _write_redacted_output(choice, redacted_output)
         return response
 
     async def async_post_call_streaming_iterator_hook(

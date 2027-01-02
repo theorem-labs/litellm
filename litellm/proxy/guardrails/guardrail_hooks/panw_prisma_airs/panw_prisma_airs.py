@@ -27,9 +27,11 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     role_out_of_guardrail_scope,
+    write_refusal,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -315,6 +317,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         # Extract message content
                         if choice.message.content:
                             text_parts.append(str(choice.message.content))
+
+                        if (refusal := choice_refusal(choice)) is not None:
+                            text_parts.append(refusal)
 
                         # Extract tool call arguments
                         if hasattr(choice.message, "tool_calls") and choice.message.tool_calls:
@@ -708,6 +713,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         choice.message.content = masked_text
                     elif isinstance(content, list):
                         choice.message.content = self._mask_content_list(content, masked_text)
+
+                if choice_refusal(choice) is not None:
+                    write_refusal(choice.message, masked_text)
 
                 # Mask tool call arguments
                 if hasattr(choice.message, "tool_calls") and choice.message.tool_calls:

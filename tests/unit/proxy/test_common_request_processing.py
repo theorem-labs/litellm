@@ -9928,7 +9928,7 @@ class TestPostCallMaskedOutputReachesDeferredLogging:
         )
 
         assert result.choices[0].message.content == "Card: <CREDIT_CARD>"
-        assert recorded_at_enqueue[SERVED_OUTPUT_TEXTS_KEY] == ("Card: <CREDIT_CARD>",)
+        assert recorded_at_enqueue[SERVED_OUTPUT_TEXTS_KEY] == (("Card: <CREDIT_CARD>", None),)
 
 
 class TestStreamingResponseHeadersFollowFallback:

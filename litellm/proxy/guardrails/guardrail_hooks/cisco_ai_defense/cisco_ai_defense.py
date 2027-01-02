@@ -35,6 +35,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -81,6 +82,12 @@ _MCP_CALL_TYPES: Final[tuple[str, ...]] = ("mcp_call", "call_mcp_tool")
 _ACTION_BLOCK: Final = "block"
 _ACTION_REDACT: Final = "redact"
 _ACTION_ALLOW: Final = "allow"
+_REFUSAL_FIELD: Final = "refusal"
+
+
+def _refusal_parts(choice: Choices) -> tuple[str, ...]:
+    refusal: Final = choice_refusal(choice)
+    return () if refusal is None else (refusal,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,7 +594,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         original_text = ""
         argument_text = ""
         for chunk in chunks:
-            choices = getattr(chunk, "choices", None) or []
+            choices: Sequence[object] = getattr(chunk, "choices", None) or []
             for c in choices:
                 delta: object | None = getattr(c, "delta", None)
                 if delta is None:
@@ -598,6 +605,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 reasoning_text = " ".join(cls._extract_message_reasoning_parts(delta))
                 if reasoning_text:
                     original_text += reasoning_text
+                if (refusal := choice_refusal(c)) is not None:
+                    original_text += refusal
                 for tc in getattr(delta, "tool_calls", None) or []:
                     args = cls._extract_tool_call_arguments(tc)
                     if args:
@@ -1537,41 +1546,57 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     ) -> bool:
         """Redact every returned choice, including tool-call/reasoning fields."""
         if sanitized_messages:
-            applied = False
             msg_iter: Final = iter(sanitized_messages)
-            for choice in choices:
-                if not isinstance(choice, Choices):
-                    continue
-                replacement = next(msg_iter, None)
-                replacement_text = sanitized_text or "[REDACTED]"
-                if replacement is not None:
-                    text = CiscoAIDefenseGuardrail._normalize_message_content(replacement.get("content"))
-                    if text:
-                        replacement_text = text
-                        choice.message.content = text
-                        applied = True
-                else:
-                    if getattr(choice.message, "content", None):
-                        choice.message.content = replacement_text
-                        applied = True
-                if CiscoAIDefenseGuardrail._redact_message_reasoning_fields(choice.message, replacement_text):
-                    applied = True
-                CiscoAIDefenseGuardrail._clear_tool_call_arguments(choice.message)
-            return applied
+            return any(
+                tuple(
+                    CiscoAIDefenseGuardrail._redact_choice_with_message(choice, next(msg_iter, None), sanitized_text)
+                    for choice in choices
+                    if isinstance(choice, Choices)
+                )
+            )
         if sanitized_text:
-            applied = False
-            for choice in choices:
-                if not isinstance(choice, Choices):
-                    continue
-                msg = choice.message
-                if getattr(msg, "content", None):
-                    msg.content = sanitized_text
-                    applied = True
-                if CiscoAIDefenseGuardrail._redact_message_reasoning_fields(msg, sanitized_text):
-                    applied = True
-                CiscoAIDefenseGuardrail._clear_tool_call_arguments(msg)
-            return applied
+            return any(
+                tuple(
+                    CiscoAIDefenseGuardrail._redact_choice_with_text(choice, sanitized_text)
+                    for choice in choices
+                    if isinstance(choice, Choices)
+                )
+            )
         return False
+
+    @staticmethod
+    def _redact_choice_with_message(
+        choice: Choices,
+        replacement: Mapping[str, object] | None,
+        sanitized_text: str | None,
+    ) -> bool:
+        if replacement is None:
+            return CiscoAIDefenseGuardrail._redact_choice_with_text(choice, sanitized_text or "[REDACTED]")
+        text: Final = CiscoAIDefenseGuardrail._normalize_message_content(replacement.get("content"))
+        if text and (not CiscoAIDefenseGuardrail._redact_choice_refusal(choice, text) or choice.message.content):
+            choice.message.content = text  # rebind-ok: Cisco redaction rewrites the returned response in place
+        reasoning_applied: Final = CiscoAIDefenseGuardrail._redact_message_reasoning_fields(
+            choice.message, text or sanitized_text or "[REDACTED]"
+        )
+        CiscoAIDefenseGuardrail._clear_tool_call_arguments(choice.message)
+        return bool(text) or reasoning_applied
+
+    @staticmethod
+    def _redact_choice_with_text(choice: Choices, text: str) -> bool:
+        content_applied: Final = bool(getattr(choice.message, "content", None))
+        if content_applied:
+            choice.message.content = text  # rebind-ok: Cisco redaction rewrites the returned response in place
+        refusal_applied: Final = CiscoAIDefenseGuardrail._redact_choice_refusal(choice, text)
+        reasoning_applied: Final = CiscoAIDefenseGuardrail._redact_message_reasoning_fields(choice.message, text)
+        CiscoAIDefenseGuardrail._clear_tool_call_arguments(choice.message)
+        return content_applied or refusal_applied or reasoning_applied
+
+    @staticmethod
+    def _redact_choice_refusal(choice: Choices, replacement_text: str) -> bool:
+        if choice_refusal(choice) is None:
+            return False
+        setattr(choice.message, _REFUSAL_FIELD, "" if choice.message.content else replacement_text)
+        return True
 
     @staticmethod
     def _redact_text_completion_choices(
@@ -2001,6 +2026,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     parts.append(content)
                 parts.extend(CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(choice.message))
                 parts.extend(CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message))
+                parts.extend(_refusal_parts(choice))
                 if parts:
                     result.append({"role": "assistant", "content": " ".join(parts)})
             return result

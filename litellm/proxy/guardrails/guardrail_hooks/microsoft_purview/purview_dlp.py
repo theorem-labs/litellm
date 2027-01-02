@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     Choices,
@@ -263,6 +264,8 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                 raw = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
                 if isinstance(raw, str) and raw.strip():
                     parts.append(raw)
+                if (refusal := choice_refusal(chat_choice)) is not None:
+                    parts.append(refusal)
                 # Include tool-call arguments returned by the model
                 parts.extend(self._extract_tool_call_args_from_message(msg))
         return parts

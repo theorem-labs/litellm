@@ -4,6 +4,7 @@ Test DynamoAI Guardrails integration
 
 import importlib
 import os
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -116,6 +117,42 @@ async def test_dynamoai_allows_content_with_none_action():
 
     # Should return the request data unchanged
     assert result == request_data
+
+
+@pytest.mark.asyncio
+async def test_dynamoai_post_call_sends_refusal_so_a_flagged_refusal_is_blocked():
+    refusal: Final = "I can't share the home address of that person"
+    guardrail: Final = DynamoAIGuardrails(
+        guardrail_name="test-dynamoai",
+        api_key="test-api-key",
+        api_base="https://api.dynamo.ai",
+        event_hook="post_call",
+        default_on=True,
+    )
+
+    def analyze(url, json, headers, timeout):
+        flagged: Final = any(message["content"] == refusal for message in json["messages"])
+        policies: Final = (
+            [{"policy": {"id": "policy-pii", "name": "PII Policy"}, "outputs": {"action": "BLOCK"}}] if flagged else []
+        )
+        return MagicMock(
+            **{"json.return_value": {"finalAction": "BLOCK" if flagged else "NONE", "appliedPolicies": policies}}
+        )
+
+    post: Final = AsyncMock(side_effect=analyze)
+    response: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(index=0, finish_reason="stop", message=litellm.Message(content=None, refusal=refusal))]
+    )
+
+    with patch.object(guardrail.async_handler, "post", post):
+        with pytest.raises(ValueError, match="PII POLICY"):
+            await guardrail.async_post_call_success_hook(
+                data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "Where does she live?"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+    assert post.await_args.kwargs["json"]["messages"] == [{"role": "assistant", "content": refusal}]
 
 
 @pytest.fixture(autouse=True)

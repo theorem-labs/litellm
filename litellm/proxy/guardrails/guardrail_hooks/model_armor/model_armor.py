@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal, write_refusal
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -211,7 +212,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         # Handle ModelResponse objects
         if isinstance(response, litellm.ModelResponse):
-            return get_content_from_model_response(response)
+            refusals: Final = tuple(filter(None, map(choice_refusal, response.choices)))
+            return "\n".join(part for part in (get_content_from_model_response(response), *refusals) if part)
 
         # For non-ModelResponse types (e.g., TTS, images), return empty string
         # These response types are not text-based and shouldn't be processed by text guardrails
@@ -904,12 +906,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             if self.mask_response_content:
                 sanitized_content: Final = self._get_sanitized_content(armor_response)
                 if sanitized_content and sanitized_content != content:
-                    # Update response content
                     if isinstance(response, litellm.ModelResponse):
-                        for choice in response.choices:
-                            if isinstance(choice, Choices):
-                                if choice.message.content:
-                                    choice.message.content = sanitized_content
+                        self._apply_sanitized_content(response, sanitized_content)
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
@@ -1042,8 +1040,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     @staticmethod
     def _apply_sanitized_content(assembled_response: ModelResponse, sanitized_content: str) -> None:
         """Replace every non-empty choice message with the Model Armor sanitized text."""
-        for choice in assembled_response.choices:
-            if isinstance(choice, Choices) and choice.message.content:
+        message_choices: Final = tuple(choice for choice in assembled_response.choices if isinstance(choice, Choices))
+        for choice in message_choices:
+            if choice_refusal(choice):
+                write_refusal(choice.message, "" if choice.message.content else sanitized_content)
+            if choice.message.content:
                 choice.message.content = sanitized_content
 
     @staticmethod

@@ -13,6 +13,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.route_loader import (
     SemanticGuardRouteLoader,
 )
@@ -197,6 +198,8 @@ def _extract_response_text(response: Any) -> str:
                 text = _content_to_text(choice.message.content)
                 if text:
                     text_parts.append(text)
+                if (refusal := choice_refusal(choice)) is not None:
+                    text_parts.append(refusal)
         return "\n".join(text_parts)
     return ""
 

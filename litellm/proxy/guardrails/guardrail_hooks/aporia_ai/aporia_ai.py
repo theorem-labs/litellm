@@ -23,17 +23,26 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.logging_utils import (
     convert_litellm_response_object_to_str,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import ModelResponse
 
 GUARDRAIL_NAME: Final = "aporia"
 
 if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+
+
+def _response_text(response: object) -> str | None:
+    if not isinstance(response, ModelResponse):
+        return None
+    refusals: Final = tuple(refusal for choice in response.choices if (refusal := choice_refusal(choice)))
+    return "\n".join(part for part in (convert_litellm_response_object_to_str(response), *refusals) if part)
 
 
 class AporiaGuardrail(CustomGuardrail):
@@ -157,7 +166,7 @@ class AporiaGuardrail(CustomGuardrail):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
 
-        response_str: Final[str | None] = convert_litellm_response_object_to_str(response)
+        response_str: Final[str | None] = _response_text(response)
         if response_str is not None:
             await self.make_aporia_api_request(
                 request_data=data,

@@ -16,6 +16,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -579,7 +580,7 @@ class IBMGuardrailDetector(CustomGuardrail):
             has_text_content = False
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
-                    if choice.message.content and isinstance(choice.message.content, str):
+                    if (choice.message.content and isinstance(choice.message.content, str)) or choice_refusal(choice):
                         has_text_content = True
                         break
 
@@ -595,6 +596,8 @@ class IBMGuardrailDetector(CustomGuardrail):
                     verbose_proxy_logger.debug("async_post_call_success_hook choice: %s", choice)
                     if choice.message.content and isinstance(choice.message.content, str):
                         contents_to_check.append(choice.message.content)
+                    if (refusal := choice_refusal(choice)) is not None:
+                        contents_to_check.append(refusal)
 
             if contents_to_check:
                 if self.is_detector_server:

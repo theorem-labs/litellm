@@ -8,7 +8,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Final, Literal
@@ -4830,3 +4830,102 @@ def test_get_session_iterator_reuses_one_session_per_background_loop(
     assert len(sessions) == 10
     assert all(session is sessions[0] for session in sessions)
     assert presidio_guardrail._http_session is None
+
+
+_REFUSED_PERSON: Final = "John Smith"
+_PERSON_TOKEN: Final = "<PERSON>"
+_REFUSAL_REQUEST: Final = {"messages": [{"role": "user", "content": "Where does he live?"}]}
+
+
+@asynccontextmanager
+async def _person_masking_output_guardrail() -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
+    async with TestServer(_fake_presidio_app()) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+            apply_to_output=True,
+        )
+        try:
+            yield guardrail
+        finally:
+            await guardrail._close_http_session()
+
+
+def _refusal_response(refusal: str) -> ModelResponse:
+    return ModelResponse(choices=[Choices(index=0, message=Message(role="assistant", refusal=refusal))])
+
+
+async def _refusal_stream(parts: Sequence[str]) -> AsyncIterator[ModelResponseStream]:
+    for position, part in enumerate(parts, start=1):
+        yield ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(refusal=part), finish_reason="stop" if position == len(parts) else None
+                )
+            ]
+        )
+
+
+def _streamed_refusal(chunks: Sequence[object]) -> str:
+    return "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in chunks)
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_masks_a_chat_refusal() -> None:
+    refusal: Final = f"I cannot share where {_REFUSED_PERSON} lives"
+    response: Final = _refusal_response(refusal)
+
+    async with _person_masking_output_guardrail() as guardrail:
+        await guardrail.async_post_call_success_hook(
+            data=dict(_REFUSAL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert response.choices[0].message.refusal == refusal.replace(_REFUSED_PERSON, _PERSON_TOKEN)
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_masks_a_streamed_chat_refusal() -> None:
+    refusal_parts: Final = ("I cannot share where ", _REFUSED_PERSON, " lives")
+
+    async with _person_masking_output_guardrail() as guardrail:
+        delivered: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=_refusal_stream(refusal_parts),
+                request_data=dict(_REFUSAL_REQUEST),
+            )
+        ]
+
+    assert _streamed_refusal(delivered) == "".join(refusal_parts).replace(_REFUSED_PERSON, _PERSON_TOKEN)
+
+
+@pytest.mark.asyncio
+async def test_output_parse_pii_restores_the_original_value_in_a_chat_refusal() -> None:
+    response: Final = _refusal_response(f"I cannot share where {_PERSON_TOKEN} lives")
+
+    await OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True).async_post_call_success_hook(
+        data={"metadata": {"pii_tokens": {_PERSON_TOKEN: _REFUSED_PERSON}}},
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=response,
+    )
+
+    assert response.choices[0].message.refusal == f"I cannot share where {_REFUSED_PERSON} lives"
+
+
+@pytest.mark.asyncio
+async def test_output_parse_pii_restores_the_original_value_in_a_streamed_chat_refusal() -> None:
+    refusal_parts: Final = ("I cannot share where ", _PERSON_TOKEN, " lives")
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+
+    delivered: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=_refusal_stream(refusal_parts),
+            request_data={**_REFUSAL_REQUEST, "metadata": {"pii_tokens": {_PERSON_TOKEN: _REFUSED_PERSON}}},
+        )
+    ]
+
+    assert _streamed_refusal(delivered) == "".join(refusal_parts).replace(_PERSON_TOKEN, _REFUSED_PERSON)

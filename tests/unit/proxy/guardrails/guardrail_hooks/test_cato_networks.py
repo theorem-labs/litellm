@@ -1,6 +1,7 @@
 import asyncio
 import json
 import ssl
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1757,6 +1758,69 @@ async def test_post_call_success_hook_anonymize_action_redacts_content():
         )
     assert isinstance(result, ModelResponse)
     assert result.choices[0].message.content == "Hello [NAME_1]"
+
+
+@pytest.mark.asyncio
+async def test_post_call_success_hook_inspects_refusal_and_writes_its_redaction_back_to_refusal():
+    guard: Final = _make_guardrail()
+    request_data: Final = {"messages": [{"role": "user", "content": "hi"}]}
+    name, mask = "Brian", "[NAME_1]"
+    content, refusal, refusal_only, content_only = (
+        f"Hello {name}",
+        f"but I won't email {name}",
+        f"I won't call {name}",
+        f"Bye {name}",
+    )
+
+    async def anonymize(*args: object, json: dict, **kwargs: object) -> Response:
+        *echo, assistant = json["messages"]
+        redacted: Final = {"role": "assistant", "content": assistant["content"].replace(name, mask)}
+        return _make_response(
+            {
+                "analysis_result": {"policy_drill_down": {"PII": {}}},
+                "required_action": {"action_type": "anonymize_action", "policy_name": "PII"},
+                "redacted_chat": {"all_redacted_messages": [*echo, redacted]},
+            }
+        )
+
+    llm_response: Final = ModelResponse(
+        choices=[
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {"content": content, "refusal": refusal, "role": "assistant"},
+            },
+            {
+                "finish_reason": "stop",
+                "index": 1,
+                "message": {"content": None, "refusal": refusal_only, "role": "assistant"},
+            },
+            {
+                "finish_reason": "stop",
+                "index": 2,
+                "message": {"content": content_only, "role": "assistant"},
+            },
+        ]
+    )
+    with patch(
+        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+        side_effect=anonymize,
+    ) as post:
+        result: Final = await guard.async_post_call_success_hook(
+            data=request_data,
+            response=llm_response,
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    inspected: Final = sorted(call.kwargs["json"]["messages"][-1]["content"] for call in post.call_args_list)
+    assert inspected == sorted([content, refusal, refusal_only, content_only])
+    assert isinstance(result, ModelResponse)
+    assert result.choices[0].message.content == content.replace(name, mask)
+    assert result.choices[0].message.refusal == refusal.replace(name, mask)
+    assert result.choices[1].message.content is None
+    assert result.choices[1].message.refusal == refusal_only.replace(name, mask)
+    assert result.choices[2].message.content == content_only.replace(name, mask)
+    assert getattr(result.choices[2].message, "refusal", None) is None
 
 
 @pytest.mark.asyncio

@@ -7,7 +7,14 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy._types import UserAPIKeyAuth
+
+
+def _output_texts(choice: litellm.Choices) -> tuple[str, ...]:
+    content: Final[object] = choice.message.content
+    refusal: Final = choice_refusal(choice)
+    return tuple(text for text in (content, refusal) if isinstance(text, str))
 
 
 class myCustomGuardrail(CustomGuardrail):
@@ -111,9 +118,5 @@ class myCustomGuardrail(CustomGuardrail):
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
                     verbose_proxy_logger.debug("async_pre_call_hook choice: %s", choice)
-                    if (
-                        choice.message.content
-                        and isinstance(choice.message.content, str)
-                        and "coffee" in choice.message.content
-                    ):
+                    if any("coffee" in text for text in _output_texts(choice)):
                         raise ValueError("Guardrail failed Coffee Detected")

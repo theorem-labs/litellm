@@ -9,6 +9,8 @@ from pydantic import BaseModel
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
 
+_REFUSAL_FIELD: Final = "refusal"
+
 
 def _anthropic_stream_chunk_events(item: object) -> list[dict]:
     if isinstance(item, dict):
@@ -130,6 +132,20 @@ def stream_item_field(item: object, field: str) -> object | None:
     if isinstance(item, dict):
         return item.get(field)
     return getattr(item, field, None)
+
+
+def choice_payload(choice: object) -> object | None:
+    delta: Final = stream_item_field(choice, "delta")
+    return delta if delta is not None else stream_item_field(choice, "message")
+
+
+def write_refusal(message: object, refusal: str) -> None:
+    setattr(message, _REFUSAL_FIELD, refusal)
+
+
+def choice_refusal(choice: object) -> str | None:
+    refusal: Final = stream_item_field(choice_payload(choice), _REFUSAL_FIELD)
+    return refusal if isinstance(refusal, str) and refusal else None
 
 
 def stream_item_fingerprint(item: object) -> str:

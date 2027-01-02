@@ -1,11 +1,14 @@
 import json
+from typing import Final
 
 import httpx
 import pytest
 import respx
 from fastapi import HTTPException
 
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.aporia_ai.aporia_ai import AporiaGuardrail
+from litellm.types.utils import Choices, Message, ModelResponse
 
 pytestmark = pytest.mark.usefixtures("httpx_transport")
 
@@ -85,3 +88,36 @@ async def test_make_aporia_api_request_raises_400_when_aporia_blocks(respx_mock:
 
     assert blocked.value.status_code == 400
     assert blocked.value.detail == {"error": "Violated guardrail policy", "aporia_ai_response": verdict}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [pytest.param(None, id="refusal-only"), pytest.param("Here is your summary.", id="content-and-refusal")],
+)
+async def test_post_call_sends_refusal_to_aporia_so_a_flagged_refusal_is_blocked(
+    respx_mock: respx.MockRouter, content: str | None
+) -> None:
+    refusal: Final = "I can't share the account number 4111 1111 1111 1111"
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        sent_response: Final = json.loads(request.content).get("response") or ""
+        return httpx.Response(200, json={"action": "block" if refusal in sent_response else "passthrough"})
+
+    route: Final = respx_mock.post(f"{_API_BASE}/validate").mock(side_effect=verdict)
+    guardrail: Final = AporiaGuardrail(
+        api_key="aporia-key", api_base=_API_BASE, guardrail_name="aporia-guard", event_hook="post_call", default_on=True
+    )
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content=content, refusal=refusal))]
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await guardrail.async_post_call_success_hook(
+            data={"messages": [_USER_MESSAGE]}, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    sent_response: Final = json.loads(route.calls.last.request.content)["response"]
+    assert refusal in sent_response
+    assert content is None or content in sent_response
+    assert blocked.value.status_code == 400

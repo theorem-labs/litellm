@@ -16,6 +16,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -417,6 +418,9 @@ class DynamoAIGuardrails(CustomGuardrail):
                                 "content": choice.message.content,
                             }
                         )
+                    if (refusal := choice_refusal(choice)) is not None:
+                        has_text_content = True
+                        dynamoai_messages.append({"role": choice.message.role or "assistant", "content": refusal})
 
             if not has_text_content:
                 verbose_proxy_logger.warning("DynamoAI: not running guardrail. No output text in response")

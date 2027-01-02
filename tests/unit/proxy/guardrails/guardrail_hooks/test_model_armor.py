@@ -2,8 +2,8 @@ import asyncio
 import base64
 import io
 import json
-from collections.abc import Iterator, Sequence
-from typing import cast
+from collections.abc import AsyncIterator, Iterator, Sequence
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -5318,3 +5318,114 @@ async def test_apply_guardrail_raises_on_flagged_when_not_logging_only():
     entries = request_data["metadata"]["standard_logging_guardrail_information"]
     flagged = [e for e in entries if e["guardrail_status"] == "guardrail_flagged"]
     assert len(flagged) == 1
+
+
+_CARD: Final = "4111-1111-1111-1111"
+_CARD_MASK: Final = "[REDACTED]"
+_ARMOR_POST_CALL_REQUEST: Final = {
+    "model": "gpt-4",
+    "messages": [{"role": "user", "content": "What's my credit card?"}],
+    "metadata": {"guardrails": ["model-armor-test"]},
+}
+
+
+def _card_redacting_armor_post() -> AsyncMock:
+    async def redact_the_card(url: str, json: dict[str, dict[str, str]], **kwargs: object) -> httpx.Response:
+        deidentify: Final = {
+            "matchState": "MATCH_FOUND",
+            "data": {"text": json["modelResponseData"]["text"].replace(_CARD, _CARD_MASK)},
+        }
+        return httpx.Response(
+            200,
+            json={
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "filterResults": {"sdp": {"sdpFilterResult": {"deidentifyResult": deidentify}}},
+                }
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    return AsyncMock(side_effect=redact_the_card)
+
+
+def _masking_armor_guardrail(post: AsyncMock) -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        mask_response_content=True,
+        async_handler=MagicMock(spec=AsyncHTTPHandler, post=post),
+        access_token_provider=_async_token_provider,
+    )
+
+
+def _armor_scanned_texts(post: AsyncMock) -> list[str]:
+    return [call.kwargs["json"]["modelResponseData"]["text"] for call in post.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_post_call_scans_and_sanitizes_a_chat_refusal():
+    refusal: Final = f"I cannot repeat card {_CARD}"
+    post: Final = _card_redacting_armor_post()
+    response: Final = litellm.ModelResponse(
+        choices=[litellm.types.utils.Choices(message=litellm.types.utils.Message(content=None, refusal=refusal))]
+    )
+
+    await _masking_armor_guardrail(post).async_post_call_success_hook(
+        data=dict(_ARMOR_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+
+    assert _armor_scanned_texts(post) == [refusal]
+    assert response.choices[0].message.refusal == refusal.replace(_CARD, _CARD_MASK)
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_a_chat_answer_and_refusal_once_into_the_content_field():
+    content: Final = f"Card {_CARD}."
+    refusal: Final = f"I cannot repeat {_CARD}"
+    post: Final = _card_redacting_armor_post()
+    response: Final = litellm.ModelResponse(
+        choices=[litellm.types.utils.Choices(message=litellm.types.utils.Message(content=content, refusal=refusal))]
+    )
+
+    await _masking_armor_guardrail(post).async_post_call_success_hook(
+        data=dict(_ARMOR_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+
+    [scanned] = _armor_scanned_texts(post)
+    message: Final = response.choices[0].message
+    assert content in scanned and refusal in scanned
+    assert (message.content, message.refusal) == (scanned.replace(_CARD, _CARD_MASK), "")
+
+
+@pytest.mark.asyncio
+async def test_streaming_scans_a_streamed_chat_refusal_and_streams_back_its_sanitized_text():
+    refusal_parts: Final = ("I cannot repeat card ", _CARD)
+    post: Final = _card_redacting_armor_post()
+
+    async def refusal_stream() -> AsyncIterator[litellm.ModelResponseStream]:
+        for position, part in enumerate(refusal_parts, start=1):
+            yield litellm.ModelResponseStream(
+                choices=[
+                    litellm.types.utils.StreamingChoices(
+                        index=0,
+                        delta=litellm.types.utils.Delta(refusal=part),
+                        finish_reason="stop" if position == len(refusal_parts) else None,
+                    )
+                ]
+            )
+
+    delivered: Final = [
+        chunk
+        async for chunk in _masking_armor_guardrail(post).async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(), response=refusal_stream(), request_data=dict(_ARMOR_POST_CALL_REQUEST)
+        )
+    ]
+
+    refusal: Final = "".join(refusal_parts)
+    assert _armor_scanned_texts(post) == [refusal]
+    assert "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in delivered) == refusal.replace(
+        _CARD, _CARD_MASK
+    )

@@ -38,6 +38,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.core_helpers import redact_nested_match_and_regex_keys
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -482,6 +483,8 @@ class XecGuardGuardrail(CustomGuardrail):
             text = XecGuardGuardrail._content_to_text(content)
             if text:
                 text_parts.append(text)
+            if (refusal := choice_refusal(choice)) is not None:
+                text_parts.append(refusal)
         return "\n".join(text_parts) or None
 
     @staticmethod

@@ -273,6 +273,37 @@ class TestEnkryptAIGuardrailHooks:
             assert call_args[1]["json"]["text"] == "I'm doing well, thank you!"
 
     @pytest.mark.asyncio
+    async def test_post_call_success_hook_scans_a_refusal_only_response(
+        self, enkryptai_guardrail, mock_user_api_key_dict, mock_request_data
+    ):
+        refusal = "I can't help you hurt someone."
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(content=None, role="assistant", refusal=refusal),
+                )
+            ],
+        )
+        mock_api_response = MagicMock()
+        mock_api_response.json.return_value = {"violations": [], "detected": False}
+        mock_api_response.raise_for_status = MagicMock()
+        enkryptai_guardrail.event_hook = "post_call"
+
+        with patch.object(
+            enkryptai_guardrail.async_handler, "post", return_value=mock_api_response
+        ) as mock_post:
+            await enkryptai_guardrail.async_post_call_success_hook(
+                data=mock_request_data,
+                user_api_key_dict=mock_user_api_key_dict,
+                response=response,
+            )
+
+        scanned = [call.kwargs["json"]["text"] for call in mock_post.call_args_list]
+        assert scanned == [refusal]
+
+    @pytest.mark.asyncio
     async def test_moderation_hook(
         self, enkryptai_guardrail, mock_user_api_key_dict, mock_request_data
     ):

@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -2666,3 +2667,94 @@ class TestRegistration:
             guardrail_class_registry["microsoft_purview"]
             is MicrosoftPurviewDLPGuardrail
         )
+
+
+_PURVIEW_REFUSAL: Final = "I can't repeat the card number 4532-6677-8521-3500"
+_PURVIEW_BLOCK_ACTION: Final = {
+    "@odata.type": "#microsoft.graph.restrictAccessAction",
+    "action": "restrictAccess",
+    "restrictionAction": "block",
+}
+
+
+def _purview_graph(guardrail: MicrosoftPurviewDLPGuardrail):
+    async def process_content(user_id, text, activity, etag, correlation_id):
+        flagged: Final = _PURVIEW_REFUSAL in text
+        return {"protectionScopeState": "unchanged", "policyActions": [_PURVIEW_BLOCK_ACTION] if flagged else []}
+
+    return (
+        patch.object(guardrail, "_compute_protection_scopes", new_callable=AsyncMock, return_value=("etag-1", {})),
+        patch.object(guardrail, "_process_content", new_callable=AsyncMock, side_effect=process_content),
+    )
+
+
+class TestRefusalScanning:
+    @pytest.mark.asyncio
+    async def test_post_call_sends_refusal_to_dlp_so_a_violating_refusal_is_blocked(self):
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        guardrail: Final = _make_guardrail()
+        scopes, graph = _purview_graph(guardrail)
+        response: Final = ModelResponse(
+            choices=[Choices(index=0, message=Message(content=None, refusal=_PURVIEW_REFUSAL, role="assistant"))]
+        )
+
+        with scopes, graph as process_content:
+            with pytest.raises(HTTPException) as exc_info:
+                await guardrail.async_post_call_success_hook(
+                    data={},
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test", user_id="user-123"),
+                    response=response,
+                )
+
+        assert exc_info.value.status_code == 400
+        assert process_content.await_args.kwargs["text"] == _PURVIEW_REFUSAL
+
+    @pytest.mark.asyncio
+    async def test_streaming_sends_assembled_refusal_to_dlp_and_blocks_before_any_chunk(self):
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        guardrail: Final = _make_guardrail()
+        scopes, graph = _purview_graph(guardrail)
+        middle: Final = len(_PURVIEW_REFUSAL) // 2
+
+        async def stream():
+            for piece in (_PURVIEW_REFUSAL[:middle], _PURVIEW_REFUSAL[middle:]):
+                yield ModelResponseStream(
+                    id="chatcmpl-refusal",
+                    created=1,
+                    model="gpt-5.5",
+                    choices=[StreamingChoices(index=0, delta=Delta(role="assistant", refusal=piece))],
+                )
+
+        released: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test", user_id="user-123"),
+            response=stream(),
+            request_data={"metadata": {}},
+        )
+        with scopes, graph as process_content:
+            with pytest.raises(HTTPException) as exc_info:
+                await anext(released)
+
+        assert exc_info.value.status_code == 400
+        assert process_content.await_args.kwargs["text"] == _PURVIEW_REFUSAL
+
+    @pytest.mark.asyncio
+    async def test_logging_hook_audits_refusal_as_downloaded_text(self):
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        guardrail: Final = _make_guardrail()
+        scopes, graph = _purview_graph(guardrail)
+        response: Final = ModelResponse(
+            choices=[Choices(index=0, message=Message(content=None, refusal=_PURVIEW_REFUSAL, role="assistant"))]
+        )
+
+        with scopes, graph as process_content:
+            await guardrail.async_logging_hook(
+                kwargs={"litellm_params": {"metadata": {"user_api_key_user_id": "user-123"}}},
+                result=response,
+                call_type="completion",
+            )
+
+        audited: Final = {call.kwargs["activity"]: call.kwargs["text"] for call in process_content.await_args_list}
+        assert audited == {"downloadText": _PURVIEW_REFUSAL}

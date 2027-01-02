@@ -72,6 +72,15 @@ async def _drain(generator) -> list:
     return [chunk async for chunk in generator]
 
 
+def _refusal_chunk(refusal: str | None, finish_reason: str | None = None) -> ModelResponseStream:
+    delta = Delta(refusal=refusal) if refusal is not None else Delta()
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)])
+
+
+def _delta_texts(chunks: list) -> list[tuple[object, object]]:
+    return [(c.choices[0].delta.content, getattr(c.choices[0].delta, "refusal", None)) for c in chunks]
+
+
 def _tool_chunk(arguments: str, finish_reason: str | None = None) -> ModelResponseStream:
     """One streamed fragment of tool call 0's arguments."""
     tool_call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "send", "arguments": arguments}}
@@ -893,6 +902,21 @@ class TestRestoration:
         assert result.choices[0].message.content == "a@b.com"
 
     @pytest.mark.asyncio
+    async def test_openai_refusal_is_restored(self):
+        placeholder, original = "[EMAIL_1]", "a@b.com"
+        guardrail, _ = _shielded({placeholder: original})
+        refusal = f"I won't write to {placeholder} for you."
+
+        response = ModelResponse(
+            choices=[Choices(index=0, message=Message(role="assistant", content=None, refusal=refusal))]
+        )
+        result = await guardrail.async_post_call_success_hook(
+            data={"messages": []}, user_api_key_dict=None, response=response
+        )
+
+        assert result.choices[0].message.refusal == refusal.replace(placeholder, original)
+
+    @pytest.mark.asyncio
     async def test_responses_api_shape_is_restored(self):
         """The Responses API reply carries output items, not choices.
 
@@ -1264,6 +1288,50 @@ class TestStreamingRehydration:
         assert not any("[EMAIL" in (text or "") for text in emitted)
 
     @pytest.mark.asyncio
+    async def test_streamed_refusal_placeholder_split_across_chunks_is_restored_whole(self):
+        placeholder, original = "[EMAIL_1]", "a@b.com"
+        guardrail, _ = _shielded({placeholder: original})
+        refusal = f"I won't write to {placeholder} for you."
+        split = refusal.index(placeholder) + 4
+
+        chunks = await _restore_stream(
+            guardrail,
+            [_refusal_chunk(refusal[:split]), _refusal_chunk(refusal[split:], finish_reason="stop")],
+        )
+
+        emitted = [refusal_text for _, refusal_text in _delta_texts(chunks)]
+        assert "".join(text or "" for text in emitted) == refusal.replace(placeholder, original)
+        assert not any(placeholder[:4] in (text or "") for text in emitted), emitted
+
+    @pytest.mark.asyncio
+    async def test_held_refusal_flushes_onto_the_refusal_field_when_the_stream_ends_unfinished(self):
+        placeholder, original = "[EMAIL_1]", "a@b.com"
+        guardrail, _ = _shielded({placeholder: original})
+        restored_part, held_part = f"Not {placeholder}, not ", "[EMA"
+
+        chunks = await _restore_stream(guardrail, [_refusal_chunk(restored_part + held_part)])
+
+        assert _delta_texts(chunks) == [
+            (None, restored_part.replace(placeholder, original)),
+            (None, held_part),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_refusal_the_shield_still_holds_at_finish_lands_in_the_finishing_chunk(self):
+        guardrail = _guardrail(event_hook="post_call")
+        mock = _mock_post(
+            guardrail,
+            {"text": "", "carry": "held"},
+            {"text": "", "carry": "held"},
+            {"text": "held-done", "carry": ""},
+        )
+
+        chunks = await _restore_stream(guardrail, [_refusal_chunk("held"), _refusal_chunk(None, finish_reason="stop")])
+
+        assert [call.kwargs["json"]["carry"] for call in mock.call_args_list] == ["", "held", "held"]
+        assert _delta_texts(chunks) == [(None, ""), (None, "held-done")]
+
+    @pytest.mark.asyncio
     async def test_carry_is_returned_to_the_next_call(self):
         guardrail = _guardrail(event_hook="post_call")
         mock = _mock_post(
@@ -1426,6 +1494,32 @@ class TestStreamingRehydration:
             for call in chunk.choices[0].delta.tool_calls
         )
         assert json.loads(arguments) == {"to": "a@example.com"}
+
+    @pytest.mark.asyncio
+    async def test_held_refusal_and_tool_arguments_both_land_in_the_finishing_chunk(self):
+        guardrail = _guardrail(event_hook="post_call")
+        _mock_post(
+            guardrail,
+            {"text": "", "carry": "refusal-held"},
+            {"text": "", "carry": "arguments-held"},
+            {"text": "refusal-done", "carry": ""},
+            {"text": "arguments-done", "carry": ""},
+        )
+        tool_call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "send", "arguments": "a"}}
+
+        chunks = await _restore_stream(
+            guardrail,
+            [
+                ModelResponseStream(
+                    choices=[StreamingChoices(index=0, delta=Delta(refusal="r", tool_calls=[tool_call]))]
+                ),
+                _chunk(None, finish_reason="stop"),
+            ],
+        )
+
+        finishing = chunks[-1].choices[0].delta
+        assert getattr(finishing, "refusal", None) == "refusal-done"
+        assert finishing.tool_calls == [{"index": 0, "function": {"arguments": "arguments-done"}}]
 
     @pytest.mark.asyncio
     async def test_held_tool_arguments_flush_when_the_stream_ends_unfinished(self):

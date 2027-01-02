@@ -6,8 +6,10 @@ Additional tests live in tests/guardrails_tests/test_lakera_v2.py.
 """
 
 import importlib, logging, os
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -74,6 +76,57 @@ async def test_lakera_post_call_success_hook_returns_model_response_when_pii_mas
     result_dict = result.model_dump()
     assert "[MASKED" in result_dict["choices"][0]["message"]["content"]
     assert "test@example.com" not in result_dict["choices"][0]["message"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_lakera_post_call_masks_pii_in_refusal_the_same_way_as_in_content():
+    lakera_guardrail: Final = LakeraAIGuardrail(api_key="test_key")
+    email: Final = "test@example.com"
+    content, refusal = f"Write to {email}", f"I won't email {email} for you"
+    llm_response: Final = ModelResponse(
+        choices=[
+            {"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": content}},
+            {
+                "finish_reason": "stop",
+                "index": 1,
+                "message": {"role": "assistant", "content": None, "refusal": refusal},
+            },
+        ]
+    )
+
+    async def guard(*args: object, json: dict, **kwargs: object) -> httpx.Response:
+        starts: Final = [message["content"].find(email) for message in json["messages"]]
+        detections: Final = [
+            {"detector_type": "pii/email", "start": start, "end": start + len(email), "message_id": index}
+            for index, start in enumerate(starts)
+            if start >= 0
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "flagged": True,
+                "payload": detections,
+                "breakdown": [{"detector_type": "pii/email", "detected": True}],
+            },
+            request=httpx.Request("POST", "https://api.lakera.ai/v2/guard"),
+        )
+
+    with patch.object(lakera_guardrail.async_handler, "post", side_effect=guard) as post:
+        result: Final = await lakera_guardrail.async_post_call_success_hook(
+            data={"messages": [{"role": "user", "content": "Hello"}], "metadata": {}},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+            response=llm_response,
+        )
+
+    inspected: Final = [message["content"] for message in post.call_args.kwargs["json"]["messages"]]
+    assert refusal in inspected
+    assert isinstance(result, ModelResponse)
+    masked_content: Final = result.choices[0].message.content
+    assert email not in masked_content and masked_content.startswith("Write to ")
+    email_mask: Final = masked_content.removeprefix("Write to ")
+    assert result.choices[1].message.refusal == refusal.replace(email, email_mask)
+    assert result.choices[1].message.content is None
+    assert getattr(result.choices[0].message, "refusal", None) is None
 
 
 SYSTEM_MSG = {"role": "system", "content": "be nice"}

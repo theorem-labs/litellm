@@ -3814,7 +3814,7 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     }
 
     logged = StandardLoggingPayloadSetup.get_final_response_obj(
-        response_obj=raw, init_response_obj=raw, kwargs={SERVED_OUTPUT_TEXTS_KEY: ("Card: <CREDIT_CARD>",)}
+        response_obj=raw, init_response_obj=raw, kwargs={SERVED_OUTPUT_TEXTS_KEY: (("Card: <CREDIT_CARD>", None),)}
     )
     untouched = StandardLoggingPayloadSetup.get_final_response_obj(response_obj=raw, init_response_obj=raw, kwargs={})
 
@@ -3838,7 +3838,7 @@ def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_
     logged = StandardLoggingPayloadSetup.get_final_response_obj(
         response_obj=raw,
         init_response_obj=raw,
-        kwargs={SERVED_OUTPUT_TEXTS_KEY: ("Card: <CREDIT_CARD>",), "litellm_params": {}},
+        kwargs={SERVED_OUTPUT_TEXTS_KEY: (("Card: <CREDIT_CARD>", None),), "litellm_params": {}},
     )
 
     assert isinstance(logged, dict)

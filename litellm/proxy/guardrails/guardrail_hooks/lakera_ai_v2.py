@@ -15,6 +15,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
     filter_messages_by_skip_flags,
@@ -763,7 +764,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         # Track choice indices so we write masked content back to the correct choice
         # when some choices have null content (e.g. tool-call-only).
         response_messages: Final[list[AllMessageValues]] = []
-        choice_indices: Final[list[int]] = []
+        choice_slots: Final[list[tuple[int, str]]] = []
         response_dict: Final = response.model_dump() if hasattr(response, "model_dump") else {}
         for i, choice in enumerate(response_dict.get("choices", [])):
             msg = choice.get("message")
@@ -773,7 +774,10 @@ class LakeraAIGuardrail(CustomGuardrail):
             content = msg.get("content")
             if role and content:
                 response_messages.append({"role": role, "content": content})
-                choice_indices.append(i)
+                choice_slots.append((i, "content"))
+            if role and (refusal := choice_refusal(choice)) is not None:
+                response_messages.append({"role": role, "content": refusal})
+                choice_slots.append((i, "refusal"))
 
         # Use a copy of original_messages so _mask_pii_in_messages does not mutate data["messages"]
         post_call_messages: Final = list(copy.deepcopy(original_messages)) + response_messages
@@ -797,9 +801,9 @@ class LakeraAIGuardrail(CustomGuardrail):
                 )
                 assistant_messages: Final = masked_messages[len(original_messages) :]
                 for idx, msg in enumerate(assistant_messages):
-                    if idx < len(choice_indices):
-                        choice_idx = choice_indices[idx]
-                        response_dict["choices"][choice_idx]["message"]["content"] = msg.get("content", "")
+                    if idx < len(choice_slots):
+                        choice_idx, field = choice_slots[idx]
+                        response_dict["choices"][choice_idx]["message"][field] = msg.get("content", "")
                 add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
                 return ModelResponse(**response_dict)
 

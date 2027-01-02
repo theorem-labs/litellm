@@ -4,6 +4,7 @@ Unit tests for Bedrock Guardrails
 
 import json
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Final
 from datetime import datetime, timezone
 import sys
@@ -31,7 +32,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentItem,
     BedrockTextContent,
 )
-from litellm.types.utils import CallTypes, ModelResponse
+from litellm.types.utils import CallTypes, Delta, ModelResponse, ModelResponseStream, StreamingChoices
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 
 
@@ -7624,3 +7625,101 @@ async def test_during_call_masking_rewrites_only_pii_block_in_content_list(
     ]
     assert messages[1]["content"] == "Hello, how can I help you today?"
     assert messages[2]["content"] == "who is the president of the united states?"
+
+
+def _masking_output_guardrail() -> BedrockGuardrail:
+    return BedrockGuardrail(
+        guardrailIdentifier="wf0hkdb5x07f",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="fake-access-key",
+        aws_secret_access_key="fake-secret-key",
+        aws_region_name="us-east-1",
+        mask_response_content=True,
+    )
+
+
+def _output_scan_texts(request: httpx.Request) -> tuple[str, ...]:
+    body: Final = json.loads(request.content)
+    assert body["source"] == "OUTPUT"
+    return tuple(item["text"]["text"] for item in body["content"])
+
+
+def _name_masking_reply(request: httpx.Request) -> httpx.Response:
+    return _anonymized_reply(tuple(text.replace("alice", "{NAME}") for text in _output_scan_texts(request)), ("NAME",))
+
+
+_OUTPUT_SCAN_REQUEST: Final = {"model": "gpt-5.5", "messages": [{"role": "user", "content": "Who is alice?"}]}
+
+
+@pytest.mark.asyncio
+async def test_masking_stream_sends_a_streamed_refusal_to_the_output_scan_and_streams_its_mask_back(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    refusal_parts: Final = ("I cannot write to ", "alice")
+    route: Final = respx_mock.post(_MASKING_GUARDRAIL_URL).mock(side_effect=_name_masking_reply)
+
+    async def refusal_stream() -> AsyncIterator[ModelResponseStream]:
+        for position, part in enumerate(refusal_parts, start=1):
+            yield ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(refusal=part),
+                        finish_reason="stop" if position == len(refusal_parts) else None,
+                    )
+                ],
+                model="gpt-5.5",
+            )
+
+    delivered: Final = [
+        chunk
+        async for chunk in _masking_output_guardrail().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(), response=refusal_stream(), request_data=dict(_OUTPUT_SCAN_REQUEST)
+        )
+    ]
+
+    refusal: Final = "".join(refusal_parts)
+    assert [_output_scan_texts(call.request) for call in route.calls] == [(refusal,)]
+    assert "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in delivered) == refusal.replace(
+        "alice", "{NAME}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_call_scans_and_masks_a_response_that_carries_only_a_refusal(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    refusal: Final = "I cannot write to alice"
+    route: Final = respx_mock.post(_MASKING_GUARDRAIL_URL).mock(side_effect=_name_masking_reply)
+    response: Final = ModelResponse(
+        choices=[litellm.Choices(index=0, message=litellm.Message(role="assistant", refusal=refusal))]
+    )
+
+    await _masking_output_guardrail().async_post_call_success_hook(
+        data=dict(_OUTPUT_SCAN_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+
+    assert [_output_scan_texts(call.request) for call in route.calls] == [(refusal,)]
+    assert response.choices[0].message.refusal == refusal.replace("alice", "{NAME}")
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_content_and_refusal_each_back_into_its_own_field(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    content: Final = "Write to alice"
+    refusal: Final = "I cannot help alice"
+    route: Final = respx_mock.post(_MASKING_GUARDRAIL_URL).mock(side_effect=_name_masking_reply)
+    response: Final = ModelResponse(
+        choices=[litellm.Choices(index=0, message=litellm.Message(role="assistant", content=content, refusal=refusal))]
+    )
+
+    await _masking_output_guardrail().async_post_call_success_hook(
+        data=dict(_OUTPUT_SCAN_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+
+    assert [_output_scan_texts(call.request) for call in route.calls] == [(content, refusal)]
+    assert (response.choices[0].message.content, response.choices[0].message.refusal) == (
+        content.replace("alice", "{NAME}"),
+        refusal.replace("alice", "{NAME}"),
+    )

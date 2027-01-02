@@ -1,6 +1,7 @@
 """Tests for the AIM guardrail's inspection-payload construction."""
 
 from copy import deepcopy
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -371,6 +372,74 @@ async def test_aim_output_anonymize_blocks_malformed_redactions(all_redacted_mes
 
     assert exc_info.value.code == "400"
     assert response["choices"][0]["message"]["content"] == "your SSN is 123-45-6789"
+
+
+def _completion_of(*messages: dict) -> ModelResponse:
+    return ModelResponse(
+        choices=[{"finish_reason": "stop", "index": i, "message": message} for i, message in enumerate(messages)]
+    )
+
+
+def _allow_response() -> Response:
+    return Response(
+        json={"required_action": {}, "analysis_result": {"policy_drill_down": {}}},
+        status_code=200,
+        request=Request(method="POST", url="http://aim"),
+    )
+
+
+def _anonymizing_post(secret: str, mask: str):
+    async def post(*args: object, json: dict, **kwargs: object) -> Response:
+        *echo, assistant = json["messages"]
+        if secret not in assistant["content"]:
+            return _allow_response()
+        redacted: Final = assistant["content"].replace(secret, mask)
+        return _anonymize_response([*echo, {"role": "assistant", "content": redacted}])
+
+    return post
+
+
+@pytest.mark.asyncio
+async def test_aim_output_anonymize_inspects_refusals_and_writes_each_redaction_back_where_it_came_from():
+    guardrail: Final = AimGuardrail(api_key="hs-aim-key", guardrail_name="aim", event_hook="post_call")
+    secret, mask = "123-45-6789", "[REDACTED]"
+    both: Final = {"role": "assistant", "content": f"your SSN is {secret}", "refusal": f"but I won't store {secret}"}
+    content_only: Final = {"role": "assistant", "content": f"it is {secret}"}
+    refusal_only: Final = {"role": "assistant", "content": None, "refusal": f"I won't repeat {secret}"}
+    response: Final = _completion_of(both, content_only, refusal_only)
+
+    with patch.object(guardrail.async_handler, "post", side_effect=_anonymizing_post(secret, mask)) as post:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data=deepcopy(_OUTPUT_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    inspected: Final = [call.kwargs["json"]["messages"][-1]["content"] for call in post.call_args_list]
+    assert refusal_only["refusal"] in inspected
+    assert any(both["content"] in text and both["refusal"] in text for text in inspected)
+    messages: Final = [choice.message for choice in result.choices]
+    assert secret not in messages[0].content
+    assert both["content"].replace(secret, mask) in messages[0].content
+    assert both["refusal"].replace(secret, mask) in messages[0].content
+    assert messages[0].refusal == ""
+    assert messages[1].content == content_only["content"].replace(secret, mask)
+    assert getattr(messages[1], "refusal", None) is None
+    assert messages[2].content is None
+    assert messages[2].refusal == refusal_only["refusal"].replace(secret, mask)
+
+
+@pytest.mark.asyncio
+async def test_aim_output_without_a_rewrite_keeps_content_and_refusal_apart():
+    guardrail: Final = AimGuardrail(api_key="hs-aim-key", guardrail_name="aim", event_hook="post_call")
+    both: Final = {"role": "assistant", "content": "Here is a summary.", "refusal": "I won't add the rest."}
+    response: Final = _completion_of(both)
+
+    with patch.object(guardrail.async_handler, "post", return_value=_allow_response()):
+        result: Final = await guardrail.async_post_call_success_hook(
+            data=deepcopy(_OUTPUT_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert result.choices[0].message.content == both["content"]
+    assert result.choices[0].message.refusal == both["refusal"]
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import io
+import itertools
 import logging
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -1008,6 +1010,20 @@ def _delta_text(item):
     return item.choices[0].delta.content or ""
 
 
+def _refusal_stream(*pieces: str) -> list[ModelResponseStream]:
+    return [
+        _stream_chunk(""),
+        *(ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(refusal=piece))]) for piece in pieces),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    ]
+
+
+def _streamed_refusal(out: list[object]) -> str:
+    return "".join(
+        getattr(item.choices[0].delta, "refusal", None) or "" for item in out if getattr(item, "choices", None)
+    )
+
+
 class TestStreamingTransform:
     """Streaming text-transformation (incremental_diff) path on the OpenAI chat
     completions streaming surface."""
@@ -1832,6 +1848,69 @@ class TestStreamingTransform:
 
         # None holdback treated as 0: full text emitted, no crash.
         assert "".join(_delta_text(i) for i in out) == "ABCDEF"
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_delivers_a_guardrailed_refusal_and_its_finish_reason(self):
+        pieces: Final = ("I'm sorry, ", "I can't help.")
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), _refusal_stream(*pieces))
+
+        assert _streamed_refusal(out) == "".join(pieces).upper(), out
+        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == ["stop"]
+        assert out[-1].choices[0].finish_reason == "stop"
+        assert [served.refusal for served in served_stream_output_texts(out) or ()] == ["".join(pieces).upper()]
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_blocked_refusal_never_reaches_the_client(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _MarkerBlockingStreamingTextGuardrail(), _refusal_stream("I'm sorry, BLOCKME")
+        )
+
+        assert out
+        assert "BLOCKME" not in _streamed_refusal(out), out
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_finishes_a_refused_choice_beside_an_answered_one(self):
+        chunks: Final = [
+            _stream_chunk("hi", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(refusal="I can't help."))]),
+            _stream_chunk("", finish_reason="stop", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(), finish_reason="stop")]),
+        ]
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        refused_choice: Final = [
+            (getattr(choice.delta, "refusal", None), choice.finish_reason) for choice in choices if choice.index == 1
+        ]
+        assert refused_choice == [("I CAN'T HELP.", None), (None, "stop")]
+        assert [choice.finish_reason for choice in choices if choice.index == 0 and choice.finish_reason] == ["stop"]
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_does_not_replay_a_refusal_chunk_that_carries_usage(self):
+        refusal: Final = "I can't help."
+        chunks: Final = [
+            _stream_chunk(""),
+            ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(refusal=refusal))],
+                usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            ),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+        ]
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+
+        assert _streamed_refusal(out) == refusal.upper(), out
+
+    @pytest.mark.asyncio
+    async def test_block_only_scans_a_refusal_only_stream(self):
+        pieces: Final = ("I'm sorry, ", "I can't help.")
+        guardrail: Final = _ScanCountingGuardrail(end_of_stream_only=True)
+
+        await _drive_stream(UnifiedLLMGuardrails(), guardrail, _refusal_stream(*pieces))
+
+        assert [scan["texts"] for scan in guardrail.scans] == [["".join(pieces)]], guardrail.scans
 
 
 def _applied_guardrails(data: dict) -> list:

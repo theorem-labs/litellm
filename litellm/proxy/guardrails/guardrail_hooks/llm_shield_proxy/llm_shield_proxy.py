@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -58,9 +59,11 @@ from .request_walk import (
     locate_request_texts,
 )
 from .stream_restorers import (
+    DELTA_TEXT_FIELDS,
     AnthropicSSERestorer,
     CarryKey,
     CarryWindows,
+    DeltaTextField,
     ResponsesStreamRestorer,
     carry_sort_key,
     continuation_delta,
@@ -91,10 +94,6 @@ def _string_tool_arguments(calls: Sequence[object]) -> Iterator[tuple[object, st
         arguments = read_field(function, "arguments") if function is not None else None
         if isinstance(arguments, str) and arguments:
             yield function, arguments
-
-
-class _ContentDelta(Protocol):
-    content: object
 
 
 class _FinishingDelta(Protocol):
@@ -381,6 +380,8 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             content = getattr(message, "content", None)
             if isinstance(content, str) and content:
                 pending.append((content, functools.partial(setattr, message, "content")))
+            if (refusal := choice_refusal(choice)) is not None:
+                pending.append((refusal, functools.partial(setattr, message, "refusal")))
             for tool_call in getattr(message, "tool_calls", None) or ():
                 function = getattr(tool_call, "function", None)
                 arguments = getattr(function, "arguments", None) if function is not None else None
@@ -516,21 +517,23 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
     async def _restore_choice(self, choice: object, carries: CarryWindows, session_id: str) -> None:
         """Restores one choice's delta, advancing that choice's own windows.
 
-        Content and each tool call are separate token streams, so each gets its own
-        window: `(choice_index, None)` for content, `(choice_index, tool_call_index)` for
-        one tool call's accumulating `arguments`. A shared window would splice the text
-        held back for one stream onto another.
+        Content, refusal and each tool call are separate token streams, so each gets its
+        own window: `(choice_index, "content")` and `(choice_index, "refusal")` for the
+        delta's text, `(choice_index, tool_call_index)` for one tool call's accumulating
+        `arguments`. A shared window would splice the text held back for one stream onto
+        another.
         """
         delta: Final = getattr(choice, "delta", None)
         index: Final = choice_index(choice)
         is_final: Final = bool(getattr(choice, "finish_reason", None))
         if isinstance(choice, TextChoices):
-            await self._restore_text_window(choice, (index, None), carries, session_id, is_final)
+            await self._restore_text_window(choice, (index, "content"), carries, session_id, is_final)
             return
         if delta is None:
             return
 
-        await self._restore_content_window(delta, (index, None), carries, session_id, is_final)
+        for field in DELTA_TEXT_FIELDS:
+            await self._restore_delta_text_window(delta, (index, field), carries, session_id, is_final)
 
         for tool_call in getattr(delta, "tool_calls", None) or ():
             await self._restore_tool_call_window(tool_call, index, carries, session_id)
@@ -557,29 +560,30 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         if emitted or text:
             write_field(choice, "text", emitted)
 
-    async def _restore_content_window(
+    async def _restore_delta_text_window(
         self,
-        delta: _ContentDelta,
-        key: CarryKey,
+        delta: object,
+        key: tuple[int, DeltaTextField],
         carries: CarryWindows,
         session_id: str,
         is_final: bool,
     ) -> None:
-        """Restores one delta's content through its own window."""
+        """Restores one delta text field, content or refusal, through its own window."""
+        field: Final = key[1]
         carry: Final = carries.get(key, "")
-        text: Final = getattr(delta, "content", None)
+        text: Final = read_field(delta, field)
 
         if not isinstance(text, str) or not text:
             if is_final and carry:
                 flushed, remaining = await self._stream_step("", carry, True, session_id)
                 carries[key] = remaining  # rebind-ok: this stream's window advances.
                 if flushed:
-                    delta.content = flushed
+                    write_field(delta, field, flushed)
             return
 
         emitted, remaining = await self._stream_step(text, carry, is_final, session_id)
         carries[key] = remaining  # rebind-ok: this stream's window advances.
-        delta.content = emitted
+        write_field(delta, field, emitted)
 
     async def _restore_tool_call_window(
         self,
@@ -620,25 +624,26 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
 
         A client parses a tool call's `arguments` when the chunk carrying the
         finish_reason arrives, so a flush delivered afterwards is too late -- the client
-        has already tried to parse truncated JSON. Content lands back on `content`; held
-        tool-call text is appended as an index-only continuation entry, which is the shape
-        clients concatenate by index, so no id or name is needed. Appending is correct
-        even when this chunk already carried a fragment for that tool call.
+        has already tried to parse truncated JSON. Content and refusal land back on their
+        own fields; held tool-call text is appended as an index-only continuation entry,
+        which is the shape clients concatenate by index, so no id or name is needed.
+        Appending is correct even when this chunk already carried a fragment for that
+        tool call.
         """
         continuations: Final[list[dict[str, object]]] = []  # mutable-ok: built into this chunk's delta.
         for key in sorted((held for held in carries if held[0] == choice_index), key=carry_sort_key):
             carry = carries[key]
             if not carry:
                 continue
-            _, tool_index = key
+            _, stream = key
             text, remaining = await self._stream_step("", carry, True, session_id)
             carries[key] = remaining  # rebind-ok: this stream's window advances.
             if not text:
                 continue
-            if tool_index is None:
-                delta.content = text
+            if isinstance(stream, str):
+                write_field(delta, stream, text)
             else:
-                continuations.extend(continuation_delta(tool_index, text))
+                continuations.extend(continuation_delta(stream, text))
         if continuations:
             existing: Final = tuple(getattr(delta, "tool_calls", None) or ())
             delta.tool_calls = [*existing, *continuations]
@@ -661,7 +666,7 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             carry = carries[key]
             if not carry:
                 continue
-            choice_index, tool_index = key
+            choice_index, stream = key
             text, remaining = await self._stream_step("", carry, True, session_id)
             carries[key] = remaining  # rebind-ok: this stream's window advances.
             if not text:
@@ -673,11 +678,12 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             delta = read_field(choice, "delta")
             if isinstance(choice, TextChoices):
                 choice.text = text
-            elif tool_index is None:
-                write_field(delta, "content", text)
+            elif isinstance(stream, str):
+                write_field(delta, "content", None)
+                write_field(delta, stream, text)
             else:
                 write_field(delta, "content", None)
-                write_field(delta, "tool_calls", continuation_delta(tool_index, text))
+                write_field(delta, "tool_calls", continuation_delta(stream, text))
             yield chunk
 
     @staticmethod

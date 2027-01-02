@@ -1,3 +1,5 @@
+from typing import Final
+
 from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
     Any,
     AsyncMock,
@@ -2010,6 +2012,135 @@ class TestCiscoAIDefenseReasoningOutputBypass:
         assert getattr(message, "thinking_blocks", None) is None
         assert "123-45-6789" not in repr(result)
         assert "4111-1111-1111-1111" not in repr(result)
+
+
+def _response_of(*messages: Message) -> ModelResponse:
+    return ModelResponse(
+        choices=[Choices(index=i, finish_reason="stop", message=message) for i, message in enumerate(messages)]
+    )
+
+
+def _refusal_stream(parts: list[str]) -> list[ModelResponseStream]:
+    return [
+        ModelResponseStream(
+            id="resp_1",
+            choices=[
+                StreamingChoices(
+                    delta=Delta(refusal=part, role="assistant" if i == 0 else None),
+                    finish_reason="stop" if i == len(parts) - 1 else None,
+                    index=0,
+                )
+            ],
+            created=1234567890,
+            model="gpt-4",
+            object="chat.completion.chunk",
+        )
+        for i, part in enumerate(parts)
+    ]
+
+
+def _inspected_text(post_mock: AsyncMock) -> str:
+    return " ".join(m.get("content", "") for m in post_mock.call_args.kwargs["json"]["messages"])
+
+
+class TestCiscoAIDefenseRefusalOutput:
+
+    @pytest.mark.asyncio
+    async def test_post_call_scans_refusal_and_writes_redacted_text_back_to_refusal(self):
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="block")
+        refusal: Final = "I will not email alice@example.com"
+        sanitized: Final = "I will not email [REDACTED]"
+        response: Final = _response_of(Message(role="assistant", content=None, refusal=refusal))
+        post_mock: Final = AsyncMock(return_value=_redact_response(sanitized_text=sanitized))
+
+        with _patch_inspection_post(g, post_mock):
+            result: Final = await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "email her"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        assert post_mock.call_args is not None, "Cisco was never asked to inspect the refusal"
+        assert refusal in _inspected_text(post_mock)
+        assert result.choices[0].message.refusal == sanitized
+        assert result.choices[0].message.content is None
+
+    @pytest.mark.asyncio
+    async def test_post_call_redacted_text_lands_once_in_content_when_choice_has_content_and_refusal(self):
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        content: Final = "Her address is alice@example.com"
+        refusal: Final = "but I will not email alice@example.com"
+        sanitized: Final = "Her address is [REDACTED]"
+        response: Final = _response_of(
+            Message(role="assistant", content=content, refusal=refusal),
+            Message(role="assistant", content="bob@example.com"),
+        )
+        post_mock: Final = AsyncMock(return_value=_redact_response(sanitized_text=sanitized))
+
+        with _patch_inspection_post(g, post_mock):
+            result: Final = await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "email her"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        inspected: Final = _inspected_text(post_mock)
+        assert content in inspected and refusal in inspected
+        assert result.choices[0].message.content == sanitized
+        assert result.choices[0].message.refusal == ""
+        assert getattr(result.choices[1].message, "refusal", None) is None
+
+    @pytest.mark.asyncio
+    async def test_post_call_sanitized_messages_rewrite_the_refusal_of_every_choice(self):
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="block")
+        sanitized_message: Final = "I will not email [REDACTED]"
+        sanitized: Final = "[REDACTED] refusal"
+        response: Final = _response_of(
+            Message(role="assistant", content=None, refusal="I will not email alice@example.com"),
+            Message(role="assistant", content=None, refusal="I will not call 555-0100"),
+        )
+        post_mock: Final = AsyncMock(
+            return_value=_redact_response(
+                sanitized_text=sanitized,
+                sanitized_messages=[{"role": "assistant", "content": sanitized_message}],
+            )
+        )
+
+        with _patch_inspection_post(g, post_mock):
+            result: Final = await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "contact them"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        assert [choice.message.refusal for choice in result.choices] == [sanitized_message, sanitized]
+        assert [choice.message.content for choice in result.choices] == [None, None]
+
+    @pytest.mark.asyncio
+    async def test_streaming_refusal_is_scanned_and_redacted_refusal_is_streamed(self):
+        g: Final = _make_guardrail(event_hook=["pre_call", "post_call"], on_flagged_action="block")
+        parts: Final = ["I will not email ", "alice@example.com"]
+        sanitized: Final = "I will not email [REDACTED]"
+
+        received, post_mock = await _streaming_setup(
+            g, _refusal_stream(parts), cisco_response=_redact_response(sanitized_text=sanitized)
+        )
+
+        assert post_mock.call_args is not None, "Cisco was never asked to inspect the streamed refusal"
+        assert "".join(parts) in _inspected_text(post_mock)
+        assert "".join(c.choices[0].delta.refusal or "" for c in received) == sanitized
+        assert parts[1] not in repr(received)
+
+    @pytest.mark.asyncio
+    async def test_streaming_safe_refusal_is_scanned_and_original_chunks_are_delivered(self):
+        g: Final = _make_guardrail(event_hook=["pre_call", "post_call"])
+        chunks: Final = _refusal_stream(["I can't ", "help with that."])
+
+        received, post_mock = await _streaming_setup(g, chunks, cisco_response=_safe_response())
+
+        assert post_mock.call_args is not None, "Cisco was never asked to inspect the streamed refusal"
+        assert "I can't help with that." in _inspected_text(post_mock)
+        assert received == chunks
 
 
 class TestCiscoAIDefenseStreamingBypass:
