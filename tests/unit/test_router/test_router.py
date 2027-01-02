@@ -21,7 +21,7 @@ import pytest
 import respx
 from fastapi import HTTPException
 from opentelemetry import trace
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import APIConnectionError, Router
@@ -13221,8 +13221,8 @@ _BREADCRUMB_CREDENTIAL_CANARY = "Bearer sk-ant-oat01-RETRY-BREADCRUMB-CANARY-doN
 async def test_retry_records_are_flat_and_name_the_failed_group_on_fallback_hops():
     """Each failed attempt leaves a flat record in previous_models, which reaches spend logs and
     logging callbacks. Nothing downstream reads the failed attempt's kwargs or metadata, and copying
-    them is what carried client credentials and multiplied the payload on every retry. A fallback hop
-    calls log_retry too, so the record has to name the group that failed, not the one taken next."""
+    them is what carried client credentials and multiplied the payload on every retry. Each attempt
+    is recorded where it fails, so a record names the group that failed, not the one taken next."""
     router = _cyclic_fallback_router(num_retries=1)
     capture = _LogCapture(logging.ERROR)
     recorder = _FallbackAttemptRecorder()
@@ -13434,6 +13434,28 @@ async def test_num_retries_per_request_counts_retries_across_fallback_hops(
         if record["model_group"] == "healthy-group" and "Max retries per request hit!" in record["exception_string"]
     ]
     assert hop_refusals == [0, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("num_retries", "fallbacks"), [(1, []), (0, [{"primary": ["backup"]}])], ids=["retry", "fallback-hop"]
+)
+async def test_a_retry_or_a_fallback_hop_that_answers_counts_once_toward_num_retries_per_request(
+    num_retries: int, fallbacks: list[dict[str, list[str]]]
+) -> None:
+    failure: Final = litellm.InternalServerError(
+        message="the first attempt failed", llm_provider="openai", model="primary-model"
+    )
+    provider: Final = AsyncMock(side_effect=[failure, litellm.ModelResponse()])
+
+    with patch("litellm.acompletion", new=provider):
+        await _primary_and_backup_router(fallbacks=fallbacks).acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion's overloads take untyped kwargs
+            model="primary", messages=[{"role": "user", "content": "hi"}], num_retries=num_retries
+        )
+    call: Final = provider.await_args
+    assert call is not None
+
+    assert call.kwargs["metadata"]["request_retry_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -16099,6 +16121,102 @@ async def test_anthropic_messages_retries_stop_at_num_retries_and_raise_the_last
         [chunk async for chunk in stream]
 
     assert [(attempted, budget) for _, attempted, budget in provider.calls] == [(0, 2), (1, 2), (2, 2)]
+
+
+def _anthropic_messages_timed_out_in(transport: type[httpx.TimeoutException]) -> litellm.Timeout:
+    timed_out: Final = litellm.Timeout(message="the attempt timed out", model="glm", llm_provider="anthropic")
+    timed_out.__cause__ = transport("the attempt timed out")
+    return timed_out
+
+
+def _anthropic_messages_answered_408() -> litellm.Timeout:
+    return litellm.Timeout(
+        message="the provider answered 408", model="glm", llm_provider="anthropic", exception_status_code=408
+    )
+
+
+_RETRY_RECORDS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _anthropic_messages_read_timeout_records(provider: AsyncMock) -> set[tuple[object, object]]:
+    call: Final = provider.await_args
+    assert call is not None
+    records: Final = _RETRY_RECORDS.validate_python(call.kwargs["litellm_metadata"]["previous_models"])
+    return {(record["attempted_retries"], record["read_timeout"]) for record in records}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transport", "read_timeout"), [(httpx.ReadTimeout, True), (httpx.ConnectTimeout, False)])
+async def test_anthropic_messages_retry_answered_408_is_not_recorded_as_the_dropped_streams_read_timeout(
+    transport: type[httpx.TimeoutException], read_timeout: bool
+) -> None:
+    dropped: Final = _AnthropicMessagesRaisingByteStream(
+        [_anthropic_messages_message_start_chunk()], _anthropic_messages_timed_out_in(transport)
+    )
+    provider: Final = AsyncMock(
+        side_effect=[dropped, _anthropic_messages_answered_408(), _anthropic_messages_retried_stream()]
+    )
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=2), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    body: Final = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert _anthropic_messages_read_timeout_records(provider) == {(0, read_timeout), (1, False)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_transport", "last_retry_read_timeout"), [(httpx.ReadTimeout, False), (httpx.ConnectTimeout, True)]
+)
+async def test_anthropic_messages_last_retry_is_recorded_by_its_own_error_when_the_budget_runs_out(
+    stream_transport: type[httpx.TimeoutException], last_retry_read_timeout: bool
+) -> None:
+    dropped: Final = _AnthropicMessagesRaisingByteStream(
+        [_anthropic_messages_message_start_chunk()], _anthropic_messages_timed_out_in(stream_transport)
+    )
+    last_retry: Final = (
+        _anthropic_messages_timed_out_in(httpx.ReadTimeout)
+        if last_retry_read_timeout
+        else _anthropic_messages_answered_408()
+    )
+    provider: Final = AsyncMock(side_effect=[dropped, last_retry])
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=1), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    with pytest.raises(litellm.Timeout):
+        [chunk async for chunk in stream]
+
+    assert _anthropic_messages_read_timeout_records(provider) == {
+        (0, stream_transport is httpx.ReadTimeout),
+        (1, last_retry_read_timeout),
+    }
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_retries_are_counted_for_num_retries_per_request() -> None:
+    provider: Final = AsyncMock(
+        side_effect=[
+            _anthropic_messages_dropped_before_content(),
+            _anthropic_messages_answered_408(),
+            _anthropic_messages_retried_stream(),
+        ]
+    )
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=2), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    body: Final = [chunk async for chunk in stream]
+    call: Final = provider.await_args
+    assert call is not None
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert call.kwargs["litellm_metadata"]["request_retry_count"] == 2
 
 
 @pytest.mark.asyncio

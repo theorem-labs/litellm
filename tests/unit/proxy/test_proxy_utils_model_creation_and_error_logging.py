@@ -3045,10 +3045,8 @@ def test_failure_row_lifts_the_charge_that_belongs_to_its_recovered_usage():
 
 
 def test_a_timed_out_attempt_from_the_group_a_fallback_left_is_still_billed():
-    """After a fallback hop the router restarts ``attempted_retries`` at 0 for the new model group and
-    re-logs the attempt that exhausted the previous group, so the final attempt (dep-b, retry 1) must be
-    told from the previous group's attempt with the same count (dep-a, retry 1), and the re-logged
-    record must bill once."""
+    """After a fallback hop the router restarts ``attempted_retries`` at 0 for the new model group, so the final
+    attempt (dep-b, retry 1) must be told from the previous group's attempt with the same count (dep-a, retry 1)."""
     from litellm.proxy.utils import _billed_earlier_attempts
 
     usage = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
@@ -3065,12 +3063,6 @@ def test_a_timed_out_attempt_from_the_group_a_fallback_left_is_still_billed():
                         "exception_type": "Timeout",
                         "read_timeout": True,
                         "attempted_retries": 0,
-                    },
-                    {
-                        "deployment_id": "dep-lit145-a",
-                        "exception_type": "Timeout",
-                        "read_timeout": True,
-                        "attempted_retries": 1,
                     },
                     {
                         "deployment_id": "dep-lit145-a",
