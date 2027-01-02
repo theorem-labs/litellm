@@ -13400,8 +13400,13 @@ def _failing_group_with_healthy_fallback_router(num_retries: int) -> litellm.Rou
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cap, planted_count, hop_refused",
-    [(2, None, True), (4, None, False), (2, -100, True)],
-    ids=["cap-spent-before-the-hop", "cap-not-reached-by-the-hop", "planted-negative-count-does-not-lift-the-cap"],
+    [(2, None, True), (3, None, False), (4, None, False), (2, -100, True)],
+    ids=[
+        "cap-spent-before-the-hop",
+        "cap-reached-only-after-the-hop",
+        "cap-not-reached-by-the-hop",
+        "planted-negative-count-does-not-lift-the-cap",
+    ],
 )
 async def test_num_retries_per_request_counts_retries_across_fallback_hops(
     monkeypatch: pytest.MonkeyPatch, cap: int, planted_count: int | None, hop_refused: bool
@@ -13456,6 +13461,29 @@ async def test_a_retry_or_a_fallback_hop_that_answers_counts_once_toward_num_ret
     assert call is not None
 
     assert call.kwargs["metadata"]["request_retry_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_retries", [0, 1, 2], ids=["no-retries", "one-retry", "two-retries"])
+async def test_a_fallback_hop_after_spent_retries_counts_each_failed_attempt_once(num_retries: int) -> None:
+    """
+    request_retry_count counts each failed attempt once, the one that spent the group's retries included, so the
+    fallback's call carries as many counted attempts as the router recorded
+    """
+    failure: Final = litellm.InternalServerError(
+        message="the attempt failed", llm_provider="openai", model="primary-model"
+    )
+    provider: Final = AsyncMock(side_effect=[*(failure for _ in range(num_retries + 1)), litellm.ModelResponse()])
+
+    with patch("litellm.acompletion", new=provider):
+        await _primary_and_backup_router(fallbacks=[{"primary": ["backup"]}]).acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion's overloads take untyped kwargs
+            model="primary", messages=[{"role": "user", "content": "hi"}], num_retries=num_retries
+        )
+    call: Final = provider.await_args
+    assert call is not None
+
+    metadata: Final = call.kwargs["metadata"]
+    assert (metadata["request_retry_count"], len(metadata["previous_models"])) == (num_retries + 1, num_retries + 1)
 
 
 @pytest.mark.asyncio
@@ -21389,6 +21417,7 @@ class TestAutoRouterTraceProvenance:
                 model="public-router", request_kwargs=request, messages=[{"role": "user", "content": "hello"}]
             )
             router.log_retry({**request, "model": "answer"}, ValueError("retry"))
+            router.trace_retry({**request, "model": "answer"}, ValueError("retry"))
         decision: Final = request["metadata"]["routing_decision"]
         assert decision["router_model_name"] == router.model_list[0]["model_name"]
         assert decision["router_config_id"] == router.model_list[0]["model_info"]["id"]
@@ -21419,6 +21448,7 @@ class TestAutoRouterTraceProvenance:
             assert decision["router_config_fingerprint"] == router.complexity_routers["traced-router"][1].definition_fingerprint
             assert "routing_decision" not in request["metadata"]
             router.log_retry({**request, "model": "answer"}, ValueError("private-error-text"))
+            router.trace_retry({**request, "model": "answer"}, ValueError("private-error-text"))
             await pick(model="answer", request_kwargs=request, messages=[{"role": "user", "content": "hello"}])
         assert "routing_decision" not in request["litellm_metadata"]
         spans: Final = {span.name: span for span in exporter.get_finished_spans()}
@@ -21429,6 +21459,35 @@ class TestAutoRouterTraceProvenance:
         assert retry.attributes["error.type"] == "ValueError"
         assert retry.attributes["litellm.retry.count"] == 1
         assert "private-error-text" not in str(retry.attributes)
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_after_spent_retries_marks_each_retry_and_hop_once(
+        self, _tracing: "tuple[OpenTelemetryV2, InMemorySpanExporter]"
+    ) -> None:
+        logger, exporter = _tracing
+        failure: Final = litellm.InternalServerError(
+            message="the attempt failed", llm_provider="openai", model="primary-model"
+        )
+
+        async def provider(**kwargs: object) -> litellm.ModelResponse:
+            if kwargs["model"] == "primary":
+                raise failure
+            return litellm.ModelResponse()
+
+        with logger.tracer.start_as_current_span("request"):
+            await _primary_and_backup_router(fallbacks=[{"primary": ["backup"]}]).async_function_with_fallbacks(
+                original_function=provider,
+                model="primary",
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=1,
+                metadata={"model_group": "primary", "routing_decision": {"router_model_name": "traced-router"}},
+            )
+        spans: Final = {span.name: span for span in exporter.get_finished_spans()}
+        marks: Final = [event.attributes for event in spans["request"].events if event.name == "litellm.routing.retry"]
+        assert [(mark["litellm.deployment.model_group"], mark["litellm.retry.count"]) for mark in marks] == [
+            ("primary", 1),
+            ("primary", 2),
+        ]
 
 
 @pytest.fixture()

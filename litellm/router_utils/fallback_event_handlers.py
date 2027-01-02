@@ -2068,7 +2068,7 @@ async def run_async_fallback(
             attempted.record(attempt_key)
         try:
             # LOGGING
-            litellm_router.count_retry(kwargs, original_exception)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
+            litellm_router.trace_retry(kwargs, original_exception)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
             verbose_router_logger.info("Falling back to model_group = %s", mask_sensitive_structure(mg))
             kwargs.pop("_target_order", None)
             if isinstance(mg, str):

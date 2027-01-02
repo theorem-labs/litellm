@@ -991,6 +991,11 @@ def _breadcrumb_fields(record: object) -> Mapping[str, object] | None:
     return cast("Mapping[str, object]", record) if isinstance(record, dict) else None  # cast-ok: router dict
 
 
+def _counted_failed_attempts(request_metadata: Mapping[str, object]) -> int:
+    counted: Final = request_metadata.get("request_retry_count")
+    return counted if type(counted) is int and 0 <= counted else 0
+
+
 def _provider_billed_breadcrumb(record: object) -> bool:
     fields: Final = _breadcrumb_fields(record)
     return fields is not None and fields.get("read_timeout") is True
@@ -6166,7 +6171,7 @@ class Router:
                 trigger, healthy_deployments, all_deployments, initial_kwargs
             ):
                 return _AnthropicStreamRetriesExhausted(last_error)
-            self.count_retry(retry_kwargs, trigger)
+            self.trace_retry(retry_kwargs, trigger)
             await asyncio.sleep(
                 self._time_to_sleep_before_retry(
                     e=trigger,
@@ -8368,7 +8373,6 @@ class Router:
 
             ## LOGGING
             if num_retries > 0:
-                self.count_retry(kwargs, original_exception)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                 first_skipped_ids: Final = self._deployment_ids_to_skip_on_retry(
                     exception=original_exception,
                     already_skipped=kwargs.get("_retry_skipped_deployment_ids"),
@@ -8391,6 +8395,7 @@ class Router:
             await asyncio.sleep(retry_after)
 
             for current_attempt in range(num_retries):
+                self.trace_retry(kwargs, original_exception)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                 try:
                     # Update retry tracking metadata before each retry attempt
                     _metadata["attempted_retries"] = current_attempt + 1
@@ -8989,12 +8994,8 @@ class Router:
         return get_metadata_variable_name_from_kwargs(kwargs)
 
     def log_retry(self, kwargs: dict, e: Exception, handled_before: BaseException | None = None) -> dict:
-        """
-        Record the attempt that just failed and count the retry after it toward the request-wide
-        num_retries_per_request cap
-        """
+        """Record the attempt that just failed, which counts it toward the request-wide num_retries_per_request cap"""
         self._record_failed_attempt(kwargs, e, handled_before)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
-        self.count_retry(kwargs, e)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
         return kwargs
 
     def _record_failed_attempt(
@@ -9006,11 +9007,12 @@ class Router:
         usage_carried: bool = False,
     ) -> None:
         """
-        Record which model group, deployment and attempt just failed and why, once, when it fails. Whether the
-        attempt timed out reading the answer is judged from its own error, down to ``handled_before``: the error the
-        router was handling when the attempt started, under which an earlier attempt's error follows. An attempt whose
-        usage was carried to its own spend row is not billed from its record. A request with no metadata bucket has
-        nowhere to keep the record
+        Record which model group, deployment and attempt just failed and why, once, when it fails, and count it toward
+        the request-wide num_retries_per_request cap in request_retry_count, which keeps counting after the records are
+        trimmed. Whether the attempt timed out reading the answer is judged from its own error, down to
+        ``handled_before``: the error the router was handling when the attempt started, under which an earlier attempt's
+        error follows. An attempt whose usage was carried to its own spend row is not billed from its record. A request
+        with no metadata bucket has nowhere to keep the record
         """
         from litellm.litellm_core_utils.get_litellm_params import get_base_model_from_litellm_call_metadata
         from litellm.types.router import RetryAttemptRecord
@@ -9045,6 +9047,7 @@ class Router:
             "read_timeout": not usage_carried and timed_out_reading_from_provider(e, handled_before),
         }
         bucket["previous_models"] = (*kept_breadcrumbs, attempt_record)
+        bucket["request_retry_count"] = _counted_failed_attempts(request_metadata) + 1
 
     def _record_stream_failure(
         self, request: Mapping[str, object], e: "MidStreamFallbackError", stream: object
@@ -9057,31 +9060,29 @@ class Router:
         usage_carried: Final = stream_logging is not None and stream_logging.recorded_usage_of_running_attempt()
         self._record_failed_attempt(request, _mid_stream_retry_trigger(e), None, usage_carried=usage_carried)
 
-    def count_retry(self, request: Mapping[str, object], e: Exception) -> None:
-        """Count a retry or fallback hop after a failed attempt toward the request-wide num_retries_per_request cap"""
-        bucket: Final = request.get(get_metadata_variable_name_from_kwargs(request))
-        request_metadata: Final = _breadcrumb_fields(bucket)
-        if request_metadata is None or not isinstance(bucket, dict):
+    def trace_retry(self, request: Mapping[str, object], e: Exception) -> None:
+        """Mark a retry or fallback hop that starts after ``e`` on the request's span, with the failed attempts counted
+        so far"""
+        request_metadata: Final = _breadcrumb_fields(request.get(get_metadata_variable_name_from_kwargs(request)))
+        if request_metadata is None:
+            return
+        decision: Final = request_metadata.get("routing_decision")
+        router_name: Final = decision.get("router_model_name") if isinstance(decision, Mapping) else None
+        if not isinstance(router_name, str):
             return
         model_group: Final = request.get("model")
         model_info: Final = request_metadata.get("model_info")
         deployment_id: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
-        earlier: Final = request_metadata.get("request_retry_count")
-        request_retry_count: Final = (earlier if type(earlier) is int and 0 <= earlier else 0) + 1
-        decision: Final = request_metadata.get("routing_decision")
-        router_name: Final = decision.get("router_model_name") if isinstance(decision, Mapping) else None
-        if isinstance(router_name, str):
-            phase_event(
-                "litellm.routing.retry",
-                {
-                    "litellm.routing.router_model_name": router_name,
-                    "litellm.retry.count": request_retry_count,
-                    "error.type": type(e).__name__,
-                    **({"litellm.deployment.model_group": model_group} if isinstance(model_group, str) else {}),
-                    **({"litellm.deployment.id": deployment_id} if isinstance(deployment_id, str) else {}),
-                },
-            )
-        bucket["request_retry_count"] = request_retry_count
+        phase_event(
+            "litellm.routing.retry",
+            {
+                "litellm.routing.router_model_name": router_name,
+                "litellm.retry.count": _counted_failed_attempts(request_metadata),
+                "error.type": type(e).__name__,
+                **({"litellm.deployment.model_group": model_group} if isinstance(model_group, str) else {}),
+                **({"litellm.deployment.id": deployment_id} if isinstance(deployment_id, str) else {}),
+            },
+        )
 
     def _deployment_params_base_model(self, deployment_id: str | None) -> str | None:
         """The ``base_model`` a deployment declares under ``litellm_params`` (the Azure named-deployment
