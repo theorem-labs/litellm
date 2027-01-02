@@ -409,6 +409,7 @@ class BaseAnthropicMessagesStreamingIterator:
         self.start_time = datetime.now()
         self.completion_start_time: datetime | None = None
         self._stream_end_after_error_frame: tuple[bytes, ...] | None = None
+        self._stream_end_sent_after_chunks: bytes = b""
 
     async def _handle_streaming_logging(self, collected_chunks: list[bytes], *, stream_teardown: bool = False):
         """Handle the logging after all chunks have been collected."""
@@ -547,7 +548,9 @@ class BaseAnthropicMessagesStreamingIterator:
         A router that forwards the frame marks the request's failure on the logging object only when it
         reads the frame, which can be long after the pump drained the provider stream. So the pump leaves
         the choice to the side that ends the stream: a forwarded failure is logged once, with the stream's
-        partial usage, and a frame nobody forwarded keeps the success billing it had before.
+        partial usage, and a frame nobody forwarded keeps the success billing it had before. The last whole
+        frame the client received decides the forwarded failure, the incomplete-stream error frame the pump
+        sent after the provider's chunks included.
         """
         from litellm.proxy.pass_through_endpoints.streaming_handler import (
             PassThroughStreamContext,
@@ -558,7 +561,9 @@ class BaseAnthropicMessagesStreamingIterator:
         if chunks is None:
             return
         self._stream_end_after_error_frame = None
-        forwarded_failure: Final = self.litellm_logging_obj.take_forwarded_stream_failure()
+        forwarded_failure: Final = PassThroughStreamingHandler.anthropic_stream_ending_failure(
+            self.litellm_logging_obj.take_forwarded_stream_failure(), (*chunks, self._stream_end_sent_after_chunks)
+        )
         if forwarded_failure is None:
             await self._bill_collected_chunks(list(chunks), stream_teardown=stream_teardown)
             return
@@ -721,6 +726,7 @@ class BaseAnthropicMessagesStreamingIterator:
             return
         if saw_error_frame or not saw_terminal_event:
             self._stream_end_after_error_frame = tuple(collected_chunks)
+            self._stream_end_sent_after_chunks = b"" if saw_terminal_event else _incomplete_stream_error_sse_event()
         else:
             await self._bill_collected_chunks(collected_chunks, stream_teardown=False)
         if not await self._enqueue_for_client(queue, client_detached, None):

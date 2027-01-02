@@ -2,6 +2,7 @@ import json
 import logging
 from collections.abc import Iterator
 from datetime import datetime
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
@@ -281,7 +283,10 @@ async def test_a_stream_its_reader_ended_with_a_forwarded_failure_logs_that_fail
     logging_obj.completion_start_time = None
     logging_obj._on_deferred_stream_complete = None
     logging_obj.get_router_model_id.return_value = None
-    forwarded = RuntimeError("the reader forwarded the provider's error frame")
+    forwarded: Final = anthropic_error_frame_exception("overloaded_error", "the provider ended the stream", 503, model)
+    error_frame: Final = json.dumps(
+        {"type": "error", "error": {"type": "overloaded_error", "message": "the provider ended the stream"}}
+    )
     logging_obj.take_forwarded_stream_failure.return_value = forwarded
     logging_obj.log_forwarded_stream_failure = AsyncMock()
     success_logging = AsyncMock()
@@ -292,7 +297,15 @@ async def test_a_stream_its_reader_ended_with_a_forwarded_failure_logs_that_fail
 
     monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue", hold)
     stream = PassThroughStreamingHandler.chunk_processor(
-        response=httpx.Response(200, content=b"".join(_interrupted_anthropic_stream(model, "partial reply"))),
+        response=httpx.Response(
+            200,
+            content=b"".join(
+                (
+                    *_interrupted_anthropic_stream(model, "partial reply"),
+                    f"event: error\ndata: {error_frame}\n\n".encode(),
+                )
+            ),
+        ),
         request_body={"model": model, "stream": True},
         litellm_logging_obj=logging_obj,
         endpoint_type=EndpointType.ANTHROPIC,

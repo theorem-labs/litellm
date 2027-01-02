@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
+from litellm.llms.anthropic.common_utils import anthropic_error_frame_of
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     get_key_object,
@@ -58,6 +59,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     get_request_model_access_groups,
     sanitize_error_information_for_spend_logs,
     should_store_prompts_and_responses_in_spend_logs,
+    spend_log_frame_error_information,
 )
 from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend, carried_billed_attempts, earlier_read_timeouts
 from litellm.types.utils import (
@@ -159,7 +161,11 @@ def _spend_log_error_information(
     failure: Exception | None, traceback_str: str | None = None
 ) -> StandardLoggingPayloadErrorInformation | None:
     """The error information a spend row stores for ``failure``: sanitized, and without the traceback key
-    when the operator suppresses spend-log tracebacks (the UI renders the metadata verbatim)."""
+    when the operator suppresses spend-log tracebacks (the UI renders the metadata verbatim). A failure an Anthropic
+    `event: error` frame raised is stored as that frame, under its own HTTP status and error type."""
+    error_frame: Final = anthropic_error_frame_of(failure)
+    if error_frame is not None:
+        return spend_log_frame_error_information(error_frame)
     error_information: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=failure, traceback_str=traceback_str
     )

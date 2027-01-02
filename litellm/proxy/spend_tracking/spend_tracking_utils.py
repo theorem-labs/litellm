@@ -47,7 +47,7 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.llms.anthropic.common_utils import resolve_used_client_oauth_token
+from litellm.llms.anthropic.common_utils import AnthropicError, resolve_used_client_oauth_token
 from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsMetadataFields,
@@ -55,7 +55,7 @@ from litellm.proxy._types import (
     SpendLogsRouterMetadata,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.proxy.spend_tracking.spend_log_error_logger import should_suppress_spend_log_tracebacks, spend_log_error
 from litellm.proxy.utils import PrismaClient, hash_token
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params
 from litellm.types.utils import (
@@ -1584,6 +1584,27 @@ def sanitize_error_information_for_spend_logs(
 
 
 _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_for_spend_logs
+
+
+def spend_log_frame_error_information(
+    error_frame: tuple[str, str, int],
+) -> StandardLoggingPayloadErrorInformation | None:
+    """The error information a spend row stores for an Anthropic `event: error` frame ``(error_type, message,
+    status_code)``: its ``error_code`` is the frame's HTTP status and its ``error_class`` is the frame's own error type.
+    The frame's message is a provider string, so it goes, as the provider sent it, through the same spend-log sanitizing
+    and traceback suppression the proxy's own failure writer applies before storing one."""
+    error_type, message, status_code = error_frame
+    frame_error: Final = AnthropicError(status_code=status_code, message=message)
+    raw_information: Final = {
+        **StandardLoggingPayloadSetup.get_error_information(original_exception=frame_error),
+        "error_class": error_type,
+    }
+    if should_suppress_spend_log_tracebacks():
+        raw_information.pop("traceback", None)
+    return sanitize_error_information_for_spend_logs(
+        raw_information,  # pyright: ignore[reportArgumentType]  # the error information dict with the frame's own error class
+        original_exception=frame_error,
+    )
 
 
 def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = None, max_depth: int = 20) -> object:

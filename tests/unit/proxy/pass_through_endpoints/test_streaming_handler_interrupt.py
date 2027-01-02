@@ -21,9 +21,10 @@ from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj, failed_attempts_spend
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception, anthropic_error_frame_of
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+from litellm.proxy.hooks.proxy_track_cost_callback import _failed_attempt_row, _ProxyDBLogger
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     mark_sse_poller_spawned,
     sse_poller_spawned,
@@ -2249,6 +2250,69 @@ def test_the_mark_lands_in_the_litellm_metadata_bucket_the_spend_log_reads_first
     assert "status" not in params["metadata"]
 
 
+def test_a_stream_that_ends_on_another_error_frame_logs_the_failure_of_its_last_frame() -> None:
+    forwarded: Final = anthropic_error_frame_exception("overloaded_error", "the router read this", 503, "claude-test")
+
+    ending: Final = PassThroughStreamingHandler.anthropic_stream_ending_failure(
+        forwarded, (_MESSAGE_OPENING, _API_ERROR_FRAME)
+    )
+
+    assert anthropic_error_frame_of(ending) == ("api_error", "the deployment answered api_error", 500)
+
+
+def test_a_stream_that_ends_on_the_forwarded_frame_logs_the_forwarded_failure_itself() -> None:
+    forwarded: Final = anthropic_error_frame_exception(
+        "api_error", "the deployment answered api_error", 500, "claude-test"
+    )
+
+    ending: Final = PassThroughStreamingHandler.anthropic_stream_ending_failure(
+        forwarded, (_MESSAGE_OPENING, _API_ERROR_FRAME)
+    )
+
+    assert ending is forwarded
+
+
+@pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
+def test_an_error_framed_attempts_own_row_carries_its_frames_status_and_type(error_type: str, status: int) -> None:
+    failure: Final = anthropic_error_frame_exception(error_type, "boom", status, "claude-test")
+
+    row: Final = _failed_attempt_row({"litellm_params": {"metadata": {"user_api_key": "sk"}}}, failure)
+
+    error_information: Final = row["litellm_params"]["metadata"]["error_information"]
+    assert (error_information["error_code"], error_information["error_class"]) == (str(status), error_type)
+    assert type(failure).__name__ == "InternalServerError", "the exception stays the class a retry policy reads"
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_stream_past_its_forwarded_error_frame_parks_its_success_and_keeps_no_failure() -> None:
+    logging_obj: Final = _messages_logging_obj(
+        _StreamOutcomes(), "anthropic_messages", {"user_api_key": "sk"}, AsyncMock()
+    )
+    logging_obj.forward_stream_failure(
+        anthropic_error_frame_exception("api_error", "the deployment answered api_error", 500, "claude-sonnet-4-5")
+    )
+    stream: Final = PassThroughStreamingHandler.chunk_processor(
+        response=_make_streaming_response([_MESSAGE_OPENING, _API_ERROR_FRAME, _WHOLE_MESSAGE]),
+        request_body={"model": "claude-sonnet-4-5"},
+        litellm_logging_obj=logging_obj,
+        endpoint_type=EndpointType.ANTHROPIC,
+        start_time=datetime.now(timezone.utc),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        route_streaming_logging=AsyncMock(),
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=stream, route_type="anthropic_messages", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+
+    delivered: Final = [chunk async for chunk in stream]
+
+    assert delivered == [_MESSAGE_OPENING, _API_ERROR_FRAME, _WHOLE_MESSAGE]
+    (parked_success,) = logging_obj._deferred_stream_complete_args
+    parked_success.close()
+    assert logging_obj.take_forwarded_stream_failure() is None, "no failure is left for the router to log"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
 async def test_an_error_ended_stream_is_a_failure_row_billed_as_the_base_success_row(
@@ -2586,7 +2650,7 @@ async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_logs_its_
     """The fallback opened on the request's Logging object and failed before its stream, so no later stream took over:
     the framed attempt logs its own row, billed at its usage as v1.106.3 bills it and marked a failure under its
     frame's status. The router then raises the framed attempt's error, not the fallback's 401, and the proxy's request
-    failure hook writes it as a $0 failure row."""
+    failure hook writes it as a $0 failure row under the same frame."""
     call: Final = await _stream_through_proxy(
         monkeypatch,
         {"hdo": [(_MESSAGE_OPENING, _error_frame("overloaded_error"))]},
@@ -2594,16 +2658,17 @@ async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_logs_its_
         fallback_answers={"recovery": [401]},
     )
     framed: Final = await _base_success_row(monkeypatch, _MESSAGE_OPENING + _error_frame("overloaded_error"))
-    framed_rows: Final = [row for row in call.rows if row.error_class == "overloaded_error"]
-    raised_rows: Final = [row for row in call.rows if row.error_class != "overloaded_error"]
+    framed_rows: Final = [row for row in call.rows if row.spend]
+    raised_rows: Final = [row for row in call.rows if not row.spend]
 
     assert call.reached == ("hdo", "recovery")
-    assert [(row.status, row.error_code, row.spend, row.total_tokens) for row in framed_rows] == [
-        ("failure", "503", framed.spend, framed.total_tokens)
+    assert [(row.status, row.error_code, row.error_class, row.spend, row.total_tokens) for row in framed_rows] == [
+        ("failure", "503", "overloaded_error", framed.spend, framed.total_tokens)
     ]
-    assert [(row.status, row.spend) for row in raised_rows] == [("failure", 0)]
+    assert [(row.status, row.error_code, row.error_class) for row in raised_rows] == [
+        ("failure", "503", "overloaded_error")
+    ], "the router raises the framed attempt's frame, not the fallback's 401"
     assert "the deployment answered overloaded_error" in str(raised_rows[0].error_message)
-    assert raised_rows[0].error_code != "401", "the fallback's own error is not the one the router raises"
 
 
 @pytest.mark.asyncio
