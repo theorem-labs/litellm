@@ -21,7 +21,7 @@ import pytest
 import respx
 from fastapi import HTTPException
 from opentelemetry import trace
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import APIConnectionError, Router
@@ -13268,6 +13268,63 @@ async def test_retry_records_keep_only_the_last_four_attempts():
     records = await _fail_one_proxy_shaped_request(router, "request-1")
 
     assert [record["attempted_retries"] for record in records] == [3, 4, 5, 6]
+
+
+def _anthropic_messages_read_timeout() -> litellm.Timeout:
+    timed_out: Final = litellm.Timeout(message="the attempt timed out reading", model="glm", llm_provider="anthropic")
+    timed_out.__cause__ = httpx.ReadTimeout("the attempt timed out reading")
+    return timed_out
+
+
+def _anthropic_messages_answered_500() -> litellm.InternalServerError:
+    return litellm.InternalServerError(message="upstream reset", llm_provider="anthropic", model="glm")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failures_before", "failures_after", "expected_records"),
+    (
+        pytest.param(
+            0,
+            5,
+            [(0, True), (1, False), (2, False), (3, False), (4, False), (5, False)],
+            id="read-timeout-first",
+        ),
+        pytest.param(
+            4,
+            5,
+            [(4, True), (5, False), (6, False), (7, False), (8, False), (9, False)],
+            id="read-timeout-after-four-failures",
+        ),
+    ),
+)
+async def test_retry_records_reach_back_to_the_oldest_read_timeout_in_order(
+    failures_before: int, failures_after: int, expected_records: list[tuple[int, bool]]
+) -> None:
+    """A read timeout's record is kept past the window, since its spend row is built from it. The records kept are
+    the request's last attempts in order from that read timeout on, with none dropped between it and the window"""
+    provider: Final = AsyncMock(
+        side_effect=[
+            *(_anthropic_messages_answered_500() for _ in range(failures_before)),
+            _anthropic_messages_read_timeout(),
+            *(_anthropic_messages_answered_500() for _ in range(failures_after)),
+            _anthropic_messages_retried_stream(),
+        ]
+    )
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=failures_before + 1 + failures_after), provider
+    )
+    assert isinstance(stream, AsyncIterable)
+    body: Final = [chunk async for chunk in stream]
+
+    call: Final = provider.await_args
+    assert call is not None
+    records: Final = TypeAdapter(tuple[Mapping[str, object], ...]).validate_python(
+        call.kwargs["litellm_metadata"]["previous_models"]
+    )
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert [(record["attempted_retries"], record["read_timeout"]) for record in records] == expected_records
 
 
 @pytest.mark.asyncio

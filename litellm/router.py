@@ -872,13 +872,14 @@ def _provider_billed_breadcrumb(record: object) -> bool:
 
 def _kept_retry_breadcrumbs(earlier: object) -> tuple[object, ...]:
     """The request's earlier retry records a new one joins: the last ``RETRY_BREADCRUMB_LIMIT - 1`` for diagnosis,
-    and every attempt that timed out reading the answer whatever its age, since the provider billed it and its
-    spend row is built from its record."""
+    reaching back to the oldest attempt that timed out reading the answer whatever its age, since the provider billed
+    it and its spend row is built from its record. What is kept stays the request's last attempts in order."""
     records: Final[tuple[object, ...]] = tuple(earlier) if isinstance(earlier, (list, tuple)) else ()
     recent_from: Final = len(records) - (RETRY_BREADCRUMB_LIMIT - 1)
-    return tuple(
-        record for index, record in enumerate(records) if index >= recent_from or _provider_billed_breadcrumb(record)
+    oldest_billed: Final = next(
+        (index for index, record in enumerate(records) if _provider_billed_breadcrumb(record)), len(records)
     )
+    return records[max(0, min(recent_from, oldest_billed)) :]
 
 
 def _is_attempt(fields: Mapping[str, object] | None, deployment_id: str, attempt: int) -> bool:
