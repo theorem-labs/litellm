@@ -16205,9 +16205,13 @@ def _provider_replying_in_turn(
 
 
 @pytest.mark.asyncio
-async def test_a_retry_that_times_out_reading_the_answer_is_recorded_as_a_read_timeout() -> None:
-    """The router runs each retry while it handles the first attempt's error, and asyncio delivers a read timeout by
-    throwing it into the awaiting coroutines. The retry that answers 408 has no read timeout of its own"""
+async def test_a_retry_that_times_out_reading_the_answer_is_recorded_as_a_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The router runs each retry while it handles the first attempt's error, and on the aiohttp transport asyncio
+    delivers a read timeout by throwing it into the awaiting coroutines. The retry that answers 408 has no read timeout
+    of its own"""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
     replies: Final = (_HEADERS_THEN_NO_BODY, _ANSWERED_408, _HEADERS_THEN_NO_BODY)
     metadata: Final[dict[str, object]] = {}
     async with await asyncio.start_server(_provider_replying_in_turn(replies), "127.0.0.1", 0) as provider:

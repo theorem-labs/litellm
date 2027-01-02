@@ -1266,8 +1266,8 @@ def _final_attempt_identity(
 def _final_attempt_billed(
     litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None], provider_billed: bool
 ) -> bool:
-    """Whether the provider billed the attempt the request ended on. After a retry the raised error's chain
-    reaches only the first attempt's transport error, so the router's record of the final attempt decides."""
+    """Whether the provider billed the attempt the request ended on. After a retry the raised error's chain also
+    holds the earlier attempts' errors, so the router's record of the final attempt decides."""
     final_record: Final = _final_attempt_record(_retry_attempt_records(litellm_params), final_identity)
     return provider_billed if final_record is None else final_record.get("read_timeout") is True
 
