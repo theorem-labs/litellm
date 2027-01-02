@@ -4925,6 +4925,85 @@ async def test_a_stream_that_times_out_reading_before_content_is_priced_at_its_o
 
 
 @pytest.mark.asyncio
+async def test_a_wildcard_groups_timed_out_attempt_is_labelled_with_the_model_the_router_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A wildcard group's deployments carry the pattern as their model. When one of them times out reading and the retry
+    answers, the failed attempt's row names the model and model group the router recorded for it, not the pattern, and
+    keeps the api_base of the deployment that failed, with the proxy's router lookup in place
+    """
+    import itertools
+
+    import respx
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.utils import Rules, function_setup
+
+    rows: Final = _RoutedSpendRows()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "k", "api_base": f"http://{name}.openai.test/v1"},
+                "model_info": {"id": f"dep-{name}"},
+            }
+            for name in ("a", "b")
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_ProxyDBLogger(spend_writer=lambda: rows, deployment_lookup=lambda model_id: router.get_deployment(model_id))],
+    )
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", rows.update_database
+    )
+    answered: Final = itertools.count()
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if next(answered) == 0:
+            raise httpx.ReadTimeout("the provider never answered", request=request)
+        return httpx.Response(200, headers=_SSE_HEADERS, content=_CHAT_FALLBACK_ANSWER, request=request)
+
+    logging_obj, request_data = function_setup(
+        original_function="acompletion",
+        rules_obj=Rules(),
+        start_time=datetime.now(timezone.utc),
+        **{**_stream_request("acompletion", "call-wildcard"), "model": "openai/gpt-4.1"},
+    )
+    request_data["litellm_logging_obj"] = logging_obj
+    with respx.mock(assert_all_called=False) as provider_api:
+        provider_api.route().mock(side_effect=provider)
+        async for _ in await router.acompletion(**request_data):
+            pass
+        await GLOBAL_LOGGING_WORKER.flush()
+        for _ in range(40):
+            if len(rows.rows) == 2:
+                break
+            await asyncio.sleep(0.05)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    records, _ = _router_attempt_records(logging_obj)
+    record: Final = records[0]
+    failed: Final = router.get_deployment(str(record["deployment_id"]))
+    attempt_rows: Final = [row for row in rows.rows if str(row["request_id"]).endswith("-attempt-0")]
+    assert len(records) == 1
+    assert failed is not None
+    assert record["model"] == "openai/gpt-4.1"
+    assert [(row["model_id"], row["model"], row["model_group"], row["api_base"]) for row in attempt_rows] == [
+        (record["deployment_id"], record["model"], record["model_group"], failed.litellm_params.api_base)
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", ["acompletion", "aresponses"])
 async def test_a_stream_whose_connection_drops_before_content_is_not_billed_beside_the_fallback(
     monkeypatch: pytest.MonkeyPatch, call_type: str

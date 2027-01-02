@@ -324,12 +324,36 @@ def _deployment_attribution(deployment: Deployment) -> Mapping[str, object]:
     )
 
 
+_NO_ATTRIBUTION: Final[Mapping[str, object]] = MappingProxyType({})
+_SERVING_FIELDS: Final = ("custom_llm_provider", "api_base")
+_LABEL_FIELDS: Final = ("model", "model_group")
+
+
 def _record_attribution(attempt: BilledFailedAttempt) -> Mapping[str, object]:
-    """The model and model group the router recorded for an attempt whose deployment it no longer knows."""
+    """The model and model group the router recorded for an attempt."""
     return MappingProxyType(
         {
             **({"model": attempt.model} if attempt.model is not None else {}),
             **({"model_group": attempt.model_group} if attempt.model_group is not None else {}),
+        }
+    )
+
+
+def _is_model_pattern(model: object) -> bool:
+    return isinstance(model, str) and "*" in model
+
+
+def _attempt_attribution(attempt: BilledFailedAttempt, deployment: Deployment | None) -> Mapping[str, object]:
+    """The spend-log attribution of an earlier billed attempt: the provider and ``api_base`` of the deployment that
+    served it, when the router still knows that deployment, and the model and model group the router recorded for
+    it. A label the record lacks comes from that deployment, unless the deployment's model is a wildcard pattern."""
+    served: Final = _NO_ATTRIBUTION if deployment is None else _deployment_attribution(deployment)
+    deployment_labels: Final = _NO_ATTRIBUTION if _is_model_pattern(served.get("model")) else served
+    return MappingProxyType(
+        {
+            **{key: served[key] for key in _SERVING_FIELDS if key in served},
+            **{key: deployment_labels[key] for key in _LABEL_FIELDS if key in deployment_labels},
+            **_record_attribution(attempt),
         }
     )
 
@@ -358,13 +382,12 @@ def _attempt_spend_row_kwargs(
     """The final attempt's row kwargs re-keyed for one earlier billed attempt: its own
     ``request_id`` (``<id>-attempt-<position>``, since ``request_id`` is the spend-log primary key
     and the retry count restarts after a fallback hop), its estimated usage and cost, its retry
-    count under ``attempted_retries``, the deployment that billed it under ``model_info.id`` and,
-    when the router still knows that deployment, its model, provider, ``api_base`` and model group.
-    Otherwise the row takes the model and model group the router recorded for the attempt.
+    count under ``attempted_retries``, the deployment that billed it under ``model_info.id`` and the
+    attribution ``_attempt_attribution`` gives it.
     The row is stamped ``billed_retry_attempt`` so the daily spend tables keep its spend, tokens
     and model usage without counting it as a request the caller sent."""
     suffix: Final = f"-attempt-{position}"
-    attribution: Final = _record_attribution(attempt) if deployment is None else _deployment_attribution(deployment)
+    attribution: Final = _attempt_attribution(attempt, deployment)
     raw_params: Final = cast("Mapping[str, object]", request_data.get("litellm_params") or {})  # cast-ok: request dict
     buckets: Final = {
         bucket: _attempt_metadata(_str_keyed_fields(raw_params.get(bucket)), attempt, attribution)
