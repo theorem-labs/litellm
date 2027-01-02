@@ -7,10 +7,11 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, ItemsView, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
@@ -12130,3 +12131,494 @@ async def test_an_attempt_carried_to_its_own_row_stays_carried_whatever_the_next
         )
 
     assert [attempt.deployment_id for attempt in failed_attempts_spend(logging_obj.model_call_details)] == ["dep-a"]
+
+
+class _HeldFailureLogger(CustomLogger):
+    """Holds each failure until released, then records it, or records that its wait was cancelled."""
+
+    def __init__(self, name: str, journal: list[str], *, cleanup_seconds: float = 0.0) -> None:
+        super().__init__()
+        self.name: Final = name
+        self.journal: Final = journal
+        self.cleanup_seconds: Final = cleanup_seconds
+        self.entered: Final = asyncio.Event()
+        self.release: Final = asyncio.Event()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.entered.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            if self.cleanup_seconds:
+                await asyncio.sleep(self.cleanup_seconds)
+            self.journal.append(f"{self.name}: cancelled")
+            raise
+        attempt: Final = kwargs["litellm_params"]["metadata"].get("attempt")
+        self.journal.append(f"{self.name}: {kwargs['exception']}" + ("" if attempt is None else f" ({attempt})"))
+
+
+class _SlowFailureLogger(CustomLogger):
+    def __init__(self, name: str, journal: list[str]) -> None:
+        super().__init__()
+        self.name: Final = name
+        self.journal: Final = journal
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        await asyncio.sleep(0.5)
+        self.journal.append(f"{self.name}: {kwargs['exception']}")
+
+
+class _FailureWithHeaders(Exception):
+    def __init__(self, message: str, headers: Mapping[str, str]) -> None:
+        super().__init__(message)
+        self.headers: Final = dict(headers)
+
+
+def _failing_request(name: str, *loggers: CustomLogger, metadata: Mapping[object, str] | None = None) -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id=name,
+        function_id=name,
+        dynamic_async_failure_callbacks=list(loggers),
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"acompletion": True, "metadata": {"request": name} if metadata is None else metadata},
+        optional_params={},
+    )
+    return logging_obj
+
+
+async def _until(done: Callable[[], bool]) -> None:
+    for _ in range(300):
+        if done():
+            return
+        await asyncio.sleep(0.01)
+
+
+_HANDS_OFF_TO_THE_WORKER: Final = pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="Task.cancelling() is needed to hand the loggers left to the logging worker"
+)
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+@pytest.mark.parametrize(
+    "metadata",
+    [None, MappingProxyType({"request": "read-only"}), {17: "integer key"}],
+    ids=["dict", "read-only", "integer-key"],
+)
+@pytest.mark.parametrize("logged_by", ["request-failure-event", "dispatch", "direct-handler"])
+async def test_a_failure_event_cancelled_in_one_logger_still_reaches_the_loggers_after_it_without_holding_its_caller(
+    monkeypatch: pytest.MonkeyPatch, logged_by: str, metadata: Mapping[object, str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    logging_obj: Final = _failing_request("cancelled-failure-event", first, second, metadata=metadata)
+    failure: Final = Exception("the request failed")
+    if logged_by == "request-failure-event":
+        logging_obj.defer_failure_logging_to_request_end()
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(
+        logging_obj.log_request_failure(failure, "", billed=None)
+        if logged_by == "request-failure-event"
+        else logging_obj.dispatch_failure_handlers(failure, "", prefer_async_handlers=True)
+        if logged_by == "dispatch"
+        else logging_obj.async_failure_handler(failure, "")
+    )
+
+    await asyncio.wait_for(first.entered.wait(), 30)
+    _ = event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(event, 5)
+    await asyncio.wait_for(second.entered.wait(), 5)
+    second.release.set()
+    await _until(lambda: len(journal) == 2)
+
+    assert journal == ["first: cancelled", "second: the request failed"]
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+async def test_the_loggers_a_cancelled_failure_event_left_hear_the_failure_it_claimed_after_a_later_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    logging_obj: Final = _failing_request("claimed-failure", first, second)
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(
+        logging_obj.async_failure_handler(_FailureWithHeaders("the first attempt failed", {"attempt": "first"}), "")
+    )
+
+    await asyncio.wait_for(first.entered.wait(), 30)
+    _ = event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await event
+    logging_obj.failure_handler(_FailureWithHeaders("the next attempt failed", {"attempt": "next"}), "")
+    second.release.set()
+    await _until(lambda: len(journal) == 2)
+
+    assert journal == ["first: cancelled", "second: the first attempt failed (first)"]
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+async def test_a_logging_worker_flush_waits_for_the_loggers_a_cancelled_failure_event_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    logging_obj: Final = _failing_request("flushed-failure", first, second)
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+
+    await asyncio.wait_for(first.entered.wait(), 30)
+    _ = event.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await event
+    await asyncio.wait_for(second.entered.wait(), 5)
+    flushed: Final = asyncio.create_task(GLOBAL_LOGGING_WORKER.flush())
+    await asyncio.sleep(0.05)
+    flushed_while_held: Final = flushed.done()
+    second.release.set()
+    await asyncio.wait_for(flushed, 5)
+
+    assert (flushed_while_held, journal) == (False, ["first: cancelled", "second: the call failed"])
+
+
+@pytest.mark.parametrize(
+    "worker_running", [False, True], ids=["worker-never-started", "worker-stopped-by-the-shutdown"]
+)
+def test_a_failure_event_cancelled_as_its_loop_shuts_down_leaves_no_logging_work_behind(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, worker_running: bool
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal, cleanup_seconds=0.05)
+    logging_obj: Final = _failing_request("shutdown", first, _SlowFailureLogger("second", journal))
+
+    async def request_cut_short_by_shutdown() -> asyncio.Task[None]:
+        if worker_running:
+            GLOBAL_LOGGING_WORKER.start()
+        failure: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await first.entered.wait()
+        return failure
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        failure: Final = asyncio.run(request_cut_short_by_shutdown())
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    assert (failure.cancelled(), journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned)) == (
+        True,
+        ["first: cancelled"],
+        0,
+        1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failure_event_cancelled_as_the_logging_worker_stops_is_not_handed_to_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("stopping-worker", first, second)
+    GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    _ = event.cancel()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        await GLOBAL_LOGGING_WORKER.stop(discard_pending=True)
+        with pytest.raises(asyncio.CancelledError):
+            await event
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned)) == (["first: cancelled"], 0, 1)
+
+
+class _UnreadableMetadata(Mapping[object, str]):
+    def __getitem__(self, key: object) -> str:
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def items(self) -> ItemsView[object, str]:
+        raise OSError("the metadata cannot be read")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_running", [False, True], ids=["worker-never-started", "worker-running"])
+async def test_a_failure_event_cancelled_with_metadata_it_cannot_copy_still_ends_its_caller_as_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, worker_running: bool
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("unreadable-metadata", first, second, metadata=_UnreadableMetadata())
+    if worker_running:
+        GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    _ = event.cancel()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(asyncio.CancelledError):
+        await event
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    not_copied: Final = [record for record in caplog.records if "could not be copied" in record.getMessage()]
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned), len(not_copied)) == (
+        ["first: cancelled"],
+        0,
+        1,
+        1 if worker_running else 0,
+    )
+
+
+class _MetadataThatQueuesWorkWhenRead(Mapping[object, str]):
+    def __init__(self, work: Callable[[], None]) -> None:
+        self.armed = False
+        self.work: Final = work
+
+    def __getitem__(self, key: object) -> str:
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def items(self) -> ItemsView[object, str]:
+        if self.armed:
+            self.armed = False
+            self.work()
+        return super().items()
+
+
+@pytest.mark.asyncio
+@_HANDS_OFF_TO_THE_WORKER
+async def test_the_loggers_a_cancelled_failure_event_left_are_not_queued_once_copying_it_fills_the_queue(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "concurrency", 1)
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "max_queue_size", 1)
+    journal: Final[list[str]] = []
+    ordinary: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    worker_busy: Final = asyncio.Event()
+
+    async def ordinary_work() -> None:
+        ordinary.append("ordinary")
+
+    metadata: Final = _MetadataThatQueuesWorkWhenRead(lambda: GLOBAL_LOGGING_WORKER.enqueue(ordinary_work()))
+    logging_obj: Final = _failing_request("full-after-copy", first, second, metadata=metadata)
+    GLOBAL_LOGGING_WORKER.start()
+    GLOBAL_LOGGING_WORKER.enqueue(worker_busy.wait())
+    await asyncio.sleep(0)
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    metadata.armed = True
+    _ = event.cancel()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        with pytest.raises(asyncio.CancelledError):
+            await event
+        worker_busy.set()
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), 5)
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    overflowed: Final = [record for record in caplog.records if "queue is full" in record.getMessage()]
+    assert (journal, ordinary, len(warned), len(overflowed)) == (["first: cancelled"], ["ordinary"], 1, 0)
+
+
+class _FailingLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise OSError("the log handler failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_running", [False, True], ids=["worker-never-started", "worker-running"])
+async def test_a_failure_event_cancelled_while_a_log_handler_fails_still_ends_its_caller_as_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, worker_running: bool
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("failing-log-handler", first, second, metadata=_UnreadableMetadata())
+    if worker_running:
+        GLOBAL_LOGGING_WORKER.start()
+    event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+    await asyncio.wait_for(first.entered.wait(), 30)
+
+    logger: Final = logging.getLogger("LiteLLM")
+    failing: Final = _FailingLogHandler(logging.WARNING)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        logger.addHandler(failing)
+        try:
+            _ = event.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await event
+        finally:
+            logger.removeHandler(failing)
+
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count) == (["first: cancelled"], 0)
+
+
+@_HANDS_OFF_TO_THE_WORKER
+def test_the_loggers_a_cancelled_failure_event_left_never_run_on_another_event_loop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "concurrency", 1)
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("moved", first, second)
+    worker_busy: Final = asyncio.Event()
+    request_loop: Final = asyncio.new_event_loop()
+    other_loop: Final = asyncio.new_event_loop()
+
+    async def cancelled_while_the_worker_is_busy() -> None:
+        GLOBAL_LOGGING_WORKER.start()
+        GLOBAL_LOGGING_WORKER.enqueue(worker_busy.wait())
+        event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await asyncio.wait_for(first.entered.wait(), 30)
+        _ = event.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await event
+
+    async def another_loop_takes_the_worker() -> None:
+        GLOBAL_LOGGING_WORKER.start()
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), 30)
+
+    async def cancel_what_the_request_loop_left() -> None:
+        left: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        for task in left:
+            _ = task.cancel()
+        _ = await asyncio.gather(*left, return_exceptions=True)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            request_loop.run_until_complete(cancelled_while_the_worker_is_busy())
+            other_loop.run_until_complete(another_loop_takes_the_worker())
+    finally:
+        request_loop.run_until_complete(cancel_what_the_request_loop_left())
+        request_loop.close()
+        other_loop.run_until_complete(GLOBAL_LOGGING_WORKER.stop())
+        other_loop.close()
+
+    warned: Final = [record for record in caplog.records if "reached another event loop" in record.getMessage()]
+    assert (journal, GLOBAL_LOGGING_WORKER.pending_count, len(warned)) == (["first: cancelled"], 0, 1)
+
+
+@_HANDS_OFF_TO_THE_WORKER
+def test_a_failure_event_cancelled_as_another_threads_loop_takes_the_logging_worker_still_ends_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    journal: Final[list[str]] = []
+    first: Final = _HeldFailureLogger("first", journal)
+    second: Final = _HeldFailureLogger("second", journal)
+    second.release.set()
+    logging_obj: Final = _failing_request("other-thread", first, second)
+    checked: Final = threading.Event()
+    taken: Final = threading.Event()
+    handed_off: Final = threading.Event()
+    errors: Final[list[BaseException]] = []
+    runs_work_enqueued_now: Final = GLOBAL_LOGGING_WORKER.runs_work_enqueued_now
+
+    def check_then_let_the_other_thread_in() -> bool:
+        runs: Final = runs_work_enqueued_now()
+        if runs:
+            checked.set()
+            _ = taken.wait(1)
+        return runs
+
+    monkeypatch.setattr(GLOBAL_LOGGING_WORKER, "runs_work_enqueued_now", check_then_let_the_other_thread_in)
+
+    async def cancelled_here() -> None:
+        GLOBAL_LOGGING_WORKER.start()
+        event: Final = asyncio.create_task(logging_obj.async_failure_handler(Exception("the call failed"), ""))
+        await asyncio.wait_for(first.entered.wait(), 30)
+        _ = event.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await event
+        finally:
+            handed_off.set()
+
+    async def take_the_worker() -> None:
+        _ = checked.wait(5)
+        GLOBAL_LOGGING_WORKER.start()
+        await asyncio.sleep(0.05)
+        taken.set()
+        _ = handed_off.wait(5)
+        try:
+            await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), 5)
+        finally:
+            await GLOBAL_LOGGING_WORKER.stop(timeout=5)
+
+    def other_thread() -> None:
+        try:
+            asyncio.run(take_the_worker(), debug=True)
+        except BaseException as error:  # noqa: BLE001  # the assertion reports what this thread raised
+            errors.append(error)
+
+    async def cancel_what_this_loop_left() -> None:
+        left: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        for task in left:
+            _ = task.cancel()
+        _ = await asyncio.wait(left, timeout=5) if left else None
+
+    here: Final = asyncio.new_event_loop()
+    here.set_debug(True)
+    other: Final = threading.Thread(target=other_thread, daemon=True)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        other.start()
+        try:
+            here.run_until_complete(cancelled_here())
+        except BaseException as error:  # noqa: BLE001  # the assertion reports what this thread raised
+            errors.append(error)
+        finally:
+            other.join(10)
+            here.run_until_complete(cancel_what_this_loop_left())
+            here.close()
+
+    warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
+    assert ([type(error).__name__ for error in errors], journal, len(warned)) == ([], ["first: cancelled"], 1)

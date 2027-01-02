@@ -1,6 +1,7 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import asyncio
 import contextlib
 import copy
 import datetime
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
@@ -21,7 +22,7 @@ from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeAlias, cast
 
 from httpx import Response
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm import _custom_logger_compatible_callbacks_literal
@@ -106,6 +107,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -400,6 +402,7 @@ class RawRequestCaptured(Exception):
 
 
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
+_REQUEST_METADATA: Final = TypeAdapter(dict[object, object])
 
 _DEPLOYMENT_PRICING_KEYS: Final = (
     "input_cost_per_token",
@@ -645,6 +648,13 @@ def _failure_callbacks_for(
             return tuple(callback for callback in callbacks if _is_router_attempt_callback(callback))
         case "request_end":
             return tuple(callback for callback in callbacks if not _is_router_attempt_callback(callback))
+
+
+def _with_own_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = params.get("metadata")
+    return (
+        {**params, "metadata": _REQUEST_METADATA.validate_python(metadata)} if isinstance(metadata, Mapping) else params
+    )
 
 
 class Logging(LiteLLMLoggingBaseClass):
@@ -4372,47 +4382,124 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
         )
 
-        result: Final = None  # result sent to all loggers, init this to None incase it's not created
-
+        times: Final[tuple[object, object]] = (start_time, end_time)  # pyright: ignore[reportUnknownVariableType]  # untyped _failure_handler_helper_fn
         self._mark_failure_logged("async_failure", exception)
-        for callback in callbacks:
+        for started, callback in enumerate(callbacks):
             try:
-                litellm_params = self.model_call_details.get("litellm_params", {})
-                should_run = self.should_run_callback(
-                    callback=callback,
-                    litellm_params=litellm_params,
-                    event_hook="async_failure_handler",
-                )
-                if not should_run:
-                    continue
-                if isinstance(callback, CustomLogger):  # custom logger class
-                    await callback.async_log_failure_event(
-                        kwargs=self.model_call_details,
-                        response_obj=result,
-                        start_time=start_time,
-                        end_time=end_time,
-                    )
-                if callable(callback):  # custom logger functions
-                    global customLogger
-                    if customLogger is None:
-                        customLogger = CustomLogger()
-                    await customLogger.async_log_event(
-                        kwargs=self.model_call_details,
-                        response_obj=result,
-                        start_time=start_time,
-                        end_time=end_time,
-                        print_verbose=print_verbose,
-                        callback_func=callback,
-                    )
-            except Exception as e:
-                verbose_logger.exception(
-                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred while failure                         logging %s\nCallback=%s",
-                    e,
-                    callback,
-                )
-                # Track callback logging failures in Prometheus
-                self._handle_callback_failure(callback=callback)
+                await self._deliver_async_failure(callback, *times)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    self._hand_off_async_failures(callbacks[started + 1 :], *times)
+                raise
         await flush_post_call_redis_batches()
+
+    def _hand_off_async_failures(
+        self, callbacks: Sequence[litellm.CALLBACK_TYPES], start_time: object, end_time: object
+    ) -> None:
+        rest: Final = (
+            self._remaining_failure_delivery(asyncio.get_running_loop(), callbacks, start_time, end_time)
+            if GLOBAL_LOGGING_WORKER.runs_work_enqueued_now()
+            else None
+        )
+        if rest is not None and GLOBAL_LOGGING_WORKER.enqueue_if_run_now(rest):
+            return
+        verbose_logger.warning(
+            "A failure event was cancelled before %d more logger(s) heard it. No logging worker on this loop could "
+            "take them, so they will not hear it",
+            len(callbacks),
+        )
+
+    def _remaining_failure_delivery(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callbacks: Sequence[litellm.CALLBACK_TYPES],
+        start_time: object,
+        end_time: object,
+    ) -> Coroutine[object, None, None] | None:
+        try:
+            event: Final = self._failure_event_copy()
+        except ValidationError:
+            verbose_logger.exception(
+                "The call details of a cancelled failure event could not be copied for its loggers"
+            )
+            return None
+        return event._deliver_async_failures(loop, callbacks, start_time, end_time)
+
+    def _failure_event_copy(self) -> "Logging":
+        """For the loggers that hear this failure after its caller moved on. A later failure on this object replaces
+        the call details and updates the request metadata in place"""
+        event: Final = copy.copy(self)
+        params: Final = self.model_call_details.get("litellm_params")
+        event.model_call_details = (
+            {
+                **self.model_call_details,
+                "litellm_params": _with_own_metadata(_LITELLM_PARAMS.validate_python(params)),
+            }
+            if isinstance(params, dict)
+            else dict(self.model_call_details)
+        )
+        return event
+
+    async def _deliver_async_failures(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callbacks: Sequence[litellm.CALLBACK_TYPES],
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        """The loggers a failure event had not reached when its caller was cancelled. They run only on the caller's
+        loop, since they may await its objects, and a worker shared by another running loop can move its queue there"""
+        if asyncio.get_running_loop() is not loop:
+            verbose_logger.warning(
+                "%d logger(s) left by a cancelled failure event reached another event loop than their caller's, so "
+                "they will not hear it",
+                len(callbacks),
+            )
+            return
+        for callback in callbacks:
+            await self._deliver_async_failure(callback, start_time, end_time)
+        await flush_post_call_redis_batches()
+
+    async def _deliver_async_failure(
+        self, callback: litellm.CALLBACK_TYPES, start_time: object, end_time: object
+    ) -> None:
+        result: Final = None  # result sent to all loggers, init this to None incase it's not created
+        try:
+            litellm_params: Final = self.model_call_details.get("litellm_params", {})
+            should_run: Final = self.should_run_callback(
+                callback=callback,
+                litellm_params=litellm_params,
+                event_hook="async_failure_handler",
+            )
+            if not should_run:
+                return
+            if isinstance(callback, CustomLogger):  # custom logger class
+                await callback.async_log_failure_event(
+                    kwargs=self.model_call_details,
+                    response_obj=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                )
+            if callable(callback):  # custom logger functions
+                global customLogger
+                if customLogger is None:
+                    customLogger = CustomLogger()  # rebind-ok: lazily built module logger
+                await customLogger.async_log_event(
+                    kwargs=self.model_call_details,
+                    response_obj=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                    print_verbose=print_verbose,
+                    callback_func=callback,
+                )
+        except Exception as e:
+            verbose_logger.exception(
+                "LiteLLM.LoggingError: [Non-Blocking] Exception occurred while failure                         logging %s\nCallback=%s",
+                e,
+                callback,
+            )
+            # Track callback logging failures in Prometheus
+            self._handle_callback_failure(callback=callback)
 
     def get_trace_id(self, service_name: Literal["langfuse"]) -> str | None:
         """
