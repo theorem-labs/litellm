@@ -199,6 +199,16 @@ class PassThroughStreamingHandler:
         )
 
     @staticmethod
+    def _stream_ending_failure(
+        endpoint_type: EndpointType, forwarded_failure: object, raw_bytes: Sequence[bytes]
+    ) -> Exception | None:
+        """The failure a stream's end logs for the failure forwarded to it. The last-frame decision reads Anthropic
+        `event: error` frames, so it decides only an Anthropic stream; any other stream logs the forwarded failure."""
+        if endpoint_type != EndpointType.ANTHROPIC:
+            return forwarded_failure if isinstance(forwarded_failure, Exception) else None
+        return PassThroughStreamingHandler.anthropic_stream_ending_failure(forwarded_failure, raw_bytes)
+
+    @staticmethod
     def _enqueue_end_of_stream_logging(
         litellm_logging_obj: LiteLLMLoggingObj,
         stream: int | None,
@@ -516,8 +526,8 @@ class PassThroughStreamingHandler:
             # upstream exceptions log a failure instead (LIT-3798).
             if (
                 getattr(litellm_logging_obj, "_on_deferred_stream_complete", None) is not None
-                and PassThroughStreamingHandler.anthropic_stream_ending_failure(
-                    getattr(litellm_logging_obj, "_forwarded_stream_failure", None), raw_bytes
+                and PassThroughStreamingHandler._stream_ending_failure(
+                    endpoint_type, getattr(litellm_logging_obj, "_forwarded_stream_failure", None), raw_bytes
                 )
                 is None
                 and raw_bytes
@@ -582,8 +592,8 @@ class PassThroughStreamingHandler:
                 PassThroughStreamingHandler._enqueue_end_of_stream_logging(
                     litellm_logging_obj=litellm_logging_obj,
                     stream=stream,
-                    forwarded_failure=PassThroughStreamingHandler.anthropic_stream_ending_failure(
-                        litellm_logging_obj.take_forwarded_stream_failure(), raw_bytes
+                    forwarded_failure=PassThroughStreamingHandler._stream_ending_failure(
+                        endpoint_type, litellm_logging_obj.take_forwarded_stream_failure(), raw_bytes
                     ),
                     build_failure_logging=_build_forwarded_failure_logging,
                     build_success_logging=_build_logging_coroutine,
@@ -732,7 +742,10 @@ class PassThroughStreamingHandler:
         traceback suppression the proxy's own failure writer applies before storing one."""
         from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_frame_error_information
 
-        error_information: Final = spend_log_frame_error_information(error_ending)
+        llm_provider: Final = litellm_logging_obj.model_call_details.get("custom_llm_provider")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.model_call_details is an untyped request dict
+        error_information: Final = spend_log_frame_error_information(
+            error_ending, llm_provider=llm_provider if isinstance(llm_provider, str) else ""
+        )
         litellm_params: Final = litellm_logging_obj.model_call_details.get("litellm_params")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.model_call_details is an untyped request dict
         if not isinstance(litellm_params, Mapping):
             return

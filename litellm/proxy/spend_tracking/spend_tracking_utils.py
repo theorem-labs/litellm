@@ -1603,17 +1603,18 @@ _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_f
 
 
 def spend_log_frame_error_information(
-    error_frame: tuple[str, str, int],
+    error_frame: tuple[str, str, int], *, llm_provider: str
 ) -> StandardLoggingPayloadErrorInformation | None:
     """The error information a spend row stores for an Anthropic `event: error` frame ``(error_type, message,
-    status_code)``: its ``error_code`` is the frame's HTTP status and its ``error_class`` is the frame's own error type.
-    The frame's message is a provider string, so it goes, as the provider sent it, through the same spend-log sanitizing
-    and traceback suppression the proxy's own failure writer applies before storing one."""
+    status_code)`` that ``llm_provider`` sent: its ``error_code`` is the frame's HTTP status and its ``error_class`` is
+    the frame's own error type. The frame's message is a provider string, so it goes, as the provider sent it, through
+    the same spend-log sanitizing and traceback suppression the proxy's own failure writer applies before storing one."""
     error_type, message, status_code = error_frame
     frame_error: Final = AnthropicError(status_code=status_code, message=message)
     raw_information: Final = {
         **StandardLoggingPayloadSetup.get_error_information(original_exception=frame_error),
         "error_class": error_type,
+        "llm_provider": llm_provider,
     }
     if should_suppress_spend_log_tracebacks():
         raw_information.pop("traceback", None)

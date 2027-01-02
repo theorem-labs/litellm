@@ -787,6 +787,26 @@ def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, bu
     return is_anthropic_content_delta_chunk(chunk) or buffered_chunk_count >= MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS
 
 
+def _anthropic_stream_parse_window(
+    chunk: object, buffered_chunks: tuple[object, ...], unfinished_line: bytes, has_generated_content: bool
+) -> object:
+    """The bytes a chunk's error or refusal frame is parsed from. A transport can split one SSE data line across
+    reads, so a byte chunk is never parsed alone: before the stream commits its window is the buffered chunks plus it,
+    which the buffer cap bounds, and after that the line the earlier reads left unfinished plus it."""
+    if not isinstance(chunk, (bytes, bytearray)):
+        return chunk
+    if has_generated_content:
+        return unfinished_line + chunk
+    return b"".join(buffered for buffered in (*buffered_chunks, chunk) if isinstance(buffered, (bytes, bytearray)))
+
+
+def _unfinished_sse_line(parse_window: object) -> bytes:
+    """The bytes after the window's last line break, which start a line a later read ends."""
+    if not isinstance(parse_window, (bytes, bytearray)):
+        return b""
+    return bytes(parse_window[max(parse_window.rfind(b"\n"), parse_window.rfind(b"\r")) + 1 :])
+
+
 @dataclass(frozen=True, slots=True)
 class _AnthropicStreamRetryOpened:
     response: object
@@ -5862,6 +5882,7 @@ class Router:
             if request_logging is not None:
                 request_logging.defer_failure_logging_to_request_end()
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
+            unfinished_sse_line = b""  # rebind-ok: the line the reads so far left unfinished, which a later read ends
             try:
                 async for chunk in source_iterator:
                     if _anthropic_stream_forwards_ping_live(chunk, has_generated_content):
@@ -5869,14 +5890,10 @@ class Router:
                         continue
                     if _anthropic_stream_commits_now(chunk, has_generated_content, len(buffered_lifecycle_chunks)):
                         has_generated_content = True
-                    # A transport can split one SSE data line across byte chunks, so pre-content
-                    # detection parses the accumulated buffer plus the current chunk, never the
-                    # chunk alone; the buffer is already capped, which bounds this window too.
-                    parse_window = (
-                        b"".join(c for c in (*buffered_lifecycle_chunks, chunk) if isinstance(c, (bytes, bytearray)))  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes at runtime
-                        if not has_generated_content and isinstance(chunk, (bytes, bytearray))  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes at runtime
-                        else chunk
+                    parse_window = _anthropic_stream_parse_window(
+                        chunk, buffered_lifecycle_chunks, unfinished_sse_line, has_generated_content
                     )
+                    unfinished_sse_line = _unfinished_sse_line(parse_window)
                     error_event = parse_anthropic_error_event(parse_window)
                     recoverable_frame_error = self._anthropic_messages_recoverable_frame_error(
                         error_event, chunk, has_generated_content, model, initial_kwargs

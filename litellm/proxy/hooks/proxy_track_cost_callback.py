@@ -176,7 +176,10 @@ def _spend_log_error_information(
     `event: error` frame raised is stored as that frame, under its own HTTP status and error type."""
     error_frame: Final = anthropic_error_frame_of(failure)
     if error_frame is not None:
-        return spend_log_frame_error_information(error_frame)
+        llm_provider: Final = getattr(failure, "llm_provider", None)
+        return spend_log_frame_error_information(
+            error_frame, llm_provider=llm_provider if isinstance(llm_provider, str) else ""
+        )
     error_information: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=failure, traceback_str=traceback_str
     )
