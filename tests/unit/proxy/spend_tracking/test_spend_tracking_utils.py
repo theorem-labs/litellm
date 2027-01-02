@@ -14,7 +14,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
-from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE, LITTELM_CLI_SERVICE_ACCOUNT_NAME, LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME, MAX_SPEND_LOG_MODEL_NAME_LENGTH, REDACTED_BY_LITELM_STRING, SESSION_ID_OMITTED_METADATA_KEY, UNKNOWN_MODEL_SPEND_LOG_MODEL
+from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE, LITTELM_CLI_SERVICE_ACCOUNT_NAME, LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME, MAX_SPEND_LOG_MODEL_NAME_LENGTH, REDACTED_BY_LITELLM, REDACTED_BY_LITELM_STRING, SESSION_ID_OMITTED_METADATA_KEY, UNKNOWN_MODEL_SPEND_LOG_MODEL
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -1480,7 +1480,13 @@ def _openai_invalid_model_error_message(model: str) -> str:
     return f"Error code: 400 - {body}"
 
 
-def test_get_logging_payload_persists_no_raw_model_for_a_prompt_shaped_moderation_rejected_by_the_provider():
+@pytest.mark.parametrize("store_prompts", [True, False], ids=["prompts-stored", "prompts-not-stored"])
+def test_get_logging_payload_persists_no_raw_model_for_a_prompt_shaped_moderation_rejected_by_the_provider(
+    monkeypatch: pytest.MonkeyPatch, store_prompts: bool
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": store_prompts})
     provider_rejection: Final = litellm.BadRequestError(
         message=_openai_invalid_model_error_message(_RAW_MODEL_WITH_PROMPT),
         model=_RAW_MODEL_WITH_PROMPT,
@@ -1521,7 +1527,7 @@ def test_get_logging_payload_persists_no_raw_model_for_a_prompt_shaped_moderatio
         f"litellm.BadRequestError: {_openai_invalid_model_error_message(UNKNOWN_MODEL_SPEND_LOG_MODEL)}"
     )
     assert (payload["model"], payload["model_group"]) == (UNKNOWN_MODEL_SPEND_LOG_MODEL, "")
-    assert persisted_error["error_message"] == scrubbed_message
+    assert persisted_error["error_message"] == (scrubbed_message if store_prompts else REDACTED_BY_LITELLM)
     assert persisted_error["traceback"].endswith(scrubbed_message)
     assert "medical records" not in payload["metadata"]
 
@@ -3216,8 +3222,7 @@ def test_sanitize_error_information_redacts_when_not_storing_prompts(
     sanitized = sanitize_error_information_for_spend_logs(error_info)
 
     assert sanitized is not None
-    assert "leaked-prompt-content" not in sanitized["error_message"]
-    assert REDACTED_BY_LITELM_STRING in sanitized["error_message"]
+    assert sanitized["error_message"] == REDACTED_BY_LITELLM
     # Non-leaking fields untouched.
     assert sanitized["error_code"] == "429"
     assert sanitized["error_class"] == "RateLimitError"
@@ -3308,10 +3313,11 @@ def test_sanitize_error_information_reproduces_lit_2992(mock_should_store):
     sanitized = sanitize_error_information_for_spend_logs(error_info)
 
     assert sanitized is not None
-    assert huge_conversation_blob not in sanitized["error_message"]
+    assert huge_conversation_blob not in json.dumps(sanitized)
+    assert sanitized["error_message"] == REDACTED_BY_LITELLM
     # The structural fields that aid debugging remain.
-    assert "RateLimitError" in sanitized["error_message"]
-    assert "string_type" in sanitized["error_message"]
+    assert sanitized["error_class"] == "RateLimitError"
+    assert sanitized["error_code"] == "429"
 
 
 def test_redact_prompt_leaks_handles_nested_multimodal_content():
@@ -3513,7 +3519,7 @@ def test_sanitize_error_information_redacts_pydantic_assignment_form(
     error_info = {
         "error_code": "422",
         "error_class": "ValidationError",
-        "llm_provider": "openai",
+        "llm_provider": "",
         "traceback": "",
         "error_message": (
             "1 validation error for ChatCompletionRequest\n"

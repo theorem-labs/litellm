@@ -8,13 +8,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.collector import SpendEventConsumer
@@ -2867,6 +2870,104 @@ async def test_async_post_call_failure_hook_persists_no_raw_model_on_an_unknown_
         == "/chat/completions: Invalid model name passed in. Call `/v1/models` to view available models for your key."
     )
     assert error_information["error_class"] == "ProxyModelNotFoundError"
+
+
+_PROVIDER_REPLY_MARKER: Final = "SYNTH-PROVIDER-REPLY-5d1e"
+
+
+async def _failure_rows_error_information(
+    monkeypatch: pytest.MonkeyPatch, store_prompts: bool, final_failure: Exception
+) -> list[dict[str, object]]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    monkeypatch.delenv("STORE_PROMPTS_IN_SPEND_LOGS", raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": store_prompts})
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    earlier_failure: Final = litellm.InternalServerError(
+        message=f"OpenAIException - the provider quoted {_PROVIDER_REPLY_MARKER}",
+        model="gpt-4.1",
+        llm_provider="openai",
+    )
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={
+            "model": "gpt-4.1",
+            "litellm_call_id": "call-1",
+            "standard_logging_object": {"id": "call-1", "model_id": "dep-final"},
+            "metadata": {"attempted_retries": 1, "model_info": {"id": "dep-final"}},
+            "combined_usage_object": usage,
+            "response_cost": 0.5,
+            "billed_failed_attempts": (
+                BilledFailedAttempt(
+                    attempted_retries=0,
+                    deployment_id="dep-a",
+                    usage=usage,
+                    response_cost=0.25,
+                    exception=earlier_failure,
+                ),
+            ),
+        },
+        original_exception=final_failure,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+    return [
+        call.kwargs["kwargs"]["litellm_params"]["metadata"]["error_information"]
+        for call in writer.update_database.call_args_list
+    ]
+
+
+def _without_error_message(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{key: value for key, value in row.items() if key != "error_message"} for row in rows]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "final_failure",
+    [
+        pytest.param(
+            litellm.BadRequestError(
+                message=f"OpenAIException - the provider quoted {_PROVIDER_REPLY_MARKER}",
+                model="gpt-4.1",
+                llm_provider="openai",
+            ),
+            id="mapped-provider-error",
+        ),
+        pytest.param(
+            AnthropicError(status_code=400, message=f"the provider quoted {_PROVIDER_REPLY_MARKER}"),
+            id="raw-provider-error",
+        ),
+        pytest.param(
+            HTTPException(
+                status_code=400,
+                detail=f"Upstream passthrough request failed with status 400: {_PROVIDER_REPLY_MARKER}",
+            ),
+            id="pass-through-upstream-error",
+        ),
+    ],
+)
+async def test_spend_rows_keep_provider_error_text_only_when_prompts_are_stored(
+    monkeypatch: pytest.MonkeyPatch, final_failure: Exception
+):
+    stored: Final = await _failure_rows_error_information(monkeypatch, True, final_failure)
+    withheld: Final = await _failure_rows_error_information(monkeypatch, False, final_failure)
+
+    assert len(stored) == 2
+    assert all(_PROVIDER_REPLY_MARKER in str(row["error_message"]) for row in stored)
+    assert [row["error_message"] for row in withheld] == [REDACTED_BY_LITELLM, REDACTED_BY_LITELLM]
+    assert _without_error_message(withheld) == _without_error_message(stored)
+    assert _PROVIDER_REPLY_MARKER not in json.dumps(withheld)
+
+
+@pytest.mark.asyncio
+async def test_spend_row_keeps_litellm_owned_error_text_when_prompts_are_not_stored(monkeypatch: pytest.MonkeyPatch):
+    owned_failure: Final = HTTPException(status_code=401, detail=f"Authentication Error, {_PROVIDER_REPLY_MARKER}")
+
+    final_row, attempt_row = await _failure_rows_error_information(monkeypatch, False, owned_failure)
+
+    assert final_row["error_message"] == str(owned_failure)
+    assert attempt_row["error_message"] == REDACTED_BY_LITELLM
 
 
 class _NeverStringifiedMetadataValue:

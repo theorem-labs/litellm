@@ -2587,6 +2587,11 @@ async def test_a_framed_attempt_whose_fallback_fails_before_its_stream_logs_its_
     the framed attempt logs its own row, billed at its usage as v1.106.3 bills it and marked a failure under its
     frame's status. The router then raises the framed attempt's error, not the fallback's 401, and the proxy's request
     failure hook writes it as a $0 failure row."""
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {**proxy_server.general_settings, "store_prompts_in_spend_logs": True}
+    )
     call: Final = await _stream_through_proxy(
         monkeypatch,
         {"hdo": [(_MESSAGE_OPENING, _error_frame("overloaded_error"))]},

@@ -23,6 +23,7 @@ from litellm.constants import (
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
     MCP_SPEND_LOG_MODEL_PREFIX,
+    REDACTED_BY_LITELLM,
     REDACTED_BY_LITELM_STRING,
     SESSION_ID_OMITTED_METADATA_KEY,
     UNKNOWN_MODEL_SPEND_LOG_MODEL,
@@ -36,6 +37,7 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_stamped_used_client_oauth_token,
     reconstruct_model_name,
 )
+from litellm.litellm_core_utils.error_normalization import UPSTREAM_PASSTHROUGH
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
 from litellm.litellm_core_utils.litellm_logging import (
@@ -48,6 +50,7 @@ from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.llms.anthropic.common_utils import resolve_used_client_oauth_token
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsMetadataFields,
@@ -1542,6 +1545,16 @@ def _redact_prompt_fields_in_guardrail_entry(
     return {**redacted, "guardrail_response": preserved_stats}
 
 
+def _is_provider_error_text(
+    error_information: StandardLoggingPayloadErrorInformation, original_exception: BaseException | None
+) -> bool:
+    return (
+        bool(error_information.get("llm_provider"))
+        or isinstance(original_exception, BaseLLMException)
+        or error_information.get("normalized_error") == UPSTREAM_PASSTHROUGH
+    )
+
+
 def sanitize_error_information_for_spend_logs(
     error_information: StandardLoggingPayloadErrorInformation | None,
     original_exception: BaseException | None = None,
@@ -1555,10 +1568,12 @@ def sanitize_error_information_for_spend_logs(
 
     - Always: cap ``error_message`` and ``traceback`` with the existing
       ``MAX_STRING_LENGTH_PROMPT_IN_DB`` DB-storage safeguard.
-    - When ``store_prompts_in_spend_logs`` is False: additionally redact
-      ``'input'`` / ``'messages'`` / ``'prompt'`` values *and* Pydantic v2
-      ``input_value=...`` assignments inside both ``error_message`` and
-      ``traceback`` so prompts cannot leak through either field.
+    - When ``store_prompts_in_spend_logs`` is False: replace the ``error_message``
+      of a provider or upstream pass-through error with ``REDACTED_BY_LITELLM``,
+      since a provider's free text can quote the request or the reply, and
+      additionally redact ``'input'`` / ``'messages'`` / ``'prompt'`` values *and*
+      Pydantic v2 ``input_value=...`` assignments inside both ``error_message``
+      and ``traceback`` so prompts cannot leak through either field.
 
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
@@ -1566,14 +1581,17 @@ def sanitize_error_information_for_spend_logs(
     if error_information is None:
         return None
 
+    stores_prompts: Final = should_store_prompts_and_responses_in_spend_logs()
     persisted: Final = (
         {**error_information, "error_message": original_exception.spend_log_error_message}
         if isinstance(original_exception, ProxyModelNotFoundError)
+        else {**error_information, "error_message": REDACTED_BY_LITELLM}
+        if not stores_prompts and _is_provider_error_text(error_information, original_exception)
         else error_information
     )
     sanitized = cast(dict, {**persisted})
 
-    if not should_store_prompts_and_responses_in_spend_logs():
+    if not stores_prompts:
         for field in ("error_message", "traceback"):
             value = sanitized.get(field)
             if isinstance(value, str):

@@ -3722,6 +3722,9 @@ class TestOneFailureEventPerProxyRequest:
         router = litellm.Router(model_list=deployments, **router_settings)
         monkeypatch.setattr(proxy_server, "llm_router", router)
         monkeypatch.setattr(proxy_server, "master_key", "sk-fixture-master")
+        monkeypatch.setattr(
+            proxy_server, "general_settings", {**proxy_server.general_settings, "store_prompts_in_spend_logs": True}
+        )
         model = deployments[0]["model_name"]
         body = {
             "/v1/chat/completions": {"model": model, "messages": [{"role": "user", "content": "hi"}]},
