@@ -543,6 +543,58 @@ async def test_async_post_call_failure_hook_does_not_clobber_guardrail_info_in_m
 
 
 @pytest.mark.asyncio
+async def test_a_failure_row_names_the_routed_deployment_like_the_success_row() -> None:
+    """
+    /v1/messages and /v1/responses keep the router's deployment, model group and model info in litellm_metadata and
+    leave metadata to the caller, so a failure row written before the request's failure payload was built named the
+    model group, where the success row of the same request names the deployment
+    """
+    routed: Final = {
+        "deployment": "anthropic/claude-sonnet-5-fixture",
+        "model_group": "claude-sonnet-5",
+        "model_info": {"id": "deployment-fixture-id"},
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(timezone.utc),
+        litellm_call_id="routed-call",
+        function_id="routed-call",
+    )
+    logging_obj.update_environment_variables(litellm_params={"litellm_metadata": dict(routed)}, optional_params={})
+    request_data: Final = {
+        "model": "claude-sonnet-5",
+        "metadata": {"user_id": "anthropic-native-metadata", "model_group": "caller-supplied-group"},
+        "litellm_call_id": "routed-call",
+        "litellm_logging_obj": logging_obj,
+    }
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock(return_value=True)
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={**request_data, **_failure_fields_to_lift(request_data)},
+        original_exception=Exception("stream dropped after its first text"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    now: Final = datetime.now(timezone.utc)
+    written: Final = writer.update_database.call_args.kwargs["kwargs"]
+    failure_row: Final = get_logging_payload(kwargs=written, response_obj={}, start_time=now, end_time=now)
+    success_row: Final = get_logging_payload(
+        kwargs={**logging_obj.model_call_details, "completion_start_time": now},
+        response_obj={},
+        start_time=now,
+        end_time=now,
+    )
+    attribution: Final = ("model", "model_group", "model_id")
+    assert [failure_row[field] for field in attribution] == [success_row[field] for field in attribution]
+    assert failure_row["status"] == "failure"
+    assert written["litellm_params"]["metadata"]["user_id"] == "anthropic-native-metadata"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "used_client_oauth_token, custom_llm_provider, expected",
     [(True, "anthropic", True), (True, "bedrock", False), (False, "anthropic", False)],
@@ -4725,9 +4777,9 @@ class _RoutedSpendRows:
         return True
 
 
-async def _routed_messages_rows(
+async def _routed_messages_spend_rows(
     monkeypatch: pytest.MonkeyPatch, fallback_status: int | None
-) -> tuple[tuple[object, ...], ...]:
+) -> tuple[SpendLogsPayload, ...]:
     """
     The spend rows of one streamed /v1/messages call routed to a deployment whose stream is message_start then an
     overloaded error frame, with Anthropic stood in at the HTTP transport, and, where `fallback_status` is set, a
@@ -4816,10 +4868,16 @@ async def _routed_messages_rows(
             ):
                 pass
         await GLOBAL_LOGGING_WORKER.flush()
+    return rows.rows
+
+
+async def _routed_messages_rows(
+    monkeypatch: pytest.MonkeyPatch, fallback_status: int | None
+) -> tuple[tuple[object, ...], ...]:
     return tuple(
         (row["request_id"], row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"])
         + (json.loads(row["metadata"]).get("usage_source"),)
-        for row in rows.rows
+        for row in await _routed_messages_spend_rows(monkeypatch, fallback_status)
     )
 
 
@@ -5364,3 +5422,17 @@ def test_a_sync_chat_stream_with_fallbacks_disabled_keeps_its_record_when_it_tim
             pass
 
     assert _router_attempt_history(logging_obj)[0] == ("dep-primary",)
+
+
+@pytest.mark.asyncio
+async def test_a_routed_messages_failure_row_names_the_fallback_deployment_that_failed_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A fallback hop routes a copy of the request's metadata, so the request's own litellm_metadata still names the
+    first deployment when the fallback fails too. The failure row names the final attempt's deployment
+    """
+    rows: Final = await _routed_messages_spend_rows(monkeypatch, fallback_status=401)
+
+    failure: Final = next(row for row in rows if row["request_id"] == "call-routed")
+    assert (failure["model_group"], failure["model_id"]) == ("claude-fallback", "recovery")

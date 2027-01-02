@@ -1686,6 +1686,22 @@ def _failure_payload_to_lift(
     )
 
 
+_ROUTED_METADATA_FIELDS: Final = ("deployment", "model_group", "model_info")
+
+
+def _final_attempt_routing(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    """The deployment, model group and model info the router stamped on the request's final attempt. A fallback hop
+    routes a copy of the request's metadata, so only the logging object's litellm_params still name them"""
+    bucket: Final = _retry_metadata_bucket(litellm_params)
+    routing: Final = {field: bucket[field] for field in _ROUTED_METADATA_FIELDS if bucket.get(field)}
+    return MappingProxyType(routing) if routing else None
+
+
+def lifted_routing(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """The final attempt's routing ``_failure_fields_to_lift`` put on request_data"""
+    return _as_str_mapping(request_data.get("routed_metadata"))
+
+
 def _failure_fields_to_lift(
     request_data: Mapping[str, object], provider_billed: bool = False, provider_refused: bool = False
 ) -> Mapping[str, object]:
@@ -1693,8 +1709,8 @@ def _failure_fields_to_lift(
     request_data (it is not serialisable), so the caller merges these fields
     onto request_data first: the request start and first-handoff instants for
     duration and preprocessing latency, the call type, recovered or estimated
-    usage for token counts, and the standard logging object for deployment
-    attribution on failed-request spend logs."""
+    usage for token counts, and the standard logging object and the final
+    attempt's routing for deployment attribution on failed-request spend logs."""
     _logging_obj: Final = request_data.get("litellm_logging_obj")
     if _logging_obj is None:
         return _EMPTY_LIFT
@@ -1740,6 +1756,7 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else _usage_to_lift[1]),
         ("standard_logging_object", _failure_payload_to_lift(_logging_obj, _model_call_details, _usage_to_lift)),
+        ("routed_metadata", _final_attempt_routing(_litellm_params)),
         ("billed_failed_attempts", (*_earlier_attempts, *carried_billed_attempts(_model_call_details)) or None),
     )
     _lifted: Final = {key: value for key, value in _entries if value is not None}

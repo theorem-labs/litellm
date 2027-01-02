@@ -63,7 +63,13 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     should_store_prompts_and_responses_in_spend_logs,
     spend_log_frame_error_information,
 )
-from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend, carried_billed_attempts, earlier_read_timeouts
+from litellm.proxy.utils import (
+    BilledFailedAttempt,
+    ProxyUpdateSpend,
+    carried_billed_attempts,
+    earlier_read_timeouts,
+    lifted_routing,
+)
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     CallTypes,
@@ -514,7 +520,8 @@ class _ProxyDBLogger(CustomLogger):
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_data, request_route)
 
         existing_metadata: Final[dict] = request_data.get("metadata", None) or {}
-        existing_metadata.update(_metadata)
+        routing: Final = lifted_routing(cast("Mapping[str, object]", request_data))  # cast-ok: request dict, read only
+        existing_metadata.update({**_metadata, **routing})
 
         litellm_metadata_bucket: Final = request_data.get("litellm_metadata")
         if (
