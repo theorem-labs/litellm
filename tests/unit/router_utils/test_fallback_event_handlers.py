@@ -2294,26 +2294,37 @@ MESSAGES_OPT_IN_FABLE_TIER = {
     "model_info": {"supported_endpoints": ["/v1/messages"]},
 }
 
+AZURE_AI_WILDCARD = {
+    "model_name": "azure_ai/*",
+    "litellm_params": {"model": "azure_ai/*", "api_key": "sk-test", "api_base": "https://fable.services.ai.azure.com"},
+}
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize(
-    "rows",
-    [{"fallbacks": [{"fable-tier": ["opus-target"]}]}, {"default_fallbacks": ["opus-target"]}],
+    "rows_for",
+    [lambda group: {"fallbacks": [{group: ["opus-target"]}]}, lambda group: {"default_fallbacks": ["opus-target"]}],
     ids=["generic-row", "default-fallbacks"],
 )
 @pytest.mark.parametrize(
-    "primary", [FABLE_TIER, MESSAGES_OPT_IN_FABLE_TIER], ids=["anthropic-provider", "messages-opt-in"]
+    ("primary", "group"),
+    [
+        (FABLE_TIER, "fable-tier"),
+        (MESSAGES_OPT_IN_FABLE_TIER, "fable-tier"),
+        (AZURE_AI_WILDCARD, "azure_ai/claude-fable-5"),
+    ],
+    ids=["anthropic-provider", "messages-opt-in", "azure-ai-wildcard"],
 )
-async def test_native_refusal_without_a_category_falls_back_on_generic_rows(stream, rows, primary):
+async def test_native_refusal_without_a_category_falls_back_on_generic_rows(stream, rows_for, primary, group):
     fake = FakeAnthropicUpstream(
         refusal_body=NULL_CATEGORY_REFUSAL_RESPONSE, refusal_frames=NULL_CATEGORY_REFUSAL_STREAM_FRAMES
     )
-    router = Router(model_list=[primary, OPUS_TARGET], **rows)
+    router = Router(model_list=[primary, OPUS_TARGET], **rows_for(group))
 
     with fake.install():
         response = await router.aanthropic_messages(
-            model="fable-tier", max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+            model=group, max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
         )
         body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
 
@@ -2423,7 +2434,10 @@ class FakeContentFilteringResponsesUpstream:
     ],
     ids=["group-generic-row", "star-row", "default-fallbacks", "content-policy-row"],
 )
-async def test_translated_content_filter_refusal_falls_back_where_a_chat_content_filter_does(stream, rows, falls_back):
+@pytest.mark.parametrize("client_kwargs", [{}, {"api_key": "sk-client-supplied"}], ids=["router-key", "client-key"])
+async def test_translated_content_filter_refusal_falls_back_where_a_chat_content_filter_does(
+    stream, rows, falls_back, client_kwargs
+):
     from litellm.types.utils import Choices, ModelResponse
 
     fake = FakeContentFilteringResponsesUpstream()
@@ -2432,7 +2446,11 @@ async def test_translated_content_filter_refusal_falls_back_where_a_chat_content
 
     with fake.install():
         response = await router.aanthropic_messages(
-            model="gpt-group", max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+            model="gpt-group",
+            max_tokens=16,
+            stream=stream,
+            messages=[{"role": "user", "content": "hi"}],
+            **client_kwargs,
         )
         body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
 
@@ -2443,6 +2461,49 @@ async def test_translated_content_filter_refusal_falls_back_where_a_chat_content
         ["/v1/responses", "/v1/messages"] if falls_back else ["/v1/responses"],
         not falls_back,
         falls_back,
+    )
+
+class FakeResponsesOutageUpstream:
+    """The Responses endpoint fails with a 500; Anthropic calls go to a FakeAnthropicUpstream that refuses
+    fable models with a null-category refusal."""
+
+    def __init__(self) -> None:
+        self.anthropic = FakeAnthropicUpstream(
+            refusal_body=NULL_CATEGORY_REFUSAL_RESPONSE, refusal_frames=NULL_CATEGORY_REFUSAL_STREAM_FRAMES
+        )
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(500, json={"error": {"message": "down", "type": "server_error"}}, request=request)
+        return await self.anthropic.send(request, **kwargs)
+
+    def install(self):
+        async def _send(_client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+            return await self.send(request, **kwargs)
+
+        return patch("httpx.AsyncClient.send", new=_send)
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_native_refusal_on_a_hop_after_a_translated_attempt_still_falls_back(stream):
+    fake = FakeResponsesOutageUpstream()
+    router = Router(
+        model_list=[GPT_GROUP, FABLE_TIER, OPUS_TARGET],
+        num_retries=0,
+        fallbacks=[{"gpt-group": ["fable-tier", "opus-target"]}],
+    )
+
+    with fake.install():
+        response = await router.aanthropic_messages(
+            model="gpt-group", max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+        )
+        body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
+
+    assert (fake.anthropic.calls, '"refusal"' in body, "hello" in body) == (
+        ["claude-fable-5", "claude-opus-5"],
+        False,
+        True,
     )
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")

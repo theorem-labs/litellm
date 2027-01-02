@@ -229,6 +229,7 @@ from litellm.router_utils.deployment_pricing import deployment_pricing_models
 from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     AttemptedFallbackTargets,
+    anthropic_messages_translated,
     attempted_retries_for_request,
     call_fallbacks,
     carry_over_pre_routing_selection,
@@ -246,13 +247,13 @@ from litellm.router_utils.fallback_event_handlers import (
     mid_stream_retry_kwargs,
     per_request_fallback_controls,
     pop_request_fallbacks,
+    record_anthropic_messages_translated,
     record_disable_fallbacks,
     record_pre_routing_selection,
     record_retry_attempt,
     reject_non_list_litellm_fallbacks,
     request_fallbacks,
     routed_deployment_id,
-    routed_model_info,
     run_async_fallback,
 )
 from litellm.router_utils.get_retry_from_policy import (
@@ -5664,6 +5665,7 @@ class Router:
                 response_kwargs,
                 surface_for_call(getattr(original_generic_function, "__name__", "")),
             )
+            self._record_anthropic_messages_translation(original_generic_function, kwargs, compacted_input)
             async with self._deployment_slot(deployment=deployment, kwargs=kwargs, parent_otel_span=parent_otel_span):
                 response = await original_generic_function(**compacted_input)
 
@@ -9034,44 +9036,19 @@ class Router:
         )
         return False
 
-    def _answered_by_native_messages_deployment(self, kwargs: Mapping[str, object]) -> bool:
-        """
-        Whether the deployment this request routed to took /v1/messages untranslated, by the same
-        native_anthropic_messages_config test anthropic_messages_handler dispatches on. With no
-        routed deployment to read, the answer counts as native.
-        """
-        from litellm.llms.anthropic.pass_through.messages.handler import (
-            native_anthropic_messages_config,
-        )
-
-        deployment_id: Final = routed_deployment_id(kwargs)
-        deployment: Final = self.get_deployment(deployment_id) if deployment_id is not None else None
-        if deployment is None:
-            return True
-        params: Final = deployment.litellm_params
-        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-            model=params.model,
-            custom_llm_provider=provider_for_generic_call(
-                {"model": params.model, "custom_llm_provider": params.custom_llm_provider}
-            ),
-            api_base=params.api_base,
-            api_key=params.api_key,
-        )
-        return native_anthropic_messages_config(model, custom_llm_provider, routed_model_info(kwargs)) is not None
-
     def _refusal_fallback_available(self, model_group: str, kwargs: Mapping[str, Any]) -> bool:
         """
         Whether a safeguard refusal can actually be recovered by the dispatcher. A configured
         content-policy list is authoritative; with none configured at all, the dispatcher falls
         through to the generic fallbacks lookup, so the gate mirrors that reachability and arms
         on a resolving generic chain (tier first, then the requested group, then "*"). A refusal
-        LiteLLM translated from another provider's answer arms where the chat content_filter gate
-        (_should_raise_content_policy_error) does.
+        from a call LiteLLM translated to another API, as marked at dispatch, arms where the chat
+        content_filter gate (_should_raise_content_policy_error) does.
         """
         if fallbacks_disabled_for_request(kwargs):
             return False
         content_policy_fallbacks: Final = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
-        if content_policy_fallbacks is not None or not self._answered_by_native_messages_deployment(kwargs):
+        if content_policy_fallbacks is not None or anthropic_messages_translated(kwargs):
             return self._has_content_policy_fallback(model_group, kwargs)
         if self._has_default_fallbacks():
             return True
@@ -9174,6 +9151,23 @@ class Router:
         if get_safeguard_refusal_stop_details(response) is None:
             return False
         return self._refusal_fallback_available(model, kwargs)
+
+    @staticmethod
+    def _record_anthropic_messages_translation(
+        original_generic_function: object, kwargs: Mapping[str, object], call: Mapping[str, object]
+    ) -> None:
+        """
+        Mark on the request whether this anthropic_messages dispatch is translated to another API, for
+        both refusal gates. It judges the call as dispatched, so a wildcard deployment's substituted
+        model and a deployment built from a client-supplied credential are judged as the handler sees them.
+        """
+        if getattr(original_generic_function, "__name__", "") != "anthropic_messages":
+            return
+        from litellm.llms.anthropic.pass_through.messages.handler import (
+            anthropic_messages_call_is_translated,
+        )
+
+        record_anthropic_messages_translated(kwargs, anthropic_messages_call_is_translated(call))
 
     def _get_healthy_deployments(self, model: str, parent_otel_span: Span | None):
         _all_deployments: list = []

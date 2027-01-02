@@ -1710,29 +1710,54 @@ def record_retry_attempt(kwargs: Mapping[str, object], attempted_retries: int, m
     bucket[_MID_STREAM_RETRY_BUDGET_KEY] = max_retries
 
 
-def routed_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+def _routed_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     bucket: Final = _request_metadata_bucket(kwargs)
     model_info: Final = bucket.get("model_info") if bucket is not None else None
     return model_info if isinstance(model_info, Mapping) else None
 
 
 def routed_deployment_id(kwargs: Mapping[str, object]) -> str | None:
-    model_info: Final = routed_model_info(kwargs)
+    model_info: Final = _routed_model_info(kwargs)
     deployment_id: Final = model_info.get("id") if model_info is not None else None
     return deployment_id if isinstance(deployment_id, str) else None
 
 
+ANTHROPIC_MESSAGES_TRANSLATED_METADATA_KEY: Final = "_anthropic_messages_translated"
+
+
+def record_anthropic_messages_translated(request_kwargs: Mapping[str, object], translated: bool) -> None:
+    """
+    Write-or-clear whether the call this attempt dispatched translates /v1/messages to another API,
+    for the refusal gate. A retry or fallback hop reuses the request's metadata bucket, so an
+    untranslated dispatch clears the mark an earlier attempt left.
+    """
+    bucket: Final = request_kwargs.get(get_metadata_variable_name_from_kwargs(request_kwargs))
+    if not isinstance(bucket, dict):
+        return
+    if translated:
+        bucket[ANTHROPIC_MESSAGES_TRANSLATED_METADATA_KEY] = True
+    else:
+        bucket.pop(ANTHROPIC_MESSAGES_TRANSLATED_METADATA_KEY, None)
+
+
+def anthropic_messages_translated(kwargs: Mapping[str, object]) -> bool:
+    bucket: Final = _request_metadata_bucket(kwargs)
+    return bucket is not None and bucket.get(ANTHROPIC_MESSAGES_TRANSLATED_METADATA_KEY) is True
+
+
 def carry_over_routed_deployment(live_kwargs: Mapping[str, object], snapshot: Mapping[str, object]) -> None:
     """
-    Copy the deployment this attempt routed to into the snapshot's metadata bucket, which was
-    taken before routing: a same-group retry reads the deployment's own num_retries off it and
-    records which deployment failed.
+    Copy the deployment this attempt routed to, and whether its /v1/messages call was translated,
+    into the snapshot's metadata bucket, which was taken before routing: a same-group retry reads
+    the deployment's own num_retries off it and records which deployment failed, and the stream's
+    refusal gate reads the translation mark.
     """
     snapshot_bucket: Final = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
-    model_info: Final = routed_model_info(live_kwargs)
+    model_info: Final = _routed_model_info(live_kwargs)
     if not isinstance(snapshot_bucket, dict) or model_info is None:
         return
     snapshot_bucket["model_info"] = dict(model_info)
+    record_anthropic_messages_translated(snapshot, anthropic_messages_translated(live_kwargs))
 
 
 DISABLE_FALLBACKS_METADATA_KEY: Final = "_disable_fallbacks"
