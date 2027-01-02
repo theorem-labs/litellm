@@ -86,21 +86,39 @@ ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
     }
 )
 
+_ANTHROPIC_ERROR_FRAME_ATTR: Final = "_litellm_anthropic_error_frame"
+
 
 def anthropic_error_frame_exception(error_type: str, message: str, status_code: int, model: str) -> Exception:
     """The exception the pre-stream mapping raises for an HTTP answer carrying this frame's body and status, so a
     retry policy's per-class budget governs an `event: error` frame the way it governs the same error before the
     stream opened: an overloaded frame is the InternalServerError a real 529 answer is, whatever status the frame
-    map gives it."""
+    map gives it. The exception carries the frame itself, which ``anthropic_error_frame_of`` reads back."""
     from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 
+    frame: Final = (error_type, message, status_code)
     frame_body: Final = json.dumps({"type": "error", "error": {"type": error_type, "message": message}})
     frame_error: Final = AnthropicError(status_code=status_code, message=frame_body)
     try:
         exception_type(model=model, original_exception=frame_error, custom_llm_provider="anthropic")
     except Exception as raised:  # noqa: BLE001  # exception_type hands the mapped error back by raising it
-        return raised
-    return frame_error
+        return _with_error_frame(raised, frame)
+    return _with_error_frame(frame_error, frame)
+
+
+def _with_error_frame(exception: Exception, frame: tuple[str, str, int]) -> Exception:
+    setattr(exception, _ANTHROPIC_ERROR_FRAME_ATTR, frame)
+    return exception
+
+
+def anthropic_error_frame_of(exception: BaseException | None) -> tuple[str, str, int] | None:
+    """The ``(error_type, message, status_code)`` of the `event: error` frame ``anthropic_error_frame_exception`` built
+    this exception from, or None for an exception no frame raised."""
+    match getattr(exception, _ANTHROPIC_ERROR_FRAME_ATTR, None):
+        case (str() as error_type, str() as message, int() as status_code):
+            return error_type, message, status_code
+        case _:
+            return None
 
 
 _BEDROCK_VERSION_SUFFIX_RE: Final = re.compile(r"-v\d+(?::\d+)?$")

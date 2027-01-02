@@ -14,9 +14,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure, StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import ParkedStreamFailure
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.llms.anthropic.common_utils import AnthropicError
+from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception, anthropic_error_frame_of
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
@@ -179,6 +179,24 @@ class PassThroughStreamingHandler:
             relayed_to_client=bool(raw_bytes) if relayed_to_client is None else relayed_to_client,
         )
         await litellm_logging_obj.log_forwarded_stream_failure(exception)
+
+    @staticmethod
+    def anthropic_stream_ending_failure(forwarded_failure: object, raw_bytes: Sequence[bytes]) -> Exception | None:
+        """The failure an Anthropic stream's end logs for the failure its router forwarded on an `event: error` frame.
+        The stream's last whole frame decides, as it decides the spend row's mark: a stream that went past the frame,
+        or whose error frame is not whole, logs its success, and a stream that ends on an error frame logs the failure
+        of that frame."""
+        if not isinstance(forwarded_failure, Exception):
+            return None
+        error_ending: Final = PassThroughStreamingHandler._anthropic_error_ending(b"".join(raw_bytes))
+        if error_ending is None:
+            return None
+        if anthropic_error_frame_of(forwarded_failure) == error_ending:
+            return forwarded_failure
+        forwarded_model: Final = getattr(forwarded_failure, "model", None)
+        return anthropic_error_frame_exception(
+            *error_ending, forwarded_model if isinstance(forwarded_model, str) else ""
+        )
 
     @staticmethod
     def _enqueue_end_of_stream_logging(
@@ -498,10 +516,14 @@ class PassThroughStreamingHandler:
             # upstream exceptions log a failure instead (LIT-3798).
             if (
                 getattr(litellm_logging_obj, "_on_deferred_stream_complete", None) is not None
-                and not isinstance(getattr(litellm_logging_obj, "_forwarded_stream_failure", None), Exception)
+                and PassThroughStreamingHandler.anthropic_stream_ending_failure(
+                    getattr(litellm_logging_obj, "_forwarded_stream_failure", None), raw_bytes
+                )
+                is None
                 and raw_bytes
                 and response.status_code < 400
             ):
+                litellm_logging_obj.take_forwarded_stream_failure()
                 logging_scheduled = True
                 bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
                 litellm_logging_obj._deferred_stream_complete_args = (_build_logging_coroutine(),)
@@ -560,7 +582,9 @@ class PassThroughStreamingHandler:
                 PassThroughStreamingHandler._enqueue_end_of_stream_logging(
                     litellm_logging_obj=litellm_logging_obj,
                     stream=stream,
-                    forwarded_failure=litellm_logging_obj.take_forwarded_stream_failure(),
+                    forwarded_failure=PassThroughStreamingHandler.anthropic_stream_ending_failure(
+                        litellm_logging_obj.take_forwarded_stream_failure(), raw_bytes
+                    ),
                     build_failure_logging=_build_forwarded_failure_logging,
                     build_success_logging=_build_logging_coroutine,
                 )
@@ -706,21 +730,9 @@ class PassThroughStreamingHandler:
         the spend log would not read is no mark at all, so an empty metadata leaves the stream unmarked. The frame's
         message is a provider string, so it goes, as the provider sent it, through the same spend-log sanitizing and
         traceback suppression the proxy's own failure writer applies before storing one."""
-        from litellm.proxy.spend_tracking.spend_log_error_logger import should_suppress_spend_log_tracebacks
-        from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+        from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_frame_error_information
 
-        error_type, message, status_code = error_ending
-        frame_error: Final = AnthropicError(status_code=status_code, message=message)
-        raw_information: Final = {
-            **StandardLoggingPayloadSetup.get_error_information(original_exception=frame_error),
-            "error_class": error_type,
-        }
-        if should_suppress_spend_log_tracebacks():
-            raw_information.pop("traceback", None)
-        error_information: Final = sanitize_error_information_for_spend_logs(
-            raw_information,  # pyright: ignore[reportArgumentType]  # the error information dict with the frame's own error class
-            original_exception=frame_error,
-        )
+        error_information: Final = spend_log_frame_error_information(error_ending)
         litellm_params: Final = litellm_logging_obj.model_call_details.get("litellm_params")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.model_call_details is an untyped request dict
         if not isinstance(litellm_params, Mapping):
             return

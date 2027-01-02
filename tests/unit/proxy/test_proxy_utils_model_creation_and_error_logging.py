@@ -4817,7 +4817,8 @@ class TestOneFailureEventPerProxyRequest:
         (failure,) = run.events.failures
         assert "the provider ended the stream" in str(failure[1])
         final_row, *earlier_attempt_rows = run.rows
-        assert (final_row, run.events.successes) == (failure, 0)
+        frame_type: Final = "invalid_request_error" if ending == "rejected after a retried drop" else "overloaded_error"
+        assert (final_row, run.events.successes) == ((frame_type, _PROVIDER_ENDED_THE_STREAM, *failure[2:]), 0)
         relayed: Final = _text_relayed_before_the_error_frame(run.reply.text)
         assert relayed == ("" if ending == "rejected after a retried drop" else "partial reply")
         placeholder_output_tokens: Final = 1
@@ -4924,7 +4925,7 @@ class TestOneFailureEventPerProxyRequest:
         assert _PROVIDER_ENDED_THE_STREAM in run.reply.text
         (failure,) = run.events.failures
         assert _PROVIDER_ENDED_THE_STREAM in str(failure[1])
-        assert (run.rows, run.events.successes) == ([failure], 0)
+        assert (run.rows, run.events.successes) == ([("overloaded_error", _PROVIDER_ENDED_THE_STREAM, *failure[2:])], 0)
         relayed: Final = _text_relayed_before_the_error_frame(run.reply.text)
         assert relayed == ("" if ending == "overloaded before content" else "partial reply")
         placeholder_output_tokens: Final = 1
@@ -4951,7 +4952,7 @@ class TestOneFailureEventPerProxyRequest:
 
         assert INCOMPLETE_STREAM_ERROR_MESSAGE in run.reply.text
         (failure,) = run.events.failures
-        assert (run.rows, run.events.successes) == ([failure], 0)
+        assert (run.rows, run.events.successes) == ([("api_error", INCOMPLETE_STREAM_ERROR_MESSAGE, *failure[2:])], 0)
         _, _, total_tokens, response_cost = failure
         assert isinstance(total_tokens, int) and isinstance(response_cost, float)
         output_tokens: Final = total_tokens - input_tokens
