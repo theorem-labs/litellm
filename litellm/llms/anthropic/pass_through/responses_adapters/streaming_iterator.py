@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import anyio
-from pydantic import ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from litellm import verbose_logger
 from litellm._logging import redact_internal_details_from_client_message
@@ -32,6 +32,7 @@ from litellm.responses.streaming_iterator import (
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseAPIUsage
+from litellm.types.utils import Usage
 
 from .transformation import (
     REASONING_SUMMARY_PART_SEPARATOR,
@@ -43,10 +44,12 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import ResponseIncompleteEvent
 
 
-def _responses_usage(raw_usage: object) -> ResponseAPIUsage | Mapping[str, object] | None:
-    if isinstance(raw_usage, ResponseAPIUsage):
+def _responses_usage(raw_usage: object) -> ResponseAPIUsage | Usage | Mapping[str, object] | None:
+    if isinstance(raw_usage, (ResponseAPIUsage, Usage)):
         return raw_usage
-    usage_fields: Final = validated_object_mapping(raw_usage)
+    usage_fields: Final = validated_object_mapping(
+        raw_usage.model_dump() if isinstance(raw_usage, BaseModel) else raw_usage
+    )
     if usage_fields is None:
         return None
     return MappingProxyType({key: value for key, value in usage_fields.items() if isinstance(key, str)})

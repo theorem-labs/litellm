@@ -5851,7 +5851,9 @@ class Router:
                         if not has_generated_content and error_event is None
                         else None
                     )
-                    if refusal_stop_details is not None and self._refusal_fallback_available(model, initial_kwargs):
+                    if refusal_stop_details is not None and self._refusal_fallback_available(
+                        model, initial_kwargs, refusal_stop_details
+                    ):
                         refusal_error = safeguard_refusal_error(model=model, stop_details=refusal_stop_details)
                         raise MidStreamFallbackError(
                             message=refusal_error.message,
@@ -9033,18 +9035,24 @@ class Router:
         )
         return False
 
-    def _refusal_fallback_available(self, model_group: str, kwargs: Mapping[str, Any]) -> bool:
+    def _refusal_fallback_available(
+        self, model_group: str, kwargs: Mapping[str, Any], stop_details: Mapping[str, object]
+    ) -> bool:
         """
         Whether a safeguard refusal can actually be recovered by the dispatcher. A configured
         content-policy list is authoritative; with none configured at all, the dispatcher falls
         through to the generic fallbacks lookup, so the gate mirrors that reachability and arms
-        on a resolving generic chain (tier first, then the requested group, then "*").
+        on a resolving generic chain (tier first, then the requested group, then "*"). A refusal
+        translated from another provider's content filter carries no category and, like the chat
+        content_filter gate, arms only on content-policy rows.
         """
         if fallbacks_disabled_for_request(kwargs):
             return False
         content_policy_fallbacks: Final = kwargs.get("content_policy_fallbacks", self.content_policy_fallbacks)
         if content_policy_fallbacks is not None:
             return self._has_content_policy_fallback(model_group, kwargs)
+        if stop_details.get("category") is None:
+            return False
         if self._has_default_fallbacks():
             return True
         fallbacks: Final = request_fallbacks(
@@ -9143,9 +9151,10 @@ class Router:
 
         if getattr(original_generic_function, "__name__", "") != "anthropic_messages":
             return False
-        if get_safeguard_refusal_stop_details(response) is None:
+        refusal_details: Final = get_safeguard_refusal_stop_details(response)
+        if refusal_details is None:
             return False
-        return self._refusal_fallback_available(model, kwargs)
+        return self._refusal_fallback_available(model, kwargs, refusal_details)
 
     def _get_healthy_deployments(self, model: str, parent_otel_span: Span | None):
         _all_deployments: list = []

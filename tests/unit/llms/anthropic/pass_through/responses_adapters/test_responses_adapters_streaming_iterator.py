@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import anyio
 import pytest
+from openai.types.responses import ResponseUsage
+from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
@@ -29,6 +31,7 @@ from litellm.types.llms.openai import (
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
 )
+from litellm.types.utils import Usage
 
 
 def _armed_logging_obj(on_stream_failure):
@@ -435,6 +438,28 @@ class TestResponseCompletedUsage:
             "cache_creation_input_tokens": 10,
             "cache_read_input_tokens": 4004,
         }
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            pytest.param(Usage(prompt_tokens=11, completion_tokens=7, total_tokens=18), id="litellm-usage"),
+            pytest.param(
+                ResponseUsage(
+                    input_tokens=11,
+                    input_tokens_details=InputTokensDetails(cached_tokens=0),
+                    output_tokens=7,
+                    output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+                    total_tokens=18,
+                ),
+                id="openai-sdk-response-usage",
+            ),
+        ],
+    )
+    def test_terminal_usage_object_of_another_type_still_reaches_the_client(self, usage):
+        response = SimpleNamespace(status="completed", output=[], usage=usage)
+        chunks = _process_all([{"type": "response.completed", "response": response}])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert (message_delta["usage"]["input_tokens"], message_delta["usage"]["output_tokens"]) == (11, 7)
 
 
 class TestRefusalStreamEvents:

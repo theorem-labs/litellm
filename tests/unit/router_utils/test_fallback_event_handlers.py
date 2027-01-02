@@ -2287,9 +2287,14 @@ def test_refusal_fallback_available_arms_on_generic_rows_only_without_content_po
     router = Router(model_list=[FABLE_TIER, OPUS_TARGET], fallbacks=[{"tier-group": ["opus-target"]}])
     stamped = {"litellm_metadata": {PRE_ROUTING_SELECTED_MODEL_KEY: "tier-group"}}
 
-    assert router._refusal_fallback_available("router-group", stamped) is True
-    assert router._refusal_fallback_available("router-group", {}) is False
-    assert router._refusal_fallback_available("router-group", {"content_policy_fallbacks": [{"other": ["x"]}]}) is False
+    assert router._refusal_fallback_available("router-group", stamped, REFUSAL_RESPONSE["stop_details"]) is True
+    assert router._refusal_fallback_available("router-group", {}, REFUSAL_RESPONSE["stop_details"]) is False
+    assert (
+        router._refusal_fallback_available(
+            "router-group", {"content_policy_fallbacks": [{"other": ["x"]}]}, REFUSAL_RESPONSE["stop_details"]
+        )
+        is False
+    )
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_chat_content_filter_gate_unchanged_by_generic_rows():
@@ -2301,6 +2306,82 @@ def test_chat_content_filter_gate_unchanged_by_generic_rows():
     response = ModelResponse(choices=[Choices(finish_reason="content_filter")])
 
     assert router._should_raise_content_policy_error(model="fable-tier", response=response, kwargs={}) is False
+
+_CONTENT_FILTERED_RESPONSE: dict[str, Any] = {
+    "id": "resp_filtered",
+    "object": "response",
+    "created_at": 0,
+    "model": "gpt-5.2",
+    "status": "incomplete",
+    "incomplete_details": {"reason": "content_filter"},
+    "output": [],
+    "usage": {"input_tokens": 11, "output_tokens": 0, "total_tokens": 11},
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+_CONTENT_FILTERED_FRAMES: tuple[bytes, ...] = (
+    _sse(
+        "response.created",
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {**_CONTENT_FILTERED_RESPONSE, "status": "in_progress", "incomplete_details": None},
+        },
+    ),
+    _sse(
+        "response.incomplete",
+        {"type": "response.incomplete", "sequence_number": 1, "response": _CONTENT_FILTERED_RESPONSE},
+    ),
+)
+
+GPT_GROUP = {"model_name": "gpt-group", "litellm_params": {"model": "openai/gpt-5.2", "api_key": "sk-test"}}
+
+class FakeContentFilteringResponsesUpstream:
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        self.paths.append(request.url.path)
+        filtered = request.url.path.endswith("/responses")
+        if json.loads(request.content or b"{}").get("stream"):
+            return httpx.Response(
+                200,
+                stream=_FrameStream(_CONTENT_FILTERED_FRAMES if filtered else OK_STREAM_FRAMES),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        return httpx.Response(200, json=_CONTENT_FILTERED_RESPONSE if filtered else OK_RESPONSE, request=request)
+
+    def install(self):
+        async def _send(_client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+            return await self.send(request, **kwargs)
+
+        return patch("httpx.AsyncClient.send", new=_send)
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("fallbacks", (["/v1/responses"], True, False)),
+        ("content_policy_fallbacks", (["/v1/responses", "/v1/messages"], False, True)),
+    ],
+    ids=["generic-row", "content-policy-row"],
+)
+async def test_translated_content_filter_refusal_falls_back_only_on_content_policy_rows(stream, row, expected):
+    fake = FakeContentFilteringResponsesUpstream()
+    router = Router(model_list=[GPT_GROUP, OPUS_TARGET], **{row: [{"gpt-group": ["opus-target"]}]})
+
+    with fake.install():
+        response = await router.aanthropic_messages(
+            model="gpt-group", max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+        )
+        body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
+
+    assert (fake.paths, '"stop_reason": "refusal"' in body, "hello" in body) == expected
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio

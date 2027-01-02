@@ -4114,11 +4114,12 @@ def test_refusal_on_the_last_fallback_hop_is_returned_instead_of_raised():
         "attempted_targets": attempted,
         "metadata": {"model_group": "fb2", "original_model_group": "primary"},
     }
+    native_refusal: Final = {"type": "refusal", "category": "cyber", "explanation": None}
 
-    assert router._refusal_fallback_available("fb2", kwargs) is False
+    assert router._refusal_fallback_available("fb2", kwargs, native_refusal) is False
     assert (
         router._refusal_fallback_available(
-            "fb1", {"metadata": {"model_group": "fb1", "original_model_group": "primary"}}
+            "fb1", {"metadata": {"model_group": "fb1", "original_model_group": "primary"}}, native_refusal
         )
         is True
     )
