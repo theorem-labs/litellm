@@ -3930,7 +3930,7 @@ class TestAMessagesStreamRetryBillsTheReplacedAttemptOnItsOwnRow:
     ) -> None:
         run = await self._run(monkeypatch, provider, drain_in_reverse)
 
-        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "InternalServerError", self.FRAME_MESSAGE)
+        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "overloaded_error", self.FRAME_MESSAGE)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("drain_in_reverse", [False, True])
@@ -3982,7 +3982,7 @@ class TestAMessagesStreamRetryBillsTheReplacedAttemptOnItsOwnRow:
         run = await self._run(monkeypatch, "bedrock invoke", drain_in_reverse, frame_then_drop)
 
         assert dropped.is_set()
-        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "InternalServerError", self.FRAME_MESSAGE)
+        await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "overloaded_error", self.FRAME_MESSAGE)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("provider", ["anthropic", "bedrock invoke"])
@@ -5019,7 +5019,7 @@ class TestOneFailureEventPerProxyRequest:
         assert _FLAGGED in str(failure[1])
         final_row, first_attempt_row = run.rows
         assert (final_row, run.events.successes) == (failure, 0)
-        assert first_attempt_row[0] == "InternalServerError"
+        assert first_attempt_row[0] == "api_error"
         assert "first attempt failed" in str(first_attempt_row[1])
         assert first_attempt_row[2:] == failure[2:]
 
