@@ -2565,3 +2565,43 @@ def test_azure_responses_failure_logs_its_status() -> None:
         exception_type(model="gpt-5.6", original_exception=upstream.value, custom_llm_provider="azure")
 
     assert StandardLoggingPayloadSetup.get_error_information(original_exception=caught.value)["error_code"] == "400"
+
+
+def _gemini_reply(failure: Literal["read timeout", "503"]) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        if failure == "read timeout":
+            raise httpx.ReadTimeout("the provider took too long to answer", request=request)
+        return httpx.Response(503, json={"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}})
+
+    return reply
+
+
+async def _gemini_failure(failure: Literal["read timeout", "503"], sync_mode: bool) -> BaseException:
+    transport: Final = httpx.MockTransport(_gemini_reply(failure))
+    model: Final = "gemini/gemini-3.8-flash"
+    messages: Final = [{"role": "user", "content": "ping"}]
+    if sync_mode:
+        sync_client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+        with pytest.raises(openai.APIError) as sync_caught:
+            litellm.completion(model=model, messages=messages, api_key="fake", client=sync_client)
+        return sync_caught.value
+    async_client: Final = AsyncHTTPHandler(transport=transport)
+    with pytest.raises(openai.APIError) as async_caught:
+        await litellm.acompletion(model=model, messages=messages, api_key="fake", client=async_client)
+    return async_caught.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_timeout_raised_by_the_shared_httpx_handler_names_the_calling_provider_and_model(
+    sync_mode: bool,
+) -> None:
+    """The httpx handler serves every provider, so the Timeout it raises is named for the call it timed out on, like
+    any other error of that call, and a failure row built from it names the deployment's real provider"""
+    timeout: Final = await _gemini_failure("read timeout", sync_mode)
+    server_error: Final = await _gemini_failure("503", sync_mode)
+
+    assert isinstance(timeout, litellm.Timeout)
+    assert isinstance(server_error, litellm.ServiceUnavailableError)
+    assert (timeout.llm_provider, timeout.model) == (server_error.llm_provider, server_error.model)
+    assert timeout.llm_provider == LlmProviders.GEMINI.value

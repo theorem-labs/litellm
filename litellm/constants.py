@@ -607,6 +607,7 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS: Final[float] = 6000.0
 # deadline and connect handshake (see ``http_handler`` cached handler paths).
 COMPLETION_HTTP_FALLBACK_SECONDS: Final[float] = 600.0
 HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS: Final[float] = 5.0
+HTTP_HANDLER_LLM_PROVIDER: Final = "litellm-httpx-handler"
 SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS: Final[float] = float(
     os.getenv("SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS", "5.0")
 )
