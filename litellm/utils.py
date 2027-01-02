@@ -1253,7 +1253,12 @@ def function_setup(
             messages = file_checksum
         elif call_type == CallTypes.aspeech.value or call_type == CallTypes.speech.value:
             messages = kwargs.get("input", "speech")
-        elif call_type == CallTypes.aresponses.value or call_type == CallTypes.responses.value:
+        elif call_type in (
+            CallTypes.aresponses.value,
+            CallTypes.responses.value,
+            "acompact_responses",
+            "compact_responses",
+        ):
             # Handle both 'input' (standard Responses API) and 'messages' (Cursor chat format)
             messages = (
                 args[0] if len(args) > 0 else kwargs.get("input") or kwargs.get("messages", "default-message-value")

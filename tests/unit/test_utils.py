@@ -6818,6 +6818,17 @@ def test_function_setup_without_a_prompt_leaves_the_missing_prompt_to_request_va
     assert _logged_request_messages(original_function, model="gpt-4o") is None
 
 
+@pytest.mark.parametrize("original_function", ("acompact_responses", "compact_responses"))
+def test_function_setup_logs_the_compact_input_as_the_request(original_function: str) -> None:
+    conversation: Final = [
+        {"role": "user", "content": "plan a three step rollout"},
+        {"role": "assistant", "content": "stage, canary, then everyone"},
+        {"role": "user", "content": "compact this before the next turn"},
+    ]
+
+    assert _logged_request_messages(original_function, input=conversation) == conversation
+
+
 def test_search_with_a_mixed_type_query_list_still_reaches_its_own_validation_error() -> None:
     mixed_query: Final = cast(list[str], ["Eiffel Tower", 7])  # cast-ok: the invalid list is the point of the test
 
