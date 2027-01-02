@@ -679,6 +679,13 @@ def _request_logging(kwargs: Mapping[str, object]) -> LiteLLMLogging | None:
     return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
 
 
+def _logged_llm_provider(logging_obj: LiteLLMLogging | None) -> str | None:
+    if logging_obj is None:
+        return None
+    llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Logging.model_call_details is an untyped request dict
+    return llm_provider if isinstance(llm_provider, str) and llm_provider else None
+
+
 def _defer_failure_logging_to_request_end(kwargs: Mapping[str, object]) -> None:
     logging_obj: Final = _request_logging(kwargs)
     if logging_obj is not None:
@@ -691,7 +698,11 @@ def _forward_error_frame_failure(
     if logging_obj is None:
         return
     error_type, message, status_code = error_event
-    logging_obj.forward_stream_failure(anthropic_error_frame_exception(error_type, message, status_code, model_group))
+    logging_obj.forward_stream_failure(
+        anthropic_error_frame_exception(
+            error_type, message, status_code, model_group, llm_provider=_logged_llm_provider(logging_obj)
+        )
+    )
 
 
 async def _log_unclaimed_forwarded_failure(logging_obj: LiteLLMLogging | None) -> None:
@@ -6108,7 +6119,9 @@ class Router:
         error_type, message, status_code = error_event
         if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
             return None
-        frame_error: Final = anthropic_error_frame_exception(error_type, message, status_code, model_group)
+        frame_error: Final = anthropic_error_frame_exception(
+            error_type, message, status_code, model_group, llm_provider=_logged_llm_provider(_request_logging(kwargs))
+        )
         budget, _ = self._anthropic_messages_retry_budget(frame_error, kwargs)
         if budget > attempted_retries_for_request(kwargs):
             return frame_error

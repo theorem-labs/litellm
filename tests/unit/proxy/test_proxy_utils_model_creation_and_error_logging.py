@@ -3732,6 +3732,13 @@ class TestAMessagesStreamRetryBillsTheReplacedAttemptOnItsOwnRow:
         }
 
     @classmethod
+    def _served_by(cls, provider: str) -> str:
+        """The provider the deployment's model names, which a row built for one of its attempts names too."""
+        litellm_params: Final = cls._deployment(provider, "dep-1")["litellm_params"]
+        assert isinstance(litellm_params, dict)
+        return str(litellm_params["model"]).split("/", 1)[0]
+
+    @classmethod
     def _stream_events(cls, input_tokens: int, output_tokens: int | None) -> tuple[dict[str, object], ...]:
         message: Final = {
             "id": "msg_replaced" if output_tokens is None else "msg_retried",
@@ -3928,9 +3935,13 @@ class TestAMessagesStreamRetryBillsTheReplacedAttemptOnItsOwnRow:
     async def test_the_replaced_attempt_is_billed_once_on_its_own_attempt_row_beside_the_retrys_success(
         self, monkeypatch: pytest.MonkeyPatch, provider: str, drain_in_reverse: bool
     ) -> None:
+        import json
+
         run = await self._run(monkeypatch, provider, drain_in_reverse)
 
         await self._assert_replaced_attempt_billed_once_on_its_own_row(run, "overloaded_error", self.FRAME_MESSAGE)
+        replaced: Final = next(row for row in run.payloads if str(row["request_id"]).endswith("-attempt-0"))
+        assert json.loads(replaced["metadata"])["error_information"]["llm_provider"] == self._served_by(provider)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("drain_in_reverse", [False, True])
@@ -4007,6 +4018,22 @@ class TestAMessagesStreamRetryBillsTheReplacedAttemptOnItsOwnRow:
             1,
         )
         assert self.DROP_MESSAGE in json.loads(row["metadata"])["error_information"]["error_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["anthropic", "bedrock invoke"])
+    async def test_an_error_frame_no_retry_replaces_logs_the_requests_failure_under_the_serving_provider(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str
+    ) -> None:
+        import json
+
+        run = await self._run(monkeypatch, provider, False, num_retries=0)
+
+        assert run.events.successes == []
+        assert len(run.events.failures) == 1
+        [row] = run.payloads
+        error_information: Final = json.loads(row["metadata"])["error_information"]
+        assert (row["status"], error_information["error_class"]) == ("failure", "overloaded_error")
+        assert error_information["llm_provider"] == self._served_by(provider)
 
 
 class TestPrismaClientTokenAuthBehindThePool:

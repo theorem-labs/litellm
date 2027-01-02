@@ -2261,13 +2261,16 @@ def test_the_mark_lands_in_the_litellm_metadata_bucket_the_spend_log_reads_first
 
 
 def test_a_stream_that_ends_on_another_error_frame_logs_the_failure_of_its_last_frame() -> None:
-    forwarded: Final = anthropic_error_frame_exception("overloaded_error", "the router read this", 503, "claude-test")
+    forwarded: Final = anthropic_error_frame_exception(
+        "overloaded_error", "the router read this", 503, "claude-test", llm_provider="bedrock"
+    )
 
     ending: Final = PassThroughStreamingHandler.anthropic_stream_ending_failure(
         forwarded, (_MESSAGE_OPENING, _API_ERROR_FRAME)
     )
 
     assert anthropic_error_frame_of(ending) == ("api_error", "the deployment answered api_error", 500)
+    assert getattr(ending, "llm_provider", None) == "bedrock", "the last frame's failure keeps the serving provider"
 
 
 def test_a_stream_that_ends_on_the_forwarded_frame_logs_the_forwarded_failure_itself() -> None:

@@ -194,8 +194,11 @@ class PassThroughStreamingHandler:
         if anthropic_error_frame_of(forwarded_failure) == error_ending:
             return forwarded_failure
         forwarded_model: Final = getattr(forwarded_failure, "model", None)
+        forwarded_provider: Final = getattr(forwarded_failure, "llm_provider", None)
         return anthropic_error_frame_exception(
-            *error_ending, forwarded_model if isinstance(forwarded_model, str) else ""
+            *error_ending,
+            forwarded_model if isinstance(forwarded_model, str) else "",
+            llm_provider=forwarded_provider if isinstance(forwarded_provider, str) else None,
         )
 
     @staticmethod
