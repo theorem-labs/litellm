@@ -7,9 +7,11 @@ from types import MappingProxyType
 from typing import Final, Protocol, cast
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import _ENABLE_SECRET_REDACTION, redact_string, verbose_logger
+from litellm.constants import HTTP_HANDLER_LLM_PROVIDER
 from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
     build_bug_report,
@@ -256,6 +258,23 @@ class _ProviderHTTPException(Protocol):
     llm_provider: str
 
 
+_ERROR_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+def _openai_cyber_policy_body(original_exception: _ProviderHTTPException) -> Mapping[str, object] | None:
+    raw_body: Final[object] = getattr(original_exception, "body", None)
+    try:
+        body: Final = (
+            _ERROR_BODY_ADAPTER.validate_python(raw_body)
+            if raw_body is not None
+            else _ERROR_BODY_ADAPTER.validate_json(getattr(original_exception, "message", ""))
+        )
+        error: Final = _ERROR_BODY_ADAPTER.validate_python(body.get("error", body))
+    except ValidationError:
+        return None
+    return error if error.get("code") == "cyber_policy" else None
+
+
 def _litellm_proxy_response(
     original_exception: _ProviderHTTPException, custom_llm_provider: str
 ) -> httpx.Response | None:
@@ -284,6 +303,15 @@ def _map_openai_exception(
     extra_information: str,
 ) -> None:
     response: Final = _litellm_proxy_response(original_exception, custom_llm_provider)
+    if (cyber_policy_body := _openai_cyber_policy_body(original_exception)) is not None:
+        raise ContentPolicyViolationError(
+            message=f"ContentPolicyViolationError: {exception_provider} - {original_exception}",
+            llm_provider=custom_llm_provider,
+            model=model,
+            response=response,
+            litellm_debug_info=extra_information,
+            body=dict(cyber_policy_body),
+        )
     # custom_llm_provider is openai, make it OpenAI
     message = get_error_message(error_obj=original_exception)
     if message is None:
@@ -2404,6 +2432,24 @@ def _is_guardrail_block(original_exception: Exception) -> bool:
     return is_guardrail_intervention(original_exception)
 
 
+def _named_for_the_call(exception: Exception, model: object, custom_llm_provider: object) -> Exception:
+    """The httpx handler serves every provider, so the Timeout it raises takes the provider and model of the call"""
+    if not (
+        isinstance(exception, Timeout)
+        and exception.llm_provider == HTTP_HANDLER_LLM_PROVIDER
+        and isinstance(custom_llm_provider, str)
+        and custom_llm_provider
+    ):
+        return exception
+    return Timeout(
+        message=exception.message.removeprefix("litellm.Timeout: "),
+        model=model,
+        llm_provider=custom_llm_provider,
+        headers=exception.headers,
+        exception_status_code=exception.status_code,
+    ).with_traceback(exception.__traceback__)
+
+
 def exception_type(
     model,
     original_exception,
@@ -2413,7 +2459,7 @@ def exception_type(
 ):
     """Maps an LLM Provider Exception to OpenAI Exception Format"""
     if any(isinstance(original_exception, exc_type) for exc_type in litellm.LITELLM_EXCEPTION_TYPES):
-        return original_exception
+        return _named_for_the_call(original_exception, model, custom_llm_provider)
     if _is_guardrail_block(original_exception):
         return original_exception
     if isinstance(original_exception, ImportError) and (

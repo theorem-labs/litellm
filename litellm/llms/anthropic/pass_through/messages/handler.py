@@ -7,7 +7,7 @@
 
 import asyncio
 import contextvars
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
 from functools import partial
 from typing import Any, Final, cast
 
@@ -33,7 +33,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager, client
 
 from ..adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
@@ -47,11 +47,18 @@ from .utils import (
     thinking_pinned_after_drops,
 )
 
-__all__ = ("anthropic_messages", "anthropic_messages_handler")
+__all__ = (
+    "anthropic_messages",
+    "anthropic_messages_call_is_translated",
+    "anthropic_messages_handler",
+    "native_anthropic_messages_config",
+)
 
 # Providers that are routed directly to the OpenAI Responses API instead of
 # going through chat/completions.
 _RESPONSES_API_PROVIDERS: Final = frozenset({"openai"})
+
+_LLM_PROVIDER_VALUES: Final = frozenset(provider.value for provider in LlmProviders)
 
 
 def _bridges_to_responses_api(model: str, custom_llm_provider: str) -> bool:
@@ -111,6 +118,51 @@ def _deployment_passes_through_anthropic_messages(model_info: object) -> bool:
 
 def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
+
+
+def native_anthropic_messages_config(
+    model: str, custom_llm_provider: str | None, model_info: object
+) -> BaseAnthropicMessagesConfig | None:
+    """The config that sends /v1/messages to the deployment untranslated, or None when LiteLLM translates the
+    request to chat completions or the Responses API. ``model`` and ``custom_llm_provider`` are what
+    get_llm_provider resolved for the deployment, ``model_info`` is the deployment's own."""
+    provider_config: Final = (
+        ProviderConfigManager.get_provider_anthropic_messages_config(
+            model=model, provider=LlmProviders(custom_llm_provider)
+        )
+        if custom_llm_provider is not None and custom_llm_provider in _LLM_PROVIDER_VALUES
+        else None
+    )
+    if provider_config is not None or not _deployment_passes_through_anthropic_messages(model_info):
+        return provider_config
+    from litellm.llms.openai_like.messages.transformation import (
+        OpenAILikeAnthropicMessagesConfig,
+    )
+
+    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+
+
+def anthropic_messages_call_is_translated(call: Mapping[str, object]) -> bool:
+    """Whether anthropic_messages, called with these keyword arguments, translates the request to chat completions
+    or the Responses API, resolved through get_llm_provider and native_anthropic_messages_config the way
+    anthropic_messages_handler resolves them. A call whose provider does not resolve fails before it answers, and
+    counts as untranslated."""
+    model: Final = call.get("model")
+    custom_llm_provider: Final = call.get("custom_llm_provider")
+    api_base: Final = call.get("api_base")
+    api_key: Final = call.get("api_key")
+    if not isinstance(model, str):
+        return False
+    try:
+        resolved_model, resolved_provider, _, _ = litellm.get_llm_provider(
+            model=model,
+            custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+            api_key=api_key if isinstance(api_key, str) else None,
+        )
+    except litellm.BadRequestError:
+        return False
+    return native_anthropic_messages_config(resolved_model, resolved_provider, call.get("model_info")) is None
 
 
 ####### ENVIRONMENT VARIABLES ###################
@@ -454,8 +506,6 @@ def anthropic_messages_handler(
     Args:
         container: Container config with skills for code execution
     """
-    from litellm.types.utils import LlmProviders
-
     messages, system = prepare_native_messages(
         messages,
         system,
@@ -556,23 +606,9 @@ def anthropic_messages_handler(
                 **kwargs,
             )
 
-    anthropic_messages_provider_config: BaseAnthropicMessagesConfig | None = None
-
-    if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
-        anthropic_messages_provider_config = ProviderConfigManager.get_provider_anthropic_messages_config(
-            model=model,
-            provider=litellm.LlmProviders(custom_llm_provider),
-        )
-    if anthropic_messages_provider_config is None and _deployment_passes_through_anthropic_messages(
-        kwargs.get("model_info")
-    ):
-        from litellm.llms.openai_like.messages.transformation import (
-            OpenAILikeAnthropicMessagesConfig,
-        )
-
-        anthropic_messages_provider_config = OpenAILikeAnthropicMessagesConfig(
-            cache_control_ttl=_deployment_supports_cache_control_ttl(kwargs.get("model_info")),
-        )
+    anthropic_messages_provider_config: Final = native_anthropic_messages_config(
+        model, custom_llm_provider, kwargs.get("model_info")
+    )
     if anthropic_messages_provider_config is None:
         # Route to Responses API for OpenAI / Azure, chat/completions for everything else.
         routes_to_responses_api: Final = kwargs.get("compaction") is None and _should_route_to_responses_api(

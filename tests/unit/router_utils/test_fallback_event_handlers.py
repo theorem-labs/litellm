@@ -54,8 +54,8 @@ class FakeRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         return StreamingWrapper()
@@ -65,8 +65,8 @@ class AlwaysFailRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         raise RuntimeError("fallback model also failed")
@@ -133,8 +133,8 @@ class RecordingRouter:
     def __init__(self):
         self.received_kwargs = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.received_kwargs = kwargs
@@ -196,8 +196,8 @@ class AttemptRecordingRouter:
         self.attempted_model_groups = []
         self.received_kwargs = None
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.attempted_model_groups.append(kwargs.get("model"))
@@ -582,8 +582,8 @@ class RecordingFailRouter:
     def __init__(self):
         self.attempted_models = []
 
-    def log_retry(self, kwargs, e):
-        return kwargs
+    def trace_retry(self, request, e):
+        pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
         self.attempted_models.append(kwargs.get("model"))
@@ -1092,8 +1092,8 @@ class TestRunAsyncFallbackTriggersCooldown:
         def __init__(self):
             self.cooldown_time = 60.0
 
-        def log_retry(self, kwargs, e):
-            return kwargs
+        def trace_retry(self, request, e):
+            pass
 
         def get_model_info(self, id):
             return None
@@ -1891,13 +1891,17 @@ def test_committed_retry_budget_for_request_is_the_budget_a_retry_stamped(kwargs
     assert committed_retry_budget_for_request(kwargs) == expected
 
 
-def test_carry_over_routed_deployment_copies_model_info_into_the_snapshot():
+def test_carry_over_routed_deployment_copies_model_info_and_model_into_the_snapshot():
     live_kwargs = {"litellm_metadata": {"model_info": {"id": "dep-1"}, "deployment": "anthropic/glm-a"}}
     snapshot = {"litellm_metadata": {"model_group": "glm"}}
 
     carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
 
-    assert snapshot["litellm_metadata"] == {"model_group": "glm", "model_info": {"id": "dep-1"}}
+    assert snapshot["litellm_metadata"] == {
+        "model_group": "glm",
+        "model_info": {"id": "dep-1"},
+        "deployment": "anthropic/glm-a",
+    }
     assert snapshot["litellm_metadata"]["model_info"] is not live_kwargs["litellm_metadata"]["model_info"]
     assert routed_deployment_id(snapshot) == "dep-1"
 
@@ -2264,6 +2268,72 @@ async def test_generic_only_row_recovers_safeguard_refusal(stream):
     assert len(fake.calls) == 2
     assert "claude-opus-5" in fake.calls[1]
 
+NULL_CATEGORY_REFUSAL_RESPONSE: dict[str, Any] = {
+    **REFUSAL_RESPONSE,
+    "stop_details": {"type": "refusal", "category": None, "explanation": None},
+}
+
+NULL_CATEGORY_REFUSAL_STREAM_FRAMES: tuple[bytes, ...] = (
+    _sse(
+        "message_start", {"type": "message_start", "message": {**NULL_CATEGORY_REFUSAL_RESPONSE, "stop_reason": None}}
+    ),
+    _sse(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "refusal", "stop_details": NULL_CATEGORY_REFUSAL_RESPONSE["stop_details"]},
+            "usage": {"output_tokens": 1},
+        },
+    ),
+    _sse("message_stop", {"type": "message_stop"}),
+)
+
+MESSAGES_OPT_IN_FABLE_TIER = {
+    "model_name": "fable-tier",
+    "litellm_params": {
+        "model": "openai/claude-fable-5",
+        "api_key": "sk-test",
+        "api_base": "https://fable.example.test",
+    },
+    "model_info": {"supported_endpoints": ["/v1/messages"]},
+}
+
+AZURE_AI_WILDCARD = {
+    "model_name": "azure_ai/*",
+    "litellm_params": {"model": "azure_ai/*", "api_key": "sk-test", "api_base": "https://fable.services.ai.azure.com"},
+}
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    "rows_for",
+    [lambda group: {"fallbacks": [{group: ["opus-target"]}]}, lambda group: {"default_fallbacks": ["opus-target"]}],
+    ids=["generic-row", "default-fallbacks"],
+)
+@pytest.mark.parametrize(
+    ("primary", "group"),
+    [
+        (FABLE_TIER, "fable-tier"),
+        (MESSAGES_OPT_IN_FABLE_TIER, "fable-tier"),
+        (AZURE_AI_WILDCARD, "azure_ai/claude-fable-5"),
+    ],
+    ids=["anthropic-provider", "messages-opt-in", "azure-ai-wildcard"],
+)
+async def test_native_refusal_without_a_category_falls_back_on_generic_rows(stream, rows_for, primary, group):
+    fake = FakeAnthropicUpstream(
+        refusal_body=NULL_CATEGORY_REFUSAL_RESPONSE, refusal_frames=NULL_CATEGORY_REFUSAL_STREAM_FRAMES
+    )
+    router = Router(model_list=[primary, OPUS_TARGET], **rows_for(group))
+
+    with fake.install():
+        response = await router.aanthropic_messages(
+            model=group, max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+        )
+        body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
+
+    assert (fake.calls, '"refusal"' in body, "hello" in body) == (["claude-fable-5", "claude-opus-5"], False, True)
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_configured_content_policy_list_stays_authoritative_over_generic_rows():
@@ -2301,6 +2371,144 @@ def test_chat_content_filter_gate_unchanged_by_generic_rows():
     response = ModelResponse(choices=[Choices(finish_reason="content_filter")])
 
     assert router._should_raise_content_policy_error(model="fable-tier", response=response, kwargs={}) is False
+
+_CONTENT_FILTERED_RESPONSE: dict[str, Any] = {
+    "id": "resp_filtered",
+    "object": "response",
+    "created_at": 0,
+    "model": "gpt-5.2",
+    "status": "incomplete",
+    "incomplete_details": {"reason": "content_filter"},
+    "output": [],
+    "usage": {"input_tokens": 11, "output_tokens": 0, "total_tokens": 11},
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+_CONTENT_FILTERED_FRAMES: tuple[bytes, ...] = (
+    _sse(
+        "response.created",
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {**_CONTENT_FILTERED_RESPONSE, "status": "in_progress", "incomplete_details": None},
+        },
+    ),
+    _sse(
+        "response.incomplete",
+        {"type": "response.incomplete", "sequence_number": 1, "response": _CONTENT_FILTERED_RESPONSE},
+    ),
+)
+
+GPT_GROUP = {"model_name": "gpt-group", "litellm_params": {"model": "openai/gpt-5.2", "api_key": "sk-test"}}
+
+class FakeContentFilteringResponsesUpstream:
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        self.paths.append(request.url.path)
+        filtered = request.url.path.endswith("/responses")
+        if json.loads(request.content or b"{}").get("stream"):
+            return httpx.Response(
+                200,
+                stream=_FrameStream(_CONTENT_FILTERED_FRAMES if filtered else OK_STREAM_FRAMES),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        return httpx.Response(200, json=_CONTENT_FILTERED_RESPONSE if filtered else OK_RESPONSE, request=request)
+
+    def install(self):
+        async def _send(_client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+            return await self.send(request, **kwargs)
+
+        return patch("httpx.AsyncClient.send", new=_send)
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("rows", "falls_back"),
+    [
+        ({"fallbacks": [{"gpt-group": ["opus-target"]}]}, False),
+        ({"fallbacks": [{"*": ["opus-target"]}]}, True),
+        ({"default_fallbacks": ["opus-target"]}, True),
+        ({"content_policy_fallbacks": [{"gpt-group": ["opus-target"]}]}, True),
+    ],
+    ids=["group-generic-row", "star-row", "default-fallbacks", "content-policy-row"],
+)
+@pytest.mark.parametrize("client_kwargs", [{}, {"api_key": "sk-client-supplied"}], ids=["router-key", "client-key"])
+async def test_translated_content_filter_refusal_falls_back_where_a_chat_content_filter_does(
+    stream, rows, falls_back, client_kwargs
+):
+    from litellm.types.utils import Choices, ModelResponse
+
+    fake = FakeContentFilteringResponsesUpstream()
+    router = Router(model_list=[GPT_GROUP, OPUS_TARGET], **rows)
+    chat_content_filter = ModelResponse(choices=[Choices(finish_reason="content_filter")])
+
+    with fake.install():
+        response = await router.aanthropic_messages(
+            model="gpt-group",
+            max_tokens=16,
+            stream=stream,
+            messages=[{"role": "user", "content": "hi"}],
+            **client_kwargs,
+        )
+        body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
+
+    assert router._should_raise_content_policy_error(model="gpt-group", response=chat_content_filter, kwargs={}) is (
+        falls_back
+    )
+    assert (fake.paths, '"stop_reason": "refusal"' in body, "hello" in body) == (
+        ["/v1/responses", "/v1/messages"] if falls_back else ["/v1/responses"],
+        not falls_back,
+        falls_back,
+    )
+
+class FakeResponsesOutageUpstream:
+    """The Responses endpoint fails with a 500; Anthropic calls go to a FakeAnthropicUpstream that refuses
+    fable models with a null-category refusal."""
+
+    def __init__(self) -> None:
+        self.anthropic = FakeAnthropicUpstream(
+            refusal_body=NULL_CATEGORY_REFUSAL_RESPONSE, refusal_frames=NULL_CATEGORY_REFUSAL_STREAM_FRAMES
+        )
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(500, json={"error": {"message": "down", "type": "server_error"}}, request=request)
+        return await self.anthropic.send(request, **kwargs)
+
+    def install(self):
+        async def _send(_client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+            return await self.send(request, **kwargs)
+
+        return patch("httpx.AsyncClient.send", new=_send)
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_native_refusal_on_a_hop_after_a_translated_attempt_still_falls_back(stream):
+    fake = FakeResponsesOutageUpstream()
+    router = Router(
+        model_list=[GPT_GROUP, FABLE_TIER, OPUS_TARGET],
+        num_retries=0,
+        fallbacks=[{"gpt-group": ["fable-tier", "opus-target"]}],
+    )
+
+    with fake.install():
+        response = await router.aanthropic_messages(
+            model="gpt-group", max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+        )
+        body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
+
+    assert (fake.anthropic.calls, '"refusal"' in body, "hello" in body) == (
+        ["claude-fable-5", "claude-opus-5"],
+        False,
+        True,
+    )
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio

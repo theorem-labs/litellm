@@ -9,7 +9,10 @@ import os
 import sys
 from types import SimpleNamespace
 
+import anyio
 import pytest
+from openai.types.responses import ResponseUsage
+from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
@@ -22,7 +25,32 @@ from litellm.llms.anthropic.pass_through.messages.utils import INCOMPLETE_STREAM
 from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import (
     AnthropicResponsesStreamWrapper,
 )
-from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    IncompleteDetails,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+)
+from litellm.types.utils import Usage
+
+
+def _armed_logging_obj(on_stream_failure):
+    """A real logging object with the failure hook the proxy arms on it (common_request_processing.py)."""
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj = Logging(
+        model="m",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="stream-failure-hook",
+        function_id="stream-failure-hook",
+    )
+    logging_obj.on_detached_stream_failure = on_stream_failure
+    return logging_obj
 
 
 def _process_all(events: list) -> list:
@@ -411,6 +439,28 @@ class TestResponseCompletedUsage:
             "cache_read_input_tokens": 4004,
         }
 
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            pytest.param(Usage(prompt_tokens=11, completion_tokens=7, total_tokens=18), id="litellm-usage"),
+            pytest.param(
+                ResponseUsage(
+                    input_tokens=11,
+                    input_tokens_details=InputTokensDetails(cached_tokens=0),
+                    output_tokens=7,
+                    output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+                    total_tokens=18,
+                ),
+                id="openai-sdk-response-usage",
+            ),
+        ],
+    )
+    def test_terminal_usage_object_of_another_type_still_reaches_the_client(self, usage):
+        response = SimpleNamespace(status="completed", output=[], usage=usage)
+        chunks = _process_all([{"type": "response.completed", "response": response}])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert (message_delta["usage"]["input_tokens"], message_delta["usage"]["output_tokens"]) == (11, 7)
+
 
 class TestRefusalStreamEvents:
     def test_refusal_event_sequence_emits_refusal_text_and_stop_details(self):
@@ -467,6 +517,115 @@ class TestRefusalStreamEvents:
         message_delta = next(c for c in chunks if c["type"] == "message_delta")
         assert message_delta["delta"]["stop_reason"] == "max_tokens"
         assert "stop_details" not in message_delta["delta"]
+
+    @pytest.mark.parametrize(
+        ("incomplete_reason", "expected_delta"),
+        [
+            (
+                "content_filter",
+                {
+                    "stop_reason": "refusal",
+                    "stop_sequence": None,
+                    "stop_details": {"type": "refusal", "category": None, "explanation": None},
+                },
+            ),
+            ("max_output_tokens", {"stop_reason": "max_tokens", "stop_sequence": None}),
+        ],
+    )
+    def test_incomplete_stream_stop_reason_follows_the_incomplete_reason(self, incomplete_reason, expected_delta):
+        event = ResponseIncompleteEvent.model_validate(
+            {
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_incomplete",
+                    "created_at": 0,
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": incomplete_reason},
+                    "output": [],
+                },
+            }
+        )
+        chunks = _process_all([event])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert message_delta["delta"] == expected_delta, chunks
+
+    @pytest.mark.parametrize(
+        ("incomplete_reason", "output", "expected_stop"),
+        [
+            (
+                "content_filter",
+                [
+                    {
+                        "type": "message",
+                        "id": "msg_refused",
+                        "role": "assistant",
+                        "status": "incomplete",
+                        "content": [{"type": "refusal", "refusal": "SYNTH-REFUSAL-9b2"}],
+                    }
+                ],
+                ("refusal", {"type": "refusal", "category": None, "explanation": "SYNTH-REFUSAL-9b2"}),
+            ),
+            ("content_filter", [], ("refusal", {"type": "refusal", "category": None, "explanation": None})),
+            ("max_output_tokens", [], ("max_tokens", None)),
+        ],
+    )
+    def test_raw_incomplete_event_reads_like_its_typed_form(self, incomplete_reason, output, expected_stop):
+        raw_event = {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_incomplete",
+                "created_at": 0,
+                "status": "incomplete",
+                "incomplete_details": {"reason": incomplete_reason},
+                "output": output,
+                "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+            },
+        }
+        raw_chunks = _process_all([raw_event])
+        message_delta = next(c for c in raw_chunks if c["type"] == "message_delta")
+        assert (message_delta["delta"]["stop_reason"], message_delta["delta"].get("stop_details")) == expected_stop
+        assert message_delta["usage"]["output_tokens"] == 7, raw_chunks
+        assert raw_chunks == _process_all([ResponseIncompleteEvent.model_validate(raw_event)])
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            pytest.param(
+                ResponseIncompleteEvent.model_construct(
+                    type="response.incomplete",
+                    response=ResponsesAPIResponse.model_construct(
+                        id="resp_incomplete",
+                        created_at=0,
+                        status="incomplete",
+                        incomplete_details={"reason": "content_filter"},
+                        output=[],
+                    ),
+                ),
+                id="typed-response-raw-details",
+            ),
+            pytest.param(
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_incomplete",
+                        "created_at": 0,
+                        "status": "incomplete",
+                        "incomplete_details": IncompleteDetails(reason="content_filter"),
+                        "output": [],
+                    },
+                },
+                id="raw-response-typed-details",
+            ),
+        ],
+    )
+    def test_incomplete_content_filter_is_a_refusal_whatever_the_payload_shapes(self, event):
+        chunks = _process_all([event])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert message_delta["delta"] == {
+            "stop_reason": "refusal",
+            "stop_sequence": None,
+            "stop_details": {"type": "refusal", "category": None, "explanation": None},
+        }, chunks
 
 
 def _collect(stream) -> list:
@@ -622,3 +781,157 @@ class TestUpstreamFailureEndsStreamWithErrorEvent:
         chunks = _collect(iter(()))
         assert [chunk["type"] for chunk in chunks] == ["message_start", "error"]
         assert chunks[1]["error"] == {"type": "api_error", "message": INCOMPLETE_STREAM_ERROR_MESSAGE}
+
+
+class TestFailedStreamRunsTheProxyFailureHook:
+    """The wrapper turns an upstream failure into an Anthropic error event and raises nothing, so it runs the
+    failure hook the proxy armed on the logging object, once, or the failed request gets no spend row."""
+
+    @staticmethod
+    def _frames(stream, reported: list, close_after_error: bool = False, hook_error: Exception | None = None) -> list:
+        async def on_stream_failure(failure: Exception) -> None:
+            reported.append(failure)
+            if hook_error is not None:
+                raise hook_error
+
+        logging_obj = _armed_logging_obj(on_stream_failure)
+
+        async def _run() -> list:
+            wrapper = AnthropicResponsesStreamWrapper(
+                responses_stream=stream, model="m", litellm_logging_obj=logging_obj
+            )
+            frames = wrapper.async_anthropic_sse_wrapper()
+            seen = []
+            async for frame in frames:
+                seen.append(frame)
+                if close_after_error and frame.startswith(b"event: error"):
+                    await frames.aclose()
+                    break
+            return seen
+
+        return asyncio.run(_run())
+
+    @staticmethod
+    def _failed_stream(code: str):
+        failed = SimpleNamespace(status="failed", output=[], usage=None, error={"code": code, "message": "Slow down."})
+
+        async def _gen():
+            yield {"type": "response.created"}
+            yield {"type": "response.failed", "response": failed}
+
+        return _gen()
+
+    def test_a_response_failed_stream_reports_the_mapped_provider_failure_once(self):
+        reported: list = []
+        frames = self._frames(self._failed_stream("rate_limit_exceeded"), reported)
+
+        assert frames[-1].startswith(b"event: error")
+        assert [type(failure) for failure in reported] == [litellm.RateLimitError]
+
+    def test_a_raised_upstream_failure_reports_the_provider_failure(self):
+        rate_limit = litellm.RateLimitError(message="No credits.", llm_provider="openai", model="m")
+        wrapped = MidStreamFallbackError(
+            message=str(rate_limit),
+            model="m",
+            llm_provider="openai",
+            original_exception=rate_limit,
+            is_pre_first_chunk=True,
+        )
+
+        async def _gen():
+            yield {"type": "response.created"}
+            raise wrapped
+
+        reported: list = []
+        self._frames(_gen(), reported)
+
+        assert reported == [rate_limit]
+
+    def test_an_upstream_that_ends_without_completing_reports_a_server_error(self):
+        async def _gen():
+            yield {"type": "response.created"}
+
+        reported: list = []
+        frames = self._frames(_gen(), reported)
+
+        assert frames[-1].startswith(b"event: error")
+        assert [(type(failure), failure.status_code) for failure in reported] == [(litellm.APIError, 500)]
+
+    def test_a_stream_closed_on_its_error_event_reports_nothing(self):
+        reported: list = []
+        self._frames(self._failed_stream("server_error"), reported, close_after_error=True)
+
+        assert reported == []
+
+    def test_a_failing_hook_still_ends_the_stream_with_the_error_event(self):
+        reported: list = []
+        frames = self._frames(self._failed_stream("server_error"), reported, hook_error=RuntimeError("db down"))
+
+        assert frames[-1].startswith(b"event: error")
+        assert len(reported) == 1
+
+    def test_a_wrapper_polled_again_after_its_end_reports_once(self):
+        reported: list = []
+
+        async def on_stream_failure(failure: Exception) -> None:
+            reported.append(failure)
+
+        logging_obj = _armed_logging_obj(on_stream_failure)
+
+        async def _run() -> None:
+            wrapper = AnthropicResponsesStreamWrapper(
+                responses_stream=self._failed_stream("server_error"), model="m", litellm_logging_obj=logging_obj
+            )
+            chunks = [chunk async for chunk in wrapper]
+            assert chunks[-1]["type"] == "error"
+            with pytest.raises(StopAsyncIteration):
+                await wrapper.__anext__()
+
+        asyncio.run(_run())
+
+        assert len(reported) == 1
+
+    def test_a_response_cancelled_during_the_hook_lets_the_hook_finish(self):
+        finished: list = []
+
+        async def _run() -> None:
+            hook_started = asyncio.Event()
+            release_hook = asyncio.Event()
+
+            async def on_stream_failure(failure: Exception) -> None:
+                hook_started.set()
+                await release_hook.wait()
+                finished.append(failure)
+
+            logging_obj = _armed_logging_obj(on_stream_failure)
+            wrapper = AnthropicResponsesStreamWrapper(
+                responses_stream=self._failed_stream("server_error"), model="m", litellm_logging_obj=logging_obj
+            )
+
+            async def _consume() -> None:
+                async for _chunk in wrapper:
+                    pass
+
+            async with anyio.create_task_group() as response:
+                response.start_soon(_consume)
+                with anyio.fail_after(5):
+                    await hook_started.wait()
+                response.cancel_scope.cancel()
+                release_hook.set()
+
+        asyncio.run(_run())
+
+        assert len(finished) == 1
+
+    def test_a_completed_stream_reports_nothing(self):
+        completed = SimpleNamespace(status="completed", output=[], usage=None)
+
+        async def _gen():
+            yield {"type": "response.created"}
+            yield {"type": "response.completed", "response": completed}
+
+        reported: list = []
+        frames = self._frames(_gen(), reported)
+
+        assert frames[-1].startswith(b"event: message_stop")
+        assert reported == []

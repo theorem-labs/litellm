@@ -607,6 +607,7 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS: Final[float] = 6000.0
 # deadline and connect handshake (see ``http_handler`` cached handler paths).
 COMPLETION_HTTP_FALLBACK_SECONDS: Final[float] = 600.0
 HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS: Final[float] = 5.0
+HTTP_HANDLER_LLM_PROVIDER: Final = "litellm-httpx-handler"
 SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS: Final[float] = float(
     os.getenv("SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS", "5.0")
 )
@@ -1614,6 +1615,7 @@ ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_router_usage_counted
 INTERNAL_CALL_ORIGIN_METADATA_KEY: Final = "internal_call_origin"
 # Proxy-owned mark of a request that opted into a single provider send; a caller's own value is stripped
 SINGLE_ATTEMPT_METADATA_KEY: Final = "litellm_single_attempt"
+BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
 LITELLM_TRUNCATED_PAYLOAD_FIELD: Final = "litellm_truncated"

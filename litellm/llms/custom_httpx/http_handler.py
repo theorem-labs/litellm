@@ -40,6 +40,7 @@ from litellm.constants import (
     COMPLETION_HTTP_FALLBACK_SECONDS,
     DEFAULT_SSL_CIPHERS,
     HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS,
+    HTTP_HANDLER_LLM_PROVIDER,
 )
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
@@ -1030,7 +1031,7 @@ class AsyncHTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out. Timeout passed={timeout}, time taken={time_delta} seconds",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
                 headers=headers,
             )
         except httpx.HTTPStatusError as e:
@@ -1107,7 +1108,7 @@ class AsyncHTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out after {timeout} seconds.",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
                 headers=headers,
             )
         except httpx.HTTPStatusError as e:
@@ -1175,7 +1176,7 @@ class AsyncHTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out after {timeout} seconds.",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
                 headers=headers,
             )
         except httpx.HTTPStatusError as e:
@@ -1711,7 +1712,7 @@ class HTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out after {timeout} seconds.",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
             )
         except httpx.HTTPStatusError as e:
             _raise_masked_sync_error(e, stream)
@@ -1764,7 +1765,7 @@ class HTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out after {timeout} seconds.",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
             )
         except httpx.HTTPStatusError as e:
             _raise_masked_sync_error(e, stream)
@@ -1816,7 +1817,7 @@ class HTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out after {timeout} seconds.",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
             )
         except httpx.HTTPStatusError as e:
             _raise_masked_sync_error(e, stream)
@@ -1869,7 +1870,7 @@ class HTTPHandler:
             raise litellm.Timeout(
                 message=f"Connection timed out after {timeout} seconds.",
                 model="default-model-name",
-                llm_provider="litellm-httpx-handler",
+                llm_provider=HTTP_HANDLER_LLM_PROVIDER,
             )
         except httpx.HTTPStatusError as e:
             _raise_masked_sync_error(e, stream)

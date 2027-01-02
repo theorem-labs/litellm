@@ -646,7 +646,11 @@ def test_log_retry(model_list: list[DeploymentTypedDict], metadata_key: str) -> 
             "base_model": "azure/gpt-3.5-turbo",
             "exception_type": "RateLimitError",
             "exception_string": "litellm.RateLimitError: slow down",
+            "exception_message": "litellm.RateLimitError: slow down",
+            "llm_provider": "openai",
+            "status_code": 429,
             "attempted_retries": 2,
+            "read_timeout": False,
         }
     ]
     assert new_kwargs[metadata_key]["request_retry_count"] == 1
@@ -1012,6 +1016,7 @@ async def test_acompletion_wildcard_route_headers_and_counter_use_resolved_deplo
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
 async def test_deployment_callback_on_success_adds_only_uncounted_tokens():
     import time
 
@@ -1157,14 +1162,13 @@ async def test_headers_on_fresh_worker_reflect_shared_redis_usage():
 
 
 @pytest.mark.asyncio
-async def test_get_model_group_io_token_usage_sums_across_deployments():
+async def test_get_model_group_io_token_usage_sums_across_deployments(router_minute_pinned: datetime):
     """
     get_model_group_io_token_usage must sum ITPM/OTPM across every deployment
     in the model group (not just the first), reading the same per-deployment
     cache keys the pre-call reservation writes to.
     """
     from litellm.types.router import RouterCacheEnum
-    from litellm.utils import get_utc_datetime
 
     router = Router(
         model_list=[
@@ -1189,7 +1193,7 @@ async def test_get_model_group_io_token_usage_sums_across_deployments():
         ]
     )
 
-    minute = get_utc_datetime().strftime("%H-%M")
+    minute: Final = router_minute_pinned.strftime("%H-%M")
     keys_and_values = [
         (
             RouterCacheEnum.ITPM.value.format(
