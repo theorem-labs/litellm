@@ -324,7 +324,14 @@ def _deployment_attribution(deployment: Deployment) -> Mapping[str, object]:
     )
 
 
-_NO_ATTRIBUTION: Final[Mapping[str, object]] = MappingProxyType({})
+def _record_attribution(attempt: BilledFailedAttempt) -> Mapping[str, object]:
+    """The model and model group the router recorded for an attempt whose deployment it no longer knows."""
+    return MappingProxyType(
+        {
+            **({"model": attempt.model} if attempt.model is not None else {}),
+            **({"model_group": attempt.model_group} if attempt.model_group is not None else {}),
+        }
+    )
 
 
 def _attempt_metadata(
@@ -353,10 +360,11 @@ def _attempt_spend_row_kwargs(
     and the retry count restarts after a fallback hop), its estimated usage and cost, its retry
     count under ``attempted_retries``, the deployment that billed it under ``model_info.id`` and,
     when the router still knows that deployment, its model, provider, ``api_base`` and model group.
+    Otherwise the row takes the model and model group the router recorded for the attempt.
     The row is stamped ``billed_retry_attempt`` so the daily spend tables keep its spend, tokens
     and model usage without counting it as a request the caller sent."""
     suffix: Final = f"-attempt-{position}"
-    attribution: Final = _NO_ATTRIBUTION if deployment is None else _deployment_attribution(deployment)
+    attribution: Final = _record_attribution(attempt) if deployment is None else _deployment_attribution(deployment)
     raw_params: Final = cast("Mapping[str, object]", request_data.get("litellm_params") or {})  # cast-ok: request dict
     buckets: Final = {
         bucket: _attempt_metadata(_str_keyed_fields(raw_params.get(bucket)), attempt, attribution)
@@ -365,12 +373,12 @@ def _attempt_spend_row_kwargs(
     }
     litellm_params: Final = {
         **raw_params,
-        **({} if deployment is None else {"api_base": attribution["api_base"]}),
+        **({"api_base": attribution["api_base"]} if "api_base" in attribution else {}),
         **buckets,
     }
     row: Final = {
         **request_data,
-        **({} if deployment is None else {k: attribution[k] for k in ("model", "custom_llm_provider")}),
+        **{key: attribution[key] for key in ("model", "custom_llm_provider") if key in attribution},
         "litellm_params": litellm_params,
         "combined_usage_object": attempt.usage,
         "response_cost": attempt.response_cost,
@@ -386,7 +394,8 @@ def _attempt_spend_row_kwargs(
             row["standard_logging_object"] = {
                 **payload,
                 "id": f"{payload['id']}{suffix}",
-                **({} if deployment is None else {**attribution, "model_id": attempt.deployment_id}),
+                **attribution,
+                **({} if deployment is None else {"model_id": attempt.deployment_id}),
             }
     return row
 
