@@ -22,9 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_parent_otel_span_from_kwargs,
 )
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
-from litellm.llms.anthropic.common_utils import anthropic_error_frame_of
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     get_key_object,
@@ -51,16 +49,14 @@ from litellm.proxy.spend_tracking.spend_event import (
     spend_event_callback_args,
 )
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer
-from litellm.proxy.spend_tracking.spend_log_error_logger import (
-    should_suppress_spend_log_tracebacks,
-    spend_log_error,
-)
+from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  # legacy module exports
     _sanitize_error_information_for_spend_logs,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     deployment_params_provider,
     get_request_model_access_groups,
     sanitize_error_information_for_spend_logs,
     should_store_prompts_and_responses_in_spend_logs,
+    spend_log_error_information,
     spend_log_frame_error_information,
 )
 from litellm.proxy.utils import (
@@ -68,6 +64,8 @@ from litellm.proxy.utils import (
     ProxyUpdateSpend,
     carried_billed_attempts,
     earlier_read_timeouts,
+    lifted_client_error,
+    lifted_final_error_information,
     lifted_routing,
 )
 from litellm.types.router import Deployment
@@ -75,7 +73,6 @@ from litellm.types.utils import (
     CallTypes,
     LiteLLMBatch,
     StandardLoggingPayload,
-    StandardLoggingPayloadErrorInformation,
 )
 from litellm.utils import get_end_user_id_for_cost_tracking
 
@@ -174,31 +171,11 @@ def _str_keyed_fields(value: object) -> Mapping[str, object]:
     return value if _is_str_keyed_mapping(value) else {}
 
 
-def _spend_log_error_information(
-    failure: Exception | None, traceback_str: str | None = None
-) -> StandardLoggingPayloadErrorInformation | None:
-    """The error information a spend row stores for ``failure``: sanitized, and without the traceback key
-    when the operator suppresses spend-log tracebacks (the UI renders the metadata verbatim). A failure an Anthropic
-    `event: error` frame raised is stored as that frame, under its own HTTP status and error type."""
-    error_frame: Final = anthropic_error_frame_of(failure)
-    if error_frame is not None:
-        llm_provider: Final = getattr(failure, "llm_provider", None)
-        return spend_log_frame_error_information(
-            error_frame, llm_provider=llm_provider if isinstance(llm_provider, str) else ""
-        )
-    error_information: Final = StandardLoggingPayloadSetup.get_error_information(
-        original_exception=failure, traceback_str=traceback_str
-    )
-    if should_suppress_spend_log_tracebacks():
-        error_information.pop("traceback", None)
-    return sanitize_error_information_for_spend_logs(error_information, original_exception=failure)
-
-
 def _failed_attempt_row(row: Mapping[str, object], failure: Exception | None) -> Mapping[str, object]:
     """The row kwargs of an earlier billed attempt, marked failed with its own error."""
     litellm_params: Final = _str_keyed_fields(row.get("litellm_params"))
     failure_fields: Final = MappingProxyType(
-        {"status": "failure", "error_information": _spend_log_error_information(failure)}
+        {"status": "failure", "error_information": spend_log_error_information(failure)}
     )
     buckets: Final = {
         bucket: {**_str_keyed_fields(litellm_params.get(bucket)), **failure_fields}
@@ -511,7 +488,14 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata["status"] = "failure"
-        _metadata["error_information"] = _spend_log_error_information(original_exception, traceback_str)
+        request_fields: Final = cast("Mapping[str, object]", request_data)  # cast-ok: request dict, read only
+        final_error: Final = lifted_final_error_information(request_fields)
+        _metadata["error_information"] = (
+            spend_log_error_information(original_exception, traceback_str) if final_error is None else final_error
+        )
+        client_error: Final = lifted_client_error(request_fields)
+        if client_error is not None:
+            _metadata["client_error"] = client_error
 
         _metadata = await ProxyDBLogger._enrich_failure_metadata_unless_db_stalled(  # rebind-ok: pre-existing rebinding on a rename-only line
             metadata=_metadata, original_exception=original_exception

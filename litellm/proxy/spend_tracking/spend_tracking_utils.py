@@ -50,7 +50,11 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.llms.anthropic.common_utils import AnthropicError, resolve_used_client_oauth_token
+from litellm.llms.anthropic.common_utils import (
+    AnthropicError,
+    anthropic_error_frame_of,
+    resolve_used_client_oauth_token,
+)
 from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
@@ -73,6 +77,7 @@ from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
     AzureSpillover,
     CallTypes,
+    ClientErrorInformation,
     CostBreakdown,
     LlmProviders,
     StandardLoggingGuardrailInformation,
@@ -183,6 +188,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "used_client_oauth_token",
         "litellm_roi_estimator",
         "usage_source",
+        "client_error",
         BILLED_RETRY_ATTEMPT_METADATA_KEY,
     )
 )
@@ -265,11 +271,13 @@ def _get_spend_logs_metadata(
 
     retry_key: Final = BILLED_RETRY_ATTEMPT_METADATA_KEY
     billed_retry_attempt: Final = retry_key in metadata and metadata[retry_key] is True
+    client_error: Final = metadata.get("client_error")
     # Filter the metadata dictionary to include only the specified keys
     clean_metadata: Final = SpendLogsMetadata(
         **MappingProxyType(
             {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
         ),
+        **({} if client_error is None else {"client_error": client_error}),
         autorouter_savings=autorouter_savings,
         autorouter_savings_estimate=autorouter_savings_estimate,
         autorouter_baseline_observation=autorouter_baseline_observation,
@@ -1693,6 +1701,39 @@ def spend_log_frame_error_information(
     return sanitize_error_information_for_spend_logs(
         raw_information,  # pyright: ignore[reportArgumentType]  # the error information dict with the frame's own error class
         original_exception=frame_error,
+    )
+
+
+def spend_log_error_information(
+    failure: Exception | None, traceback_str: str | None = None
+) -> StandardLoggingPayloadErrorInformation | None:
+    """The error information a spend row stores for ``failure``: sanitized, and without the traceback key
+    when the operator suppresses spend-log tracebacks (the UI renders the metadata verbatim). A failure an Anthropic
+    `event: error` frame raised is stored as that frame, under its own HTTP status and error type."""
+    error_frame: Final = anthropic_error_frame_of(failure)
+    if error_frame is not None:
+        llm_provider: Final = getattr(failure, "llm_provider", None)
+        return spend_log_frame_error_information(
+            error_frame, llm_provider=llm_provider if isinstance(llm_provider, str) else ""
+        )
+    error_information: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=failure, traceback_str=traceback_str
+    )
+    if should_suppress_spend_log_tracebacks():
+        error_information.pop("traceback", None)
+    return sanitize_error_information_for_spend_logs(error_information, original_exception=failure)
+
+
+def client_error_information(raised: Exception) -> ClientErrorInformation:
+    """The class, status, code and message of the error the client received, as a spend row's error information
+    names them"""
+    error: Final = spend_log_error_information(raised) or StandardLoggingPayloadErrorInformation()
+    status: Final = getattr(raised, "status_code", None)
+    return ClientErrorInformation(
+        error_class=error.get("error_class"),
+        status_code=status if type(status) is int else None,
+        error_code=error.get("error_code"),
+        error_message=error.get("error_message"),
     )
 
 

@@ -3627,6 +3627,15 @@ DERIVED_ROUTING_DECISION_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 
+class ClientErrorInformation(TypedDict):
+    """The error the client received, when a failure record names another call's error"""
+
+    error_class: ReadOnly[str | None]
+    status_code: ReadOnly[int | None]
+    error_code: ReadOnly[str | None]
+    error_message: ReadOnly[str | None]
+
+
 class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     """
     Specific metadata k,v pairs logged to integration for easier cost tracking and prompt management
@@ -3648,6 +3657,7 @@ class StandardLoggingMetadata(StandardLoggingUserAPIKeyMetadata):
     team_alias: str | None
     team_id: str | None
     used_client_oauth_token: ReadOnly[bool | None]
+    client_error: ReadOnly[NotRequired[ClientErrorInformation | None]]
 
 
 class AzureSpillover(TypedDict):

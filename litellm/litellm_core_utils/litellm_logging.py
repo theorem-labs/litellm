@@ -610,6 +610,32 @@ class ParkedStreamFailure:
     log_failure: Callable[[], None]
 
 
+@dataclass(frozen=True, slots=True)
+class FallbackChainFailure:
+    """The error a router raised after every fallback failed, and the error the request's last call failed with"""
+
+    raised: Exception
+    last_call: Exception
+
+
+_SENT_CALL_ROUTING: Final = ("model", "litellm_params", "optional_params", "custom_llm_provider")
+
+
+@dataclass(frozen=True, slots=True)
+class SentCall:
+    """A request an attempt sent to a provider: the attempt, and the deployment routing the logging object held
+    when it was sent"""
+
+    attempt: int
+    routing: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class SentCallFailure:
+    call: SentCall
+    failure: Exception
+
+
 def failed_attempts_spend(model_call_details: Mapping[str, object]) -> tuple[FailedAttemptSpend, ...]:
     """The usage each earlier attempt of the request was billed for before it failed and the router moved on."""
     carried: Final = model_call_details.get(FAILED_ATTEMPTS_SPEND_KEY)
@@ -864,6 +890,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self._fallback_chain_failure: FallbackChainFailure | None = None
+        self._sent_call: SentCall | None = None
+        self._last_sent_call_failure: SentCallFailure | None = None
         self.failure_logging: FailureLogging = "every_call"
         self._attempt_failures_logged: tuple[tuple[FailureEvent, BaseException], ...] = ()
         self._attempt_failure: Exception | None = None
@@ -1650,6 +1679,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     self.model_call_details["first_api_call_start_time"] = self.model_call_details[
                         "api_call_start_time"
                     ]
+                self._sent_call = SentCall(attempt=self._attempt_index, routing=self._deployment_routing())
             # Input Integration Logging -> If you want to log the fact that an attempt to call the model was made
             callbacks: Final = litellm.input_callback + (self.dynamic_input_callbacks or [])
             for callback in callbacks:
@@ -2593,13 +2623,25 @@ class Logging(LiteLLMLoggingBaseClass):
         self._attempt_failures_logged = (*self._attempt_failures_logged, (event_type, exception))
 
     async def log_request_failure(
-        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float | None] | None
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        billed: tuple[Usage, float | None] | None,
+        client_error: Mapping[str, object] | None = None,
     ) -> None:
         """The request's one failure event: the exception the request failed with, and the usage and cost its
-        spend row bills, rebuilt over whatever the first failed attempt logged."""
+        spend row bills, rebuilt over whatever the first failed attempt logged. ``client_error`` is the error the
+        client received, when ``exception`` is another call's"""
         if self.failure_logging != "deferred_to_request_end":
             return
         self.failure_logging = "request_end"
+        litellm_params: Final = self.model_call_details.get("litellm_params")
+        if client_error is not None and isinstance(litellm_params, dict):
+            metadata: Final = litellm_params.get("metadata")
+            litellm_params["metadata"] = {
+                **(metadata if isinstance(metadata, dict) else {}),
+                "client_error": client_error,
+            }
         if billed is not None:
             self.record_partial_usage_for_failure(*billed)
         self.model_call_details.pop("standard_logging_object", None)
@@ -2680,6 +2722,44 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def mark_async_success_log_enqueued(self) -> None:
         self._async_success_enqueued = True
+
+    def _deployment_routing(self) -> Mapping[str, object]:
+        details: Final = self.model_call_details
+        return MappingProxyType({key: details[key] for key in _SENT_CALL_ROUTING if key in details})
+
+    def note_failed_call(self, failure: Exception) -> None:
+        """Note the failed attempt's error with the deployment it was sent to, when the attempt sent its request.
+        An attempt that failed before it sent one (a cooldown, a fallback target with no deployment, a request
+        rejected while it was built) is not noted"""
+        sent: Final = self._sent_call
+        self._sent_call = None
+        if sent is not None and sent.attempt == self._attempt_index:
+            self._last_sent_call_failure = SentCallFailure(call=sent, failure=failure)
+
+    def keep_fallback_chain_failure(self, raised: Exception, fallback_failure: Exception) -> None:
+        """Keep the error the request's last sent call failed with when the router raises ``raised`` after a
+        fallback failed with ``fallback_failure``, which may itself be a nested fallback's raised error. A later
+        attempt that never sent its request leaves the logging object routed to the deployment that call went to"""
+        last_sent: Final = self._last_sent_call_failure
+        if last_sent is None:
+            self._fallback_chain_failure = FallbackChainFailure(
+                raised=raised, last_call=self.last_call_failure(fallback_failure)
+            )
+            return
+        if last_sent.call.attempt != self._attempt_index:
+            self.model_call_details.update(last_sent.call.routing)
+            for key, value in last_sent.call.routing.items():
+                setattr(self, key, value)
+        self._fallback_chain_failure = FallbackChainFailure(raised=raised, last_call=last_sent.failure)
+
+    def last_call_failure(self, raised: Exception) -> Exception:
+        """The error the request's last call failed with, when the router raised ``raised`` after its fallbacks
+        failed too, or raised the provider error a mid-stream fallback error wraps, else ``raised``"""
+        kept: Final = self._fallback_chain_failure
+        if kept is None:
+            return raised
+        wrapped: Final = getattr(kept.raised, "original_exception", None)
+        return kept.last_call if raised is kept.raised or raised is wrapped else raised
 
     def claim_async_success_log(self) -> bool:
         """One async success log per request. The innermost @client wrapper always exits first,

@@ -10232,7 +10232,7 @@ def test_get_additional_headers():
     assert additional_logging_headers.get("llm_provider-anthropic-ratelimit-requests-reset") == "2024-10-29T23:57:40Z"
 
 def all_fields_present(standard_logging_metadata: StandardLoggingMetadata):
-    for field in StandardLoggingMetadata.__annotations__.keys():
+    for field in StandardLoggingMetadata.__required_keys__:
         assert field in standard_logging_metadata
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -10253,7 +10253,7 @@ def all_fields_present(standard_logging_metadata: StandardLoggingMetadata):
 def test_get_standard_logging_metadata(metadata_key, metadata_value):
     """
     Test that the get_standard_logging_metadata function correctly sets the metadata fields.
-    All fields in StandardLoggingMetadata should ALWAYS be present.
+    All required fields in StandardLoggingMetadata should ALWAYS be present.
     """
     metadata = {metadata_key: metadata_value}
     standard_logging_metadata = StandardLoggingPayloadSetup.get_standard_logging_metadata(metadata)
@@ -12622,3 +12622,16 @@ def test_a_failure_event_cancelled_as_another_threads_loop_takes_the_logging_wor
 
     warned: Final = [record for record in caplog.records if "cancelled before 1 more logger(s)" in record.getMessage()]
     assert ([type(error).__name__ for error in errors], journal, len(warned)) == ([], ["first: cancelled"], 1)
+
+
+def test_a_kept_fallback_chain_failure_names_the_last_call_only_for_the_error_the_router_raised(logging_obj):
+    first_group: Final = litellm.InternalServerError(message="first group", model="m", llm_provider="openai")
+    nested_group: Final = litellm.InternalServerError(message="nested group", model="m", llm_provider="openai")
+    last_call: Final = litellm.BadRequestError(message="last call", model="m", llm_provider="deepseek")
+    after_a_logged_success: Final = litellm.BadRequestError(message="later", model="m", llm_provider="openai")
+
+    logging_obj.keep_fallback_chain_failure(nested_group, last_call)
+    logging_obj.keep_fallback_chain_failure(first_group, nested_group)
+
+    assert logging_obj.last_call_failure(first_group) is last_call
+    assert logging_obj.last_call_failure(after_a_logged_success) is after_a_logged_success

@@ -76,6 +76,7 @@ from litellm.types.utils import (
     AuthEntriesSource,
     AzureSpillover,
     CallTypes,
+    ClientErrorInformation,
     CostBreakdown,
     EmbeddingResponse,
     GenericBudgetConfigType,
@@ -4429,6 +4430,7 @@ class SpendLogsMetadata(TypedDict):
     batch_successful_requests: int | None  # writable-ok: built by assignment like every sibling key in this TypedDict
     batch_failed_requests: int | None  # writable-ok: built by assignment like every sibling key in this TypedDict
     error_information: StandardLoggingPayloadErrorInformation | None
+    client_error: ReadOnly[NotRequired[ClientErrorInformation | None]]
     usage_object: dict | None
     usage_source: ReadOnly[UsageSource | None]
     model_map_information: StandardLoggingModelInformation | None
