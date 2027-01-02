@@ -3863,6 +3863,39 @@ class TestOneFailureEventPerProxyRequest:
         assert "failed after content" in str(failure[1])
         assert (run.rows, run.events.successes) == ([failure], 0)
 
+    class _FailureHookCalls(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def async_post_call_failure_hook(
+            self, request_data, original_exception, user_api_key_dict, traceback_str=None
+        ):
+            self.calls += 1
+
+    class _RejectsAtStreamEnd(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+            raise ValueError("post-call check rejected the reply")
+
+    @pytest.mark.asyncio
+    async def test_a_messages_stream_that_fails_after_content_and_is_then_rejected_logs_one_failure(self, monkeypatch):
+        hook_calls: Final = self._FailureHookCalls()
+        run = await self._run(
+            monkeypatch,
+            _responses_text_then_failed_stream("partial reply", "failed after content"),
+            [_deployment("fixture-group", "dep-1"), _deployment("fixture-group", "dep-2")],
+            path="/v1/messages",
+            extra_callbacks=(hook_calls, self._RejectsAtStreamEnd()),
+            num_retries=1,
+            disable_cooldowns=True,
+        )
+
+        (failure,) = run.events.failures
+        assert "failed after content" in str(failure[1])
+        assert (run.rows, hook_calls.calls, run.events.successes) == ([failure], 1, 0)
+
     @staticmethod
     def _failed_attempts_the_router_heard(run) -> int:
         from litellm.router_utils.router_callbacks.track_deployment_metrics import (
