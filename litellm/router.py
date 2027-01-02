@@ -719,6 +719,13 @@ def _mid_stream_retry_trigger(error: "MidStreamFallbackError") -> Exception:
     return error.original_exception if error.original_exception is not None else error
 
 
+def _stream_logging_object(stream: object) -> "LiteLLMLogging | None":
+    """The Logging object a stream records its failure on. The Responses completion bridge keeps it as
+    litellm_logging_obj"""
+    held: Final = (getattr(stream, "logging_obj", None), getattr(stream, "litellm_logging_obj", None))
+    return next((logging_obj for logging_obj in held if isinstance(logging_obj, LiteLLMLogging)), None)
+
+
 def _anthropic_stream_commits_now(chunk: object, has_generated_content: bool, buffered_chunk_count: int) -> bool:
     """
     Whether `chunk` should make Router._aanthropic_messages_streaming_iterator
@@ -3233,6 +3240,7 @@ class Router:
                     initial_kwargs["original_function"] = self._acompletion
                     initial_kwargs["messages"] = messages
                     self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
+                    self._record_stream_failure(initial_kwargs, e, model_response)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                     fallback_response = await self.async_function_with_fallbacks_common_utils(
                         e=e,
                         disable_fallbacks=fallbacks_disabled_for_request(initial_kwargs),
@@ -3750,6 +3758,7 @@ class Router:
                 kwargs=initial_kwargs,
                 metadata_variable_name="litellm_metadata",
             )
+            self._record_stream_failure(initial_kwargs, e, source_iterator)
             # The content-policy dispatch branch matches on the trigger's own type, so a refusal's
             # MidStreamFallbackError envelope is unwrapped here or the wrong fallback list is consulted.
             fallback_trigger: Final[Exception] = (
@@ -3869,6 +3878,7 @@ class Router:
                     initial_kwargs["original_function"] = router_self._completion
                     initial_kwargs["messages"] = messages
                     router_self._update_kwargs_before_fallbacks(model=model_group, kwargs=initial_kwargs)
+                    router_self._record_stream_failure(initial_kwargs, e, model_response)  # pyright: ignore[reportUnknownArgumentType]  # the Router's untyped call kwargs
                     fallback_response = run_async_function(
                         router_self.async_function_with_fallbacks_common_utils,
                         e=e,
@@ -8909,13 +8919,19 @@ class Router:
         return kwargs
 
     def _record_failed_attempt(
-        self, request: Mapping[str, object], e: Exception, handled_before: BaseException | None
+        self,
+        request: Mapping[str, object],
+        e: Exception,
+        handled_before: BaseException | None,
+        *,
+        usage_carried: bool = False,
     ) -> None:
         """
         Record which model group, deployment and attempt just failed and why, once, when it fails. Whether the
         attempt timed out reading the answer is judged from its own error, down to ``handled_before``: the error the
-        router was handling when the attempt started, under which an earlier attempt's error follows. A request with
-        no metadata bucket has nowhere to keep the record
+        router was handling when the attempt started, under which an earlier attempt's error follows. An attempt whose
+        usage was carried to its own spend row is not billed from its record. A request with no metadata bucket has
+        nowhere to keep the record
         """
         from litellm.litellm_core_utils.get_litellm_params import get_base_model_from_litellm_call_metadata
         from litellm.types.router import RetryAttemptRecord
@@ -8947,9 +8963,20 @@ class Router:
             "llm_provider": failed_provider if isinstance(failed_provider, str) else None,
             "status_code": failed_status if type(failed_status) is int else None,
             "attempted_retries": record_attempt,
-            "read_timeout": timed_out_reading_from_provider(e, handled_before),
+            "read_timeout": not usage_carried and timed_out_reading_from_provider(e, handled_before),
         }
         bucket["previous_models"] = (*kept_breadcrumbs, attempt_record)
+
+    def _record_stream_failure(
+        self, request: Mapping[str, object], e: "MidStreamFallbackError", stream: object
+    ) -> None:
+        """
+        Record a stream that failed before its content and falls back, judged by the provider's own error, so a read
+        timeout bills its prompt, unless the stream recorded what it used when it failed, which its own spend row bills
+        """
+        stream_logging: Final = _stream_logging_object(stream)
+        usage_carried: Final = stream_logging is not None and stream_logging.recorded_usage_of_running_attempt()
+        self._record_failed_attempt(request, _mid_stream_retry_trigger(e), None, usage_carried=usage_carried)
 
     def count_retry(self, request: Mapping[str, object], e: Exception) -> None:
         """Count a retry or fallback hop after a failed attempt toward the request-wide num_retries_per_request cap"""

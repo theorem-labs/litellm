@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -8,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -4072,7 +4075,13 @@ class _RoutedSpendRows:
         self.rows: tuple[SpendLogsPayload, ...] = ()
 
     async def update_database(
-        self, *, kwargs: dict, completion_response: object, start_time: datetime, end_time: datetime, **_: object
+        self,
+        *,
+        kwargs: dict[str, object],
+        completion_response: object,
+        start_time: datetime,
+        end_time: datetime,
+        **_: object,
     ) -> bool:
         row: Final = get_logging_payload(
             kwargs=kwargs, response_obj=completion_response, start_time=start_time, end_time=end_time
@@ -4202,3 +4211,357 @@ async def test_a_routed_messages_stream_that_served_no_content_reads_as_its_prov
     )
     failures: Final = tuple(row for row in rows if row[0] == "call-routed")
     assert [(row[2], row[4], row[5]) for row in failures] == ([] if fallback_status is None else [(0, 0, "estimated")])
+
+
+class _ProviderStopsAnswering(httpx.AsyncByteStream, httpx.SyncByteStream):
+    """A provider stream that sends `frames` after its 200 and then fails with `failure`"""
+
+    def __init__(self, frames: tuple[bytes, ...], failure: type[httpx.TransportError]) -> None:
+        self._frames: Final = frames
+        self._failure: Final = failure
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._frames
+        raise self._failure("the provider sent nothing more")
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for frame in self._frames:
+            yield frame
+        raise self._failure("the provider sent nothing more")
+
+
+def _chat_sse_chunk(choices: list[object], usage: dict[str, int] | None = None) -> bytes:
+    chunk: Final = {"id": "chatcmpl-a", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4.1"}
+    return f"data: {json.dumps({**chunk, 'choices': choices, **({'usage': usage} if usage else {})})}\n\n".encode()
+
+
+_CHAT_PROMPT_ONLY: Final = _chat_sse_chunk([], {"prompt_tokens": 40, "completion_tokens": 0, "total_tokens": 40})
+_CHAT_FALLBACK_ANSWER: Final = (
+    _chat_sse_chunk([{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": None}])
+    + _chat_sse_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}])
+    + _chat_sse_chunk([], {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8})
+    + b"data: [DONE]\n\n"
+)
+_MESSAGES_FALLBACK_ANSWER: Final = (
+    _anthropic_sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_fallback",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 7, "output_tokens": 1},
+            },
+        },
+    )
+    + _anthropic_sse(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    )
+    + _anthropic_sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+    )
+    + _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+    + _anthropic_sse(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 1},
+        },
+    )
+    + _anthropic_sse("message_stop", {"type": "message_stop"})
+)
+_STREAM_PROMPT: Final = "say hello"
+_SSE_HEADERS: Final = {"content-type": "text/event-stream"}
+
+
+def _stream_router(model: str, provider_host: str, with_fallback: bool) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": model, "api_key": "test-key", "api_base": f"http://{name}.{provider_host}"},
+                "model_info": {"id": f"dep-{name}"},
+            }
+            for name in ("primary", "backup")
+        ],
+        num_retries=0,
+        **({"fallbacks": [{"primary": ["backup"]}]} if with_fallback else {}),
+    )
+
+
+def _stream_request(call_type: str, call_id: str) -> dict[str, object]:
+    owner: Final = {"user_api_key": "sk-test-stream", "user_api_key_user_id": "stream-user"}
+    if call_type == "aresponses":
+        return {
+            "model": "primary",
+            "stream": True,
+            "input": _STREAM_PROMPT,
+            "litellm_call_id": call_id,
+            "litellm_metadata": owner,
+        }
+    return {
+        "model": "primary",
+        "stream": True,
+        "messages": [{"role": "user", "content": _STREAM_PROMPT}],
+        "litellm_call_id": call_id,
+        "metadata": owner,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamRequestRecords:
+    rows: tuple[tuple[object, ...], ...]
+    failed_attempts: tuple[object, ...]
+    retry_count: object
+
+
+_STR_KEYED: Final = TypeAdapter(dict[str, object])
+_ATTEMPT_RECORDS: Final = TypeAdapter(tuple[dict[str, object], ...])
+
+
+def _router_attempt_history(logging_obj: LiteLLMLoggingObj) -> tuple[tuple[object, ...], object]:
+    """The failed attempts the router recorded for the request, by deployment, and its count of retries and hops"""
+    params: Final = _STR_KEYED.validate_python(logging_obj.model_call_details.get("litellm_params") or {})
+    bucket_key: Final = next(
+        (key for key in ("litellm_metadata", "metadata") if isinstance(params.get(key), dict)), None
+    )
+    bucket: Final = _STR_KEYED.validate_python(params[bucket_key]) if bucket_key is not None else {}
+    records: Final = _ATTEMPT_RECORDS.validate_python(bucket.get("previous_models") or ())
+    return tuple(record.get("deployment_id") for record in records), bucket.get("request_retry_count")
+
+
+async def _stream_fallback_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    model: str,
+    primary: _ProviderStopsAnswering,
+    fallback_answer: bytes | None,
+) -> _StreamRequestRecords:
+    """
+    The spend rows of one streamed request whose primary deployment answers 200 and then the `primary` stream, with the
+    provider stood in at the HTTP transport, and, where `fallback_answer` is set, a fallback model group that streams it,
+    with the router's record of the request's failed attempts. Each row is (deployment, prompt tokens, completion
+    tokens, spend, usage source)
+    """
+    import respx
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.utils import Rules, function_setup
+
+    rows: Final = _RoutedSpendRows()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setattr(litellm, "callbacks", [_ProxyDBLogger(spend_writer=lambda: rows)])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        vars(proxy_server.proxy_logging_obj.db_spend_update_writer), "update_database", rows.update_database
+    )
+    provider_host: Final = "anthropic.test" if model.startswith("anthropic/") else "openai.test/v1"
+    router: Final = _stream_router(model, provider_host, fallback_answer is not None)
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host.startswith("primary"):
+            return httpx.Response(200, headers=_SSE_HEADERS, stream=primary, request=request)
+        return httpx.Response(200, headers=_SSE_HEADERS, content=fallback_answer or b"", request=request)
+
+    logging_obj, request_data = function_setup(
+        original_function=call_type,
+        rules_obj=Rules(),
+        start_time=datetime.now(),
+        **_stream_request(call_type, "call-stream"),
+    )
+    request_data["litellm_logging_obj"] = logging_obj
+    user: Final = UserAPIKeyAuth(api_key="sk-test-stream")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    with respx.mock(assert_all_called=False) as provider_api:
+        provider_api.route().mock(side_effect=provider)
+        entry: Final = router.aresponses if call_type == "aresponses" else router.acompletion
+        try:
+            async for _ in await entry(**request_data):
+                pass
+        except Exception as failure:  # noqa: BLE001  # the proxy hands any routed failure to its failure hook
+            await proxy_logging.post_call_failure_hook(
+                request_data=request_data, original_exception=failure, user_api_key_dict=user
+            )
+        await GLOBAL_LOGGING_WORKER.flush()
+        for _ in range(40):
+            if rows.rows:
+                break
+            await asyncio.sleep(0.05)
+        await GLOBAL_LOGGING_WORKER.flush()
+    failed_attempts, retry_count = _router_attempt_history(logging_obj)
+    return _StreamRequestRecords(
+        rows=tuple(
+            (
+                row["model_id"],
+                row["prompt_tokens"],
+                row["completion_tokens"],
+                row["spend"],
+                json.loads(row["metadata"]).get("usage_source"),
+            )
+            for row in rows.rows
+        ),
+        failed_attempts=failed_attempts,
+        retry_count=retry_count,
+    )
+
+
+def _estimated_prompt(model: str, call_type: str) -> int:
+    """LiteLLM's count of the request's prompt, which a failure with no usage of its own is billed at"""
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    messages: Final = (
+        LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=_STREAM_PROMPT, responses_api_request={}
+        )
+        if call_type == "aresponses"
+        else [{"role": "user", "content": _STREAM_PROMPT}]
+    )
+    return litellm.token_counter(model=model, messages=messages)
+
+
+_STREAM_CASES: Final = {
+    "chat-read-timeout-before-any-chunk": ("acompletion", "openai/gpt-4.1", (), httpx.ReadTimeout, None),
+    "chat-read-timeout-after-the-provider-reported-the-prompt": (
+        "acompletion",
+        "openai/gpt-4.1",
+        (_CHAT_PROMPT_ONLY,),
+        httpx.ReadTimeout,
+        40,
+    ),
+    "responses-bridge-read-timeout-before-any-event": (
+        "aresponses",
+        "anthropic/claude-sonnet-4-5",
+        (),
+        httpx.ReadTimeout,
+        None,
+    ),
+    "responses-bridge-read-timeout-after-message-start": (
+        "aresponses",
+        "anthropic/claude-sonnet-4-5",
+        (_ROUTED_OPENING,),
+        httpx.ReadTimeout,
+        10,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_STREAM_CASES))
+async def test_a_stream_that_times_out_reading_before_content_bills_its_prompt_once_beside_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """
+    A chat or Responses stream that opens and then times out reading before any content had its prompt accepted, so
+    the request bills it once beside the fallback that answered: at the count the stream reported when it reported one
+    (the stream's own row), else at LiteLLM's estimate of the prompt at the deployment's input rate. The router keeps
+    one record of the failed stream, beside its count of the one fallback hop
+    """
+    call_type, model, frames, failure, reported_prompt = _STREAM_CASES[case]
+    fallback_answer: Final = _CHAT_FALLBACK_ANSWER if call_type == "acompletion" else _MESSAGES_FALLBACK_ANSWER
+
+    records: Final = await _stream_fallback_rows(
+        monkeypatch, call_type, model, _ProviderStopsAnswering(frames, failure), fallback_answer
+    )
+    rows: Final = records.rows
+
+    rate: Final[float] = litellm.model_cost[model.split("/", 1)[1]]["input_cost_per_token"]
+    prompt: Final = reported_prompt if reported_prompt is not None else _estimated_prompt(model, call_type)
+    source: Final = "provider" if reported_prompt is not None else "estimated"
+    fallback_rows: Final = [row for row in rows if row[1:3] == (7, 1)]
+    assert [row[1:] for row in rows if row not in fallback_rows] == [(prompt, 0, pytest.approx(prompt * rate), source)]
+    assert len(fallback_rows) == 1
+    assert (records.failed_attempts, records.retry_count) == (("dep-primary",), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses"])
+async def test_a_stream_whose_connection_drops_before_content_is_not_billed_beside_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    """
+    A stream that drops with a read error before content is not a read timeout, so only the fallback bills, and the
+    router still keeps its record of the dropped stream
+    """
+    model: Final = "openai/gpt-4.1" if call_type == "acompletion" else "anthropic/claude-sonnet-4-5"
+    fallback_answer: Final = _CHAT_FALLBACK_ANSWER if call_type == "acompletion" else _MESSAGES_FALLBACK_ANSWER
+
+    records: Final = await _stream_fallback_rows(
+        monkeypatch, call_type, model, _ProviderStopsAnswering((), httpx.ReadError), fallback_answer
+    )
+
+    assert [row[1:3] for row in records.rows] == [(7, 1)]
+    assert (records.failed_attempts, records.retry_count) == (("dep-primary",), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "billed"), [(httpx.ReadTimeout, True), (httpx.ReadError, False)])
+async def test_a_chat_stream_that_fails_before_content_with_no_fallback_bills_its_prompt_only_on_a_read_timeout(
+    monkeypatch: pytest.MonkeyPatch, failure: type[httpx.TransportError], billed: bool
+) -> None:
+    """
+    The request's failure row, with no fallback to take over, estimates the prompt and prices it at the deployment's
+    input rate when the stream timed out reading the answer, and keeps the estimate at no cost when it dropped
+    """
+    records: Final = await _stream_fallback_rows(
+        monkeypatch, "acompletion", "openai/gpt-4.1", _ProviderStopsAnswering((), failure), None
+    )
+
+    prompt: Final = _estimated_prompt("openai/gpt-4.1", "acompletion")
+    rate: Final = litellm.model_cost["gpt-4.1"]["input_cost_per_token"]
+    assert records.rows == (("dep-primary", prompt, 0, pytest.approx(prompt * rate if billed else 0.0), "estimated"),)
+    assert records.failed_attempts == ("dep-primary",)
+
+
+def test_a_sync_chat_stream_that_times_out_reading_before_any_chunk_bills_its_prompt_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The SDK's sync stream falls back the same way, and the request's logging object bills the primary's prompt once,
+    as LiteLLM's estimate of the prompt at the primary deployment
+    """
+    import respx
+
+    from litellm.proxy.utils import carried_billed_attempts, earlier_read_timeouts
+    from litellm.utils import Rules, function_setup
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = _stream_router("openai/gpt-4.1", "openai.test/v1", with_fallback=True)
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host.startswith("primary"):
+            stream: Final = _ProviderStopsAnswering((), httpx.ReadTimeout)
+            return httpx.Response(200, headers=_SSE_HEADERS, stream=stream, request=request)
+        return httpx.Response(200, headers=_SSE_HEADERS, content=_CHAT_FALLBACK_ANSWER, request=request)
+
+    logging_obj, request_data = function_setup(
+        original_function="completion",
+        rules_obj=Rules(),
+        start_time=datetime.now(),
+        **_stream_request("acompletion", "call-sync-stream"),
+    )
+    request_data["litellm_logging_obj"] = logging_obj
+    with respx.mock(assert_all_called=False) as provider_api:
+        provider_api.route().mock(side_effect=provider)
+        for _ in router.completion(**request_data):
+            pass
+
+    details: Final = logging_obj.model_call_details
+    estimated: Final = [(a.deployment_id, a.usage.prompt_tokens) for a in earlier_read_timeouts(details)]
+    carried: Final = [(a.deployment_id, a.usage.prompt_tokens) for a in carried_billed_attempts(details)]
+    assert (estimated, carried) == ([("dep-primary", _estimated_prompt("openai/gpt-4.1", "acompletion"))], [])
+    assert _router_attempt_history(logging_obj) == (("dep-primary",), 1)
