@@ -287,29 +287,47 @@ def _failure_spend_rows(
     )
 
 
+def _attempt_row_metadata(bucket: Mapping[str, object], attempt: BilledFailedAttempt) -> Mapping[str, object]:
+    """One metadata bucket of the final attempt's row re-keyed for an earlier billed attempt"""
+    model_info: Final = cast("Mapping[str, object]", bucket.get("model_info") or {})  # cast-ok: router dict
+    return {
+        **{key: value for key, value in bucket.items() if key != "previous_models"},
+        "attempted_retries": attempt.attempted_retries,
+        **({"model_info": {**model_info, "id": attempt.deployment_id}} if attempt.deployment_id is not None else {}),
+        **({"model_group": attempt.model_group} if attempt.model_group is not None else {}),
+    }
+
+
 def _attempt_spend_row_kwargs(
     request_data: Mapping[str, object], attempt: BilledFailedAttempt, position: int
 ) -> Mapping[str, object]:
     """The final attempt's row kwargs re-keyed for one earlier billed attempt: its own
     ``request_id`` (``<id>-attempt-<position>``, since ``request_id`` is the spend-log primary key
     and the retry count restarts after a fallback hop), its estimated usage and cost, its retry
-    count under ``attempted_retries`` and the deployment that billed it under ``model_info.id``."""
+    count under ``attempted_retries``, the deployment that billed it under ``model_info.id`` and its own model and
+    model group. Both metadata buckets are re-keyed, since the row reads ``litellm_metadata`` where it is set."""
     suffix: Final = f"-attempt-{position}"
     raw_params: Final = cast("Mapping[str, object]", request_data.get("litellm_params") or {})  # cast-ok: request dict
-    litellm_params: Final = dict(raw_params)
-    metadata: Final = {
-        **cast("Mapping[str, object]", litellm_params.get("metadata") or {}),  # cast-ok: request dict
-        "attempted_retries": attempt.attempted_retries,
+    raw_litellm_metadata: Final = raw_params.get("litellm_metadata")
+    litellm_metadata: Final = (
+        cast("Mapping[str, object]", raw_litellm_metadata)  # cast-ok: request dict
+        if isinstance(raw_litellm_metadata, Mapping) and raw_litellm_metadata
+        else None
+    )
+    request_metadata: Final = cast("Mapping[str, object]", raw_params.get("metadata") or {})  # cast-ok: request dict
+    litellm_params: Final = {
+        **raw_params,
+        "metadata": _attempt_row_metadata(request_metadata, attempt),
+        **(
+            {"litellm_metadata": _attempt_row_metadata(litellm_metadata, attempt)}
+            if litellm_metadata is not None
+            else {}
+        ),
     }
-    metadata.pop("previous_models", None)
-    if attempt.deployment_id is not None:
-        metadata["model_info"] = {
-            **cast("Mapping[str, object]", metadata.get("model_info") or {}),  # cast-ok: router dict
-            "id": attempt.deployment_id,
-        }
-    litellm_params["metadata"] = metadata
+    model_label: Final[Mapping[str, object]] = {"model": attempt.model} if attempt.model is not None else {}
     row: Final = {
         **request_data,
+        **model_label,
         "litellm_params": litellm_params,
         "combined_usage_object": attempt.usage,
         "response_cost": attempt.response_cost,
@@ -322,7 +340,7 @@ def _attempt_spend_row_kwargs(
     if isinstance(standard_logging_object, dict):
         payload: Final = cast("Mapping[str, object]", standard_logging_object)  # cast-ok: StandardLoggingPayload dict
         if isinstance(payload.get("id"), str):
-            row["standard_logging_object"] = {**payload, "id": f"{payload['id']}{suffix}"}
+            row["standard_logging_object"] = {**payload, **model_label, "id": f"{payload['id']}{suffix}"}
     return row
 
 

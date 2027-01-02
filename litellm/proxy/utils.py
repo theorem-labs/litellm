@@ -1082,13 +1082,16 @@ def _logged_success_lift(model_call_details: Mapping[str, object]) -> tuple[Usag
 
 @dataclass(frozen=True)
 class BilledFailedAttempt:
-    """An earlier retry attempt the provider also billed, written as its own spend row."""
+    """An earlier retry attempt the provider also billed, written as its own spend row, labelled with its own model
+    and model group where the router's record of it names them"""
 
     attempted_retries: int
     deployment_id: str | None
     usage: Usage
     response_cost: float | None
     exception: Exception | None = None
+    model: str | None = None
+    model_group: str | None = None
 
 
 def _billed_carried_attempt(position: int, attempt: FailedAttemptSpend) -> BilledFailedAttempt | None:
@@ -1155,6 +1158,11 @@ def _retry_attempt_records(litellm_params: Mapping[str, object] | None) -> tuple
 def _record_deployment_id(record: Mapping[str, object]) -> str | None:
     deployment_id: Final = record.get("deployment_id")
     return deployment_id if isinstance(deployment_id, str) else None
+
+
+def _record_text(record: Mapping[str, object], field: Literal["model", "model_group"]) -> str | None:
+    value: Final = record.get(field)
+    return value if isinstance(value, str) else None
 
 
 def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | None]:
@@ -1231,6 +1239,8 @@ def _billed_earlier_attempt(
             base_model=pricing_base_model,
         ),
         exception=_recorded_timeout(model_call_details, record),
+        model=_record_text(record, "model"),
+        model_group=_record_text(record, "model_group"),
     )
 
 
