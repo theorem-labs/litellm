@@ -1207,8 +1207,11 @@ def _record_pricing(
 
 
 def _recorded_timeout(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> litellm.Timeout:
-    """The ``Timeout`` an earlier attempt ended in, rebuilt from the text, provider and status its retry record keeps."""
-    recorded_text: Final = record.get("exception_string")
+    """The ``Timeout`` an earlier attempt ended in, rebuilt from the message, provider and status its retry record
+    keeps. The record's ``exception_string`` is ``str()`` of the error, which ends in LiteLLM's retry count once the
+    router stamped one on it, so the error's own message comes first"""
+    recorded_message: Final = record.get("exception_message")
+    recorded_text: Final = recorded_message if isinstance(recorded_message, str) else record.get("exception_string")
     recorded_model: Final = record.get("model")
     provider: Final = record.get("llm_provider")
     status_code: Final = record.get("status_code")

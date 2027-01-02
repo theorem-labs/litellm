@@ -4296,6 +4296,52 @@ async def test_an_earlier_timed_out_attempt_on_a_model_without_a_price_is_writte
     assert dict(rows)[f"{_RETRIED_CALL_ID}-attempt-0"] is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_earlier_timed_out_attempt_keeps_the_provider_message_when_its_deployment_sets_num_retries():
+    """The router stamps a deployment's own ``num_retries`` on each failed attempt's error, and ``str()`` of that
+    error then ends in LiteLLM's retry count. The earlier attempt's row carries the provider's message without it"""
+    import respx
+
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    litellm_params: Final = {
+        "model": "openai/gpt-4.1",
+        "api_key": "fake",
+        "api_base": _RETRIED_API_BASE,
+        "max_retries": 0,
+        "num_retries": 1,
+    }
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "retried", "litellm_params": litellm_params, "model_info": {"id": "dep-retried"}}],
+        num_retries=1,
+        retry_after=0,
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="retried",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id=_RETRIED_CALL_ID,
+        function_id=_RETRIED_CALL_ID,
+    )
+    with respx.mock(assert_all_called=True) as provider:
+        provider.post(f"{_RETRIED_API_BASE}/chat/completions").mock(side_effect=_read_timeouts("retried", 2))
+        with pytest.raises(litellm.Timeout):
+            await router.acompletion(
+                model="retried",
+                messages=[{"role": "user", "content": "ping"}],
+                metadata={},
+                litellm_call_id=_RETRIED_CALL_ID,
+                litellm_logging_obj=logging_obj,
+            )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+    earlier: Final = lifted["billed_failed_attempts"]
+    assert ["LiteLLM Retried" in attempt.exception.message for attempt in earlier] == [False]
+
+
 def _rated_router(deployment_id: str, model: str, rates: dict[str, float]) -> litellm.Router:
     litellm_params: Final = {
         "model": model,
