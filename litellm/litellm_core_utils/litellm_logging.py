@@ -2552,6 +2552,13 @@ class Logging(LiteLLMLoggingBaseClass):
         if not replaced:
             parked.log_failure()
 
+    def recorded_usage_of_running_attempt(self) -> bool:
+        """Whether the attempt running now recorded what it used when it failed, which a retry or fallback then bills
+        on that attempt's own spend row"""
+        recorded: Final[object] = self.model_call_details.get("combined_usage_object")
+        attempt: Final = recorded.failed_attempt() if isinstance(recorded, Usage) else None
+        return attempt is not None and attempt.attempt == self._attempt_index
+
     def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
