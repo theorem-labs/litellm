@@ -2558,13 +2558,14 @@ async def test_a_routed_requests_stream_leaves_its_logging_to_a_later_stream_on_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_type", ["api_error", "overloaded_error"])
+@pytest.mark.parametrize(("error_type", "status"), [("api_error", 500), ("overloaded_error", 503)])
 @pytest.mark.parametrize(("recovery", "served_by"), [("retry", "hdo"), ("fallback", "recovery")])
 async def test_an_attempt_that_serves_the_request_after_an_error_framed_attempt_writes_its_own_success_row(
-    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str, error_type: str
+    monkeypatch: pytest.MonkeyPatch, recovery: str, served_by: str, error_type: str, status: int
 ) -> None:
-    """A router retry or fallback on an error frame before content serves the request. Its one row is the serving
-    attempt's, billed at the 42 tokens the serving stream reported, never the framed attempt's 11."""
+    """A router retry or fallback on an error frame before content serves the request. The serving attempt writes the
+    request's row, billed at the 42 tokens the serving stream reported, and the framed attempt writes its own
+    -attempt-0 failure row under its frame's status and type, billed at its own 11."""
     framed: Final = (_MESSAGE_OPENING, _error_frame(error_type))
     call: Final = (
         await _stream_through_proxy(monkeypatch, {"hdo": [framed, _SERVED_MESSAGE]}, num_retries=1, ordered=True)
@@ -2574,16 +2575,19 @@ async def test_an_attempt_that_serves_the_request_after_an_error_framed_attempt_
         )
     )
     served: Final = await _base_success_row(monkeypatch, _SERVED_MESSAGE)
+    framed_alone: Final = await _base_success_row(monkeypatch, b"".join(framed))
 
     assert call.reached == ("hdo", served_by)
     assert _WHOLE_MESSAGE in call.delivered, "the client got the served stream"
     assert _error_frame(error_type) not in call.delivered, "and not the framed attempt's error frame"
     assert [(row.model_id, row.status, row.error_code, row.error_class) for row in call.rows] == [
-        (served_by, "success", None, None)
+        ("hdo", "failure", str(status), error_type),
+        (served_by, "success", None, None),
     ]
-    assert (call.rows[0].spend, call.rows[0].total_tokens) == (served.spend, served.total_tokens), (
-        "billed at the served stream's usage, not the framed attempt's"
-    )
+    assert [(row.spend, row.total_tokens) for row in call.rows] == [
+        (framed_alone.spend, framed_alone.total_tokens),
+        (served.spend, served.total_tokens),
+    ], "each attempt billed at its own stream's usage"
 
 
 @pytest.mark.asyncio
@@ -2594,7 +2598,8 @@ async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempt
 ) -> None:
     """v1.106.3 queues the framed attempt's logging after the serving stream's and lets whichever task runs first write
     the request's one row. Running them last-queued first forces the order in which the framed attempt's 11 tokens win.
-    The serving stream's task is the only one queued here, so the row bills the serving stream's 12 tokens."""
+    The serving stream's task is the only one queued here, so the request's row bills the serving stream's 12 tokens,
+    and the framed attempt's 11 go to its own -attempt-0 failure row."""
     framed: Final = (_MESSAGE_OPENING, _error_frame("overloaded_error"))
     served_body: Final = (_MESSAGE_OPENING + _WHOLE_MESSAGE).replace(b"\n\n", frame_end)
     call: Final = (
@@ -2619,7 +2624,8 @@ async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempt
 
     assert served.total_tokens != framed_alone.total_tokens, "the two streams report different usage"
     assert [(row.model_id, row.status, row.spend, row.total_tokens) for row in call.rows] == [
-        (served_by, "success", served.spend, served.total_tokens)
+        ("hdo", "failure", framed_alone.spend, framed_alone.total_tokens),
+        (served_by, "success", served.spend, served.total_tokens),
     ]
 
 
@@ -2628,19 +2634,24 @@ async def test_a_served_request_bills_the_serving_stream_when_the_framed_attempt
 async def test_a_request_whose_retries_run_out_on_error_frames_writes_the_last_attempts_failure_row(
     monkeypatch: pytest.MonkeyPatch, error_type: str, status: int
 ) -> None:
+    """Each error-framed attempt writes a failure row under its frame's status and type. The request's row bills the
+    last attempt's 41 tokens, and the first attempt's 11 go to its own -attempt-0 row."""
     first: Final = (_MESSAGE_OPENING, _error_frame(error_type))
     last_reads: Final = (_message_opening(40), _error_frame(error_type))
     call: Final = await _stream_through_proxy(monkeypatch, {"hdo": [first, last_reads]}, num_retries=1, ordered=True)
     last: Final = await _base_success_row(monkeypatch, b"".join(last_reads))
+    first_alone: Final = await _base_success_row(monkeypatch, b"".join(first))
 
     assert call.reached == ("hdo", "hdo")
     assert _error_frame(error_type) in call.delivered, "the last attempt's error frame reached the client"
     assert [(row.model_id, row.status, row.error_code, row.error_class) for row in call.rows] == [
-        ("hdo", "failure", str(status), error_type)
+        ("hdo", "failure", str(status), error_type),
+        ("hdo", "failure", str(status), error_type),
     ]
-    assert (call.rows[0].spend, call.rows[0].total_tokens) == (last.spend, last.total_tokens), (
-        "billed at the last attempt's 41 tokens, not the first attempt's 11"
-    )
+    assert [(row.spend, row.total_tokens) for row in call.rows] == [
+        (last.spend, last.total_tokens),
+        (first_alone.spend, first_alone.total_tokens),
+    ], "the request's row billed at the last attempt's 41 tokens, the first attempt's own row at its 11"
 
 
 @pytest.mark.asyncio
