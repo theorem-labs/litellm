@@ -4548,6 +4548,7 @@ class TestOneFailureEventPerProxyRequest:
             self.failures: list[tuple[object, object, object, object]] = []
             self.failure_errors: list[tuple[object, ...]] = []
             self.failure_costs: list[object] = []
+            self.failure_deployments: list[object] = []
             self.successes = 0
 
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
@@ -4561,6 +4562,7 @@ class TestOneFailureEventPerProxyRequest:
             )
             self.failure_errors.append(_recorded_error(error))
             self.failure_costs.append(kwargs.get("response_cost", "response_cost missing"))
+            self.failure_deployments.append(payload["model_id"])
 
     async def _run(
         self,
@@ -4584,6 +4586,7 @@ class TestOneFailureEventPerProxyRequest:
 
         rows: list[tuple[object, object, object, object]] = []
         row_errors: list[tuple[object, ...]] = []
+        row_deployments: list[object] = []
 
         async def write_row(**values):
             row = get_logging_payload(
@@ -4593,6 +4596,7 @@ class TestOneFailureEventPerProxyRequest:
             error = (json.loads(metadata) if isinstance(metadata, str) else metadata)["error_information"]
             rows.append((error["error_class"], error["error_message"], row["total_tokens"], values["response_cost"]))
             row_errors.append(_recorded_error(error))
+            row_deployments.append(row["model_id"])
 
         capture = self._Capture()
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -4646,7 +4650,13 @@ class TestOneFailureEventPerProxyRequest:
 
             await GLOBAL_LOGGING_WORKER.flush()
         return SimpleNamespace(
-            reply=reply, events=capture, rows=rows, row_errors=row_errors, router=router, hosts=hosts
+            reply=reply,
+            events=capture,
+            rows=rows,
+            row_errors=row_errors,
+            row_deployments=row_deployments,
+            router=router,
+            hosts=hosts,
         )
 
     @pytest.mark.asyncio
@@ -4834,6 +4844,55 @@ class TestOneFailureEventPerProxyRequest:
         (row,) = run.row_errors
         assert (row[0], "final error" in row[3]) == ("502", True)
         assert run.events.failure_errors == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_whose_responses_stream_drops_records_its_own_dropped_stream(self, monkeypatch):
+        run = await self._failed_fallback(
+            monkeypatch,
+            [_provider_error(500, "first error"), _stream_dropped_before_content("/v1/responses")],
+            path="/v1/responses",
+            stream=True,
+        )
+
+        assert len(run.hosts) == 2
+        (event,) = run.events.failure_errors
+        assert ("provider dropped the stream" in event[3], "first error" in event[3]) == (True, False)
+        assert event in run.row_errors
+        assert run.events.failure_deployments == ["dep-b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fallback_content", "calls", "recorded_code", "recorded_deployment"),
+        [("hi", 3, "403", "dep-c"), ([{"type": "file"}], 2, "502", "dep-b")],
+    )
+    async def test_a_fallback_rejected_before_its_request_is_sent_keeps_the_last_sent_calls_error_and_deployment(
+        self, monkeypatch, fallback_content, calls, recorded_code, recorded_deployment
+    ):
+        run = await self._run(
+            monkeypatch,
+            [
+                _provider_error(500, "first error"),
+                _provider_error(502, "second error"),
+                _provider_error(403, "third error"),
+            ],
+            [_deployment(f"fixture-{group}", f"dep-{group}") for group in ("a", "b", "c")],
+            fallbacks=[
+                {
+                    "fixture-a": [
+                        "fixture-b",
+                        {"model": "fixture-c", "messages": [{"role": "user", "content": fallback_content}]},
+                    ]
+                }
+            ],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert len(run.hosts) == calls
+        (row,) = run.row_errors
+        assert row[0] == recorded_code
+        assert run.events.failure_errors == [row]
+        assert run.row_deployments == run.events.failure_deployments == [recorded_deployment]
 
     @pytest.mark.asyncio
     async def test_a_request_that_succeeds_on_retry_logs_no_failure(self, monkeypatch):
