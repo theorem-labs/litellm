@@ -1076,10 +1076,11 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         self,
         processed_chunk: ContentBlockDelta | MessageBlockDelta,
     ) -> ContentBlockDelta | MessageBlockDelta:
-        if processed_chunk["type"] != "message_delta" or not self._refusal_text:
+        if processed_chunk["type"] != "message_delta":
             return processed_chunk
         delta: Final = processed_chunk["delta"]
-        if delta.get("stop_reason") == "max_tokens":
+        stop_reason: Final = delta.get("stop_reason")
+        if stop_reason == "max_tokens" or (stop_reason != "refusal" and not self._refusal_text):
             return processed_chunk
         from litellm.llms.anthropic.pass_through.messages.utils import (
             refusal_stop_details,
@@ -1088,7 +1089,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         refusal_delta: Final[MessageDelta] = {
             **delta,
             "stop_reason": "refusal",
-            "stop_details": refusal_stop_details(self._refusal_text),
+            "stop_details": refusal_stop_details(self._refusal_text or None),
         }
         refusal_chunk: Final[MessageBlockDelta] = {**processed_chunk, "delta": refusal_delta}
         return refusal_chunk

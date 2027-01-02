@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
 )
 from litellm.llms.anthropic.pass_through.messages.utils import (
     refusal_stop_details,
+    responses_incomplete_stop_reason,
     responses_output_refusal_text,
 )
 from litellm.llms.anthropic.pass_through.utils import (
@@ -61,7 +62,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
     @staticmethod
     def translate_responses_api_usage_to_anthropic_usage(
-        raw_usage: ResponseAPIUsage | None,
+        raw_usage: ResponseAPIUsage | Mapping[str, object] | None,
     ) -> AnthropicUsage:
         """Map Responses API usage onto Anthropic usage, where ``input_tokens``
         excludes the cache-read and cache-write tokens reported alongside it.
@@ -729,7 +730,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                     )
                     stop_reason = "tool_use"
         if response.status == "incomplete":
-            stop_reason = "max_tokens"
+            stop_reason = responses_incomplete_stop_reason(response)
         elif refusal_text is not None:
             stop_reason = "refusal"
 

@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import anyio
@@ -16,9 +17,11 @@ from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.llms.anthropic.common_utils import validated_object_list, validated_object_mapping
 from litellm.llms.anthropic.pass_through.messages.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
     refusal_stop_details,
+    responses_incomplete_stop_reason,
     responses_output_refusal_text,
 )
 from litellm.responses.streaming_iterator import (
@@ -28,6 +31,7 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import ResponseAPIUsage
 
 from .transformation import (
     REASONING_SUMMARY_PART_SEPARATOR,
@@ -37,6 +41,15 @@ from .transformation import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
     from litellm.types.llms.openai import ResponseIncompleteEvent
+
+
+def _responses_usage(raw_usage: object) -> ResponseAPIUsage | Mapping[str, object] | None:
+    if isinstance(raw_usage, ResponseAPIUsage):
+        return raw_usage
+    usage_fields: Final = validated_object_mapping(raw_usage)
+    if usage_fields is None:
+        return None
+    return MappingProxyType({key: value for key, value in usage_fields.items() if isinstance(key, str)})
 
 
 class _UpstreamFailure(LiteLLMBaseModel):
@@ -401,19 +414,17 @@ class AnthropicResponsesStreamWrapper:
             "response.completed",
             "response.incomplete",
         ):
-            response_obj: Final = getattr(event, "response", None) or (
-                event.get("response") if isinstance(event, dict) else None
-            )
-            output: Final = (getattr(response_obj, "output", None) or ()) if response_obj is not None else ()
+            response_obj: Final = self._field(event, "response")
+            output: Final = validated_object_list(self._field(response_obj, "output")) or ()
             refusal_text: Final = responses_output_refusal_text(output) or (self._refusal_text or None)
-            status: Final = getattr(response_obj, "status", None) if response_obj is not None else None
+            status: Final = self._field(response_obj, "status")
             has_tool_call: Final = any(
                 getattr(item, "type", None) == "function_call"
                 or (isinstance(item, dict) and item.get("type") == "function_call")
                 for item in output
             )
             stop_reason: Final = (
-                "max_tokens"
+                responses_incomplete_stop_reason(response_obj)
                 if status == "incomplete"
                 else "refusal"
                 if refusal_text is not None
@@ -423,10 +434,8 @@ class AnthropicResponsesStreamWrapper:
             )
             anthropic_usage: Final[AnthropicUsage] = (
                 LiteLLMAnthropicToResponsesAPIAdapter.translate_responses_api_usage_to_anthropic_usage(
-                    getattr(response_obj, "usage", None)
+                    _responses_usage(self._field(response_obj, "usage"))
                 )
-                if response_obj is not None
-                else AnthropicUsage(input_tokens=0, output_tokens=0)
             )
 
             message_delta_payload: Final = {
