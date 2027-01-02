@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, runtime_checka
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import redact_string, verbose_proxy_logger
 from litellm.constants import (
     CLI_SESSION_KEY_PREFIX,
     EMPTY_MAPPING,
@@ -34,10 +34,10 @@ from litellm.constants import (
 from litellm.litellm_core_utils.classifier_logging import classifier_audit_fields, without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
+    is_litellm_limit_rejection,
     proxy_stamped_used_client_oauth_token,
     reconstruct_model_name,
 )
-from litellm.litellm_core_utils.error_normalization import UPSTREAM_PASSTHROUGH
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
 from litellm.litellm_core_utils.litellm_logging import (
@@ -50,8 +50,9 @@ from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.llms.anthropic.common_utils import resolve_used_client_oauth_token
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.proxy._types import (
+    ProxyErrorTypes,
+    ProxyException,
     SpendLogsMetadata,
     SpendLogsMetadataFields,
     SpendLogsPayload,
@@ -60,7 +61,12 @@ from litellm.proxy._types import (
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.utils import PrismaClient, hash_token
-from litellm.types.router import DeploymentTypedDict, LiteLLM_Params
+from litellm.types.router import (
+    DeploymentTypedDict,
+    LiteLLM_Params,
+    RouterRateLimitError,
+    RouterRateLimitErrorBasic,
+)
 from litellm.types.utils import (
     NO_FAILED_ATTEMPT,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -1545,14 +1551,57 @@ def _redact_prompt_fields_in_guardrail_entry(
     return {**redacted, "guardrail_response": preserved_stats}
 
 
-def _is_provider_error_text(
-    error_information: StandardLoggingPayloadErrorInformation, original_exception: BaseException | None
-) -> bool:
-    return (
-        bool(error_information.get("llm_provider"))
-        or isinstance(original_exception, BaseLLMException)
-        or error_information.get("normalized_error") == UPSTREAM_PASSTHROUGH
+_LITELLM_OWNED_PROXY_ERROR_TYPES: Final = frozenset(
+    error_type.value
+    for error_type in (
+        ProxyErrorTypes.budget_exceeded,
+        ProxyErrorTypes.no_db_connection,
+        ProxyErrorTypes.token_not_found_in_db,
+        ProxyErrorTypes.key_model_access_denied,
+        ProxyErrorTypes.team_model_access_denied,
+        ProxyErrorTypes.user_model_access_denied,
+        ProxyErrorTypes.customer_model_access_denied,
+        ProxyErrorTypes.org_model_access_denied,
+        ProxyErrorTypes.project_model_access_denied,
+        ProxyErrorTypes.agent_model_access_denied,
+        ProxyErrorTypes.routing_preflight_denied,
+        ProxyErrorTypes.model_cost_map_missing,
+        ProxyErrorTypes.expired_key,
+        ProxyErrorTypes.auth_error,
+        ProxyErrorTypes.auth_provider_unavailable,
+        ProxyErrorTypes.team_member_permission_error,
+        ProxyErrorTypes.key_vector_store_access_denied,
+        ProxyErrorTypes.team_vector_store_access_denied,
+        ProxyErrorTypes.org_vector_store_access_denied,
+        ProxyErrorTypes.user_vector_store_access_denied,
+        ProxyErrorTypes.key_search_tool_access_denied,
+        ProxyErrorTypes.team_search_tool_access_denied,
+        ProxyErrorTypes.user_search_tool_access_denied,
+        ProxyErrorTypes.tool_access_denied,
     )
+)
+
+
+def _is_litellm_owned_error_text(original_exception: BaseException | None) -> bool:
+    if isinstance(original_exception, ProxyException):
+        return original_exception.type in _LITELLM_OWNED_PROXY_ERROR_TYPES
+    if isinstance(original_exception, (RouterRateLimitError, RouterRateLimitErrorBasic)):
+        return True
+    return original_exception is not None and is_litellm_limit_rejection(original_exception)
+
+
+def _without_error_text(
+    error_information: StandardLoggingPayloadErrorInformation, original_exception: BaseException | None
+) -> StandardLoggingPayloadErrorInformation:
+    message_withheld: Final[StandardLoggingPayloadErrorInformation] = (
+        {**error_information, "error_message": REDACTED_BY_LITELLM}
+        if error_information.get("error_message")
+        else error_information
+    )
+    if "traceback" not in error_information:
+        return message_withheld
+    frames: Final = StandardLoggingPayloadSetup.get_error_traceback_frames(original_exception)
+    return {**message_withheld, "traceback": redact_string(frames)}
 
 
 def sanitize_error_information_for_spend_logs(
@@ -1569,11 +1618,13 @@ def sanitize_error_information_for_spend_logs(
     - Always: cap ``error_message`` and ``traceback`` with the existing
       ``MAX_STRING_LENGTH_PROMPT_IN_DB`` DB-storage safeguard.
     - When ``store_prompts_in_spend_logs`` is False: replace the ``error_message``
-      of a provider or upstream pass-through error with ``REDACTED_BY_LITELLM``,
-      since a provider's free text can quote the request or the reply, and
-      additionally redact ``'input'`` / ``'messages'`` / ``'prompt'`` values *and*
-      Pydantic v2 ``input_value=...`` assignments inside both ``error_message``
-      and ``traceback`` so prompts cannot leak through either field.
+      with ``REDACTED_BY_LITELLM`` and keep only the stack frames in ``traceback``,
+      unless LiteLLM wrote the text itself (its budget, rate-limit, router
+      no-deployments and owned-type ``ProxyException`` denials), since any other
+      error text can quote the request or the provider's reply. Then redact
+      ``'input'`` / ``'messages'`` / ``'prompt'`` values *and* Pydantic v2
+      ``input_value=...`` assignments inside both ``error_message`` and
+      ``traceback`` so prompts cannot leak through either field.
 
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
@@ -1582,12 +1633,15 @@ def sanitize_error_information_for_spend_logs(
         return None
 
     stores_prompts: Final = should_store_prompts_and_responses_in_spend_logs()
+    withheld: Final = (
+        error_information
+        if stores_prompts or _is_litellm_owned_error_text(original_exception)
+        else _without_error_text(error_information, original_exception)
+    )
     persisted: Final = (
-        {**error_information, "error_message": original_exception.spend_log_error_message}
+        {**withheld, "error_message": original_exception.spend_log_error_message}
         if isinstance(original_exception, ProxyModelNotFoundError)
-        else {**error_information, "error_message": REDACTED_BY_LITELLM}
-        if not stores_prompts and _is_provider_error_text(error_information, original_exception)
-        else error_information
+        else withheld
     )
     sanitized = cast(dict, {**persisted})
 

@@ -128,7 +128,7 @@ def safe_divide(
     return numerator / denominator
 
 
-def _is_litellm_limit_rejection(exception: BaseException) -> bool:
+def is_litellm_limit_rejection(exception: BaseException) -> bool:
     from litellm.exceptions import RateLimitErrorCategory
 
     litellm_limit_categories: Final = frozenset(
@@ -138,7 +138,7 @@ def _is_litellm_limit_rejection(exception: BaseException) -> bool:
 
 
 def _is_proxy_rejection(exception: BaseException) -> bool:
-    if _is_litellm_limit_rejection(exception):
+    if is_litellm_limit_rejection(exception):
         return True
     try:
         from starlette.exceptions import HTTPException

@@ -1,25 +1,28 @@
 import asyncio
 import json
 import logging
+import traceback
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import openai
 import pytest
 from fastapi import HTTPException
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELLM
+from litellm.exceptions import RateLimitErrorCategory
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -36,6 +39,7 @@ from litellm.proxy.utils import ProxyUpdateSpend, _failure_fields_to_lift
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.router import RouterRateLimitError
 from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, PromptTokensDetailsWrapper, Usage
 
 
@@ -2149,12 +2153,16 @@ async def test_async_post_call_failure_hook_uses_actual_start_time():
         assert duration >= 55, f"Duration should be ~60s, got {duration}s"
 
 
-async def _invoke_failure_hook_with_raised_exception():
+async def _invoke_failure_hook_with_raised_exception(monkeypatch: pytest.MonkeyPatch):
     """Run the failure hook with an exception that has a real ``__traceback__``.
 
     Returns the metadata dict that was forwarded to ``update_database`` so the
     caller can assert on its ``error_information`` payload.
     """
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delenv("STORE_PROMPTS_IN_SPEND_LOGS", raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
     logger = ProxyDBLogger()
     user_api_key_dict = UserAPIKeyAuth(
         api_key="test_api_key",
@@ -2191,7 +2199,7 @@ async def test_failure_hook_keeps_error_information_traceback_by_default(monkeyp
     """Without the opt-in env var, the SpendLogs row carries the full traceback."""
     monkeypatch.delenv("LITELLM_SUPPRESS_SPEND_LOG_TRACEBACKS", raising=False)
 
-    metadata = await _invoke_failure_hook_with_raised_exception()
+    metadata = await _invoke_failure_hook_with_raised_exception(monkeypatch)
 
     error_information = metadata["error_information"]
     assert error_information["error_class"] == "RuntimeError"
@@ -2216,7 +2224,7 @@ async def test_failure_hook_drops_error_information_traceback_when_env_set(
     original_level = verbose_proxy_logger.level
     verbose_proxy_logger.setLevel(logging.INFO)
     try:
-        metadata = await _invoke_failure_hook_with_raised_exception()
+        metadata = await _invoke_failure_hook_with_raised_exception(monkeypatch)
     finally:
         verbose_proxy_logger.setLevel(original_level)
 
@@ -2873,6 +2881,7 @@ async def test_async_post_call_failure_hook_persists_no_raw_model_on_an_unknown_
 
 
 _PROVIDER_REPLY_MARKER: Final = "SYNTH-PROVIDER-REPLY-5d1e"
+_PROVIDER_REQUEST: Final = httpx.Request("POST", "https://provider.invalid/v1/chat/completions")
 
 
 async def _failure_rows_error_information(
@@ -2945,9 +2954,50 @@ def _without_error_message(rows: list[dict[str, object]]) -> list[dict[str, obje
             ),
             id="pass-through-upstream-error",
         ),
+        pytest.param(
+            litellm.InternalServerError(
+                message=f"The model is repeating the same chunk = {_PROVIDER_REPLY_MARKER}.", model="", llm_provider=""
+            ),
+            id="repeated-chunk-error",
+        ),
+        pytest.param(
+            litellm.JSONSchemaValidationError(
+                model="", llm_provider="", raw_response=_PROVIDER_REPLY_MARKER, schema="{}"
+            ),
+            id="json-schema-validation-error",
+        ),
+        pytest.param(
+            openai.BadRequestError(
+                message=f"Error code: 400 - {_PROVIDER_REPLY_MARKER}",
+                response=httpx.Response(400, request=_PROVIDER_REQUEST),
+                body=None,
+            ),
+            id="raw-openai-sdk-error",
+        ),
+        pytest.param(
+            httpx.HTTPStatusError(
+                f"Client error '400 Bad Request' {_PROVIDER_REPLY_MARKER}",
+                request=_PROVIDER_REQUEST,
+                response=httpx.Response(400, request=_PROVIDER_REQUEST),
+            ),
+            id="raw-httpx-status-error",
+        ),
+        pytest.param(
+            ProxyException(
+                message=f"Internal Server Error, {_PROVIDER_REPLY_MARKER}",
+                type=ProxyErrorTypes.internal_server_error,
+                param=None,
+                code=500,
+            ),
+            id="generic-proxy-exception",
+        ),
+        pytest.param(
+            HTTPException(status_code=401, detail=f"Authentication Error, {_PROVIDER_REPLY_MARKER}"),
+            id="http-exception",
+        ),
     ],
 )
-async def test_spend_rows_keep_provider_error_text_only_when_prompts_are_stored(
+async def test_spend_rows_keep_error_text_litellm_does_not_own_only_when_prompts_are_stored(
     monkeypatch: pytest.MonkeyPatch, final_failure: Exception
 ):
     stored: Final = await _failure_rows_error_information(monkeypatch, True, final_failure)
@@ -2961,13 +3011,105 @@ async def test_spend_rows_keep_provider_error_text_only_when_prompts_are_stored(
 
 
 @pytest.mark.asyncio
-async def test_spend_row_keeps_litellm_owned_error_text_when_prompts_are_not_stored(monkeypatch: pytest.MonkeyPatch):
-    owned_failure: Final = HTTPException(status_code=401, detail=f"Authentication Error, {_PROVIDER_REPLY_MARKER}")
-
+@pytest.mark.parametrize(
+    "owned_failure",
+    [
+        pytest.param(
+            litellm.BudgetExceededError(
+                current_cost=2.0,
+                max_budget=1.0,
+                message=f"Budget has been exceeded! {_PROVIDER_REPLY_MARKER}",
+                llm_provider="openai",
+            ),
+            id="budget-exceeded",
+        ),
+        pytest.param(
+            litellm.RateLimitError(
+                message=f"Crossed TPM / RPM / Max Parallel Request Limit {_PROVIDER_REPLY_MARKER}",
+                llm_provider="openai",
+                model="gpt-4.1",
+                category=RateLimitErrorCategory.LITELLM_RATE_LIMIT,
+            ),
+            id="litellm-rate-limit",
+        ),
+        pytest.param(
+            RouterRateLimitError(
+                model=_PROVIDER_REPLY_MARKER, cooldown_time=5.0, enable_pre_call_checks=False, cooldown_list=[]
+            ),
+            id="router-no-deployments",
+        ),
+        pytest.param(
+            ProxyException(
+                message=f"Authentication Error - Expired Key. {_PROVIDER_REPLY_MARKER}",
+                type=ProxyErrorTypes.expired_key,
+                param=None,
+                code=400,
+            ),
+            id="expired-key",
+        ),
+        pytest.param(
+            ProxyException(
+                message=f"Authentication Error, {_PROVIDER_REPLY_MARKER}",
+                type=ProxyErrorTypes.token_not_found_in_db.value,
+                param=None,
+                code=401,
+            ),
+            id="key-not-found-with-a-plain-string-type",
+        ),
+    ],
+)
+async def test_spend_row_keeps_litellm_owned_error_text_when_prompts_are_not_stored(
+    monkeypatch: pytest.MonkeyPatch, owned_failure: Exception
+):
     final_row, attempt_row = await _failure_rows_error_information(monkeypatch, False, owned_failure)
+    logged: Final = StandardLoggingPayloadSetup.get_error_information(owned_failure)
 
-    assert final_row["error_message"] == str(owned_failure)
+    assert final_row["error_message"] == logged["error_message"]
+    assert _PROVIDER_REPLY_MARKER in str(final_row["error_message"])
     assert attempt_row["error_message"] == REDACTED_BY_LITELLM
+
+
+def _raised_with_caller_traceback(failure: Exception) -> tuple[Exception, str]:
+    try:
+        raise failure
+    except Exception:
+        return failure, traceback.format_exc()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_prompts", [True, False], ids=["prompts-stored", "prompts-not-stored"])
+async def test_spend_row_traceback_carries_withheld_error_text_only_when_prompts_are_stored(
+    monkeypatch: pytest.MonkeyPatch, store_prompts: bool
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delenv("STORE_PROMPTS_IN_SPEND_LOGS", raising=False)
+    monkeypatch.delenv("LITELLM_SUPPRESS_SPEND_LOG_TRACEBACKS", raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": store_prompts})
+    failure, caller_traceback = _raised_with_caller_traceback(
+        openai.InternalServerError(
+            message=f"Error code: 500 - {_PROVIDER_REPLY_MARKER}",
+            response=httpx.Response(500, request=_PROVIDER_REQUEST),
+            body=None,
+        )
+    )
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
+        original_exception=failure,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+        traceback_str=caller_traceback,
+    )
+
+    error_information: Final = writer.update_database.call_args.kwargs["kwargs"]["litellm_params"]["metadata"][
+        "error_information"
+    ]
+    assert _PROVIDER_REPLY_MARKER in caller_traceback
+    assert (_PROVIDER_REPLY_MARKER in error_information["traceback"]) == store_prompts
+    assert f"in {_raised_with_caller_traceback.__name__}" in error_information["traceback"]
+    assert (error_information["error_message"] == REDACTED_BY_LITELLM) != store_prompts
 
 
 class _NeverStringifiedMetadataValue:
@@ -3416,11 +3558,17 @@ async def test_no_billed_attempt_row_keeps_a_traceback_when_spend_log_tracebacks
 
 
 @pytest.mark.asyncio
-async def test_an_estimated_earlier_timeout_keeps_its_timeout_when_the_request_ends_in_another_failure():
+async def test_an_estimated_earlier_timeout_keeps_its_timeout_when_the_request_ends_in_another_failure(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from fastapi import HTTPException
 
     from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+    from litellm.proxy import proxy_server
     from litellm.proxy.utils import _billed_earlier_attempts
+
+    monkeypatch.delenv("STORE_PROMPTS_IN_SPEND_LOGS", raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
 
     usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
     timeout: Final = litellm.Timeout("Request timed out.", model="gpt-4.1", llm_provider="openai")

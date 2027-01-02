@@ -6544,12 +6544,21 @@ class StandardLoggingPayloadSetup:
             return None
 
     @staticmethod
+    def get_error_traceback_frames(original_exception: BaseException | None) -> str:
+        from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
+
+        if original_exception is None or not (
+            litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception)
+        ):
+            return ""
+        tb: Final[TracebackType | None] = getattr(original_exception, "__traceback__", None)
+        return "".join(traceback.format_tb(tb)[:MAXIMUM_TRACEBACK_LINES_TO_LOG]) if tb else ""
+
+    @staticmethod
     def get_error_information(
         original_exception: Exception | None,
         traceback_str: str | None = None,
     ) -> StandardLoggingPayloadErrorInformation:
-        from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
-
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
         # Stringified for Prisma JSON compatibility.
@@ -6565,14 +6574,9 @@ class StandardLoggingPayloadSetup:
         error_class: Final[str] = str(original_exception.__class__.__name__) if original_exception else ""
         _llm_provider_in_exception: Final = getattr(original_exception, "llm_provider", "")
 
-        traceback_info = traceback_str or ""
-        if original_exception and (
-            litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception)
-        ):
-            tb: Final[TracebackType | None] = getattr(original_exception, "__traceback__", None)
-            if tb:
-                tb_lines: Final = traceback.format_tb(tb)
-                traceback_info += "".join(tb_lines[:MAXIMUM_TRACEBACK_LINES_TO_LOG])  # Limit to first 100 lines
+        traceback_info: Final = (traceback_str or "") + StandardLoggingPayloadSetup.get_error_traceback_frames(
+            original_exception
+        )
 
         # Prefer the `.message` attribute (set by ProxyException and every
         # litellm.exceptions.* class) over str(exc); ProxyException does not

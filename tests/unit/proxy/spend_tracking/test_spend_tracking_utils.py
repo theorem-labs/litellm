@@ -18,7 +18,13 @@ from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, LITELLM_TRUNCATIO
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.proxy._types import SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import (
+    ProxyErrorTypes,
+    ProxyException,
+    SpendLogsMetadataFields,
+    SpendLogsPayload,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
@@ -1528,7 +1534,7 @@ def test_get_logging_payload_persists_no_raw_model_for_a_prompt_shaped_moderatio
     )
     assert (payload["model"], payload["model_group"]) == (UNKNOWN_MODEL_SPEND_LOG_MODEL, "")
     assert persisted_error["error_message"] == (scrubbed_message if store_prompts else REDACTED_BY_LITELLM)
-    assert persisted_error["traceback"].endswith(scrubbed_message)
+    assert (scrubbed_message in persisted_error["traceback"]) == store_prompts
     assert "medical records" not in payload["metadata"]
 
 
@@ -3372,25 +3378,28 @@ def test_redact_prompt_leaks_handles_unterminated_value():
 def test_sanitize_error_information_redacts_traceback_when_not_storing_prompts(
     mock_should_store,
 ):
-    # If a Python exception bubbles up with the request body embedded in
-    # its repr (e.g. ValueError(f"bad request: {body}")), the traceback
-    # column would carry the prompt unredacted. Verify the redaction
-    # covers the traceback field too.
+    # LiteLLM's own errors keep the caller's traceback text. If it chains an
+    # exception with the request body embedded in its repr (e.g.
+    # ValueError(f"bad request: {body}")), the traceback column would carry
+    # the prompt unredacted. Verify the redaction covers the traceback field too.
     mock_should_store.return_value = False
 
     error_info = {
-        "error_code": "500",
-        "error_class": "ValueError",
+        "error_code": "401",
+        "error_class": "ProxyException",
         "llm_provider": "",
         "traceback": (
             'Traceback (most recent call last):\n  File "x.py", line 1, in <module>\n'
             '    raise ValueError({"input":[{"role":"user","content":"tb-leaked-prompt"}]})\n'
             "ValueError: invalid request"
         ),
-        "error_message": "invalid request",
+        "error_message": "Authentication Error, invalid request",
     }
+    auth_error: Final = ProxyException(
+        message="Authentication Error, invalid request", type=ProxyErrorTypes.auth_error, param=None, code=401
+    )
 
-    sanitized = sanitize_error_information_for_spend_logs(error_info)
+    sanitized = sanitize_error_information_for_spend_logs(error_info, original_exception=auth_error)
 
     assert sanitized is not None
     assert "tb-leaked-prompt" not in sanitized["traceback"]
@@ -3512,29 +3521,46 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
 def test_sanitize_error_information_redacts_pydantic_assignment_form(
     mock_should_store,
 ):
-    # End-to-end: a pydantic-style error that lands in error_message must be
-    # redacted under the spend-log path, not just the regex-level helper.
+    # End-to-end: a pydantic-style error that LiteLLM's auth wraps in its own
+    # error text must be redacted under the spend-log path, not just the
+    # regex-level helper.
     mock_should_store.return_value = False
 
+    wrapped_message: Final = (
+        "Authentication Error, 1 validation error for ChatCompletionRequest\n"
+        "messages\n"
+        "  Field required "
+        "[type=missing, input_value={'prompt': 'leaked-via-pydantic-msg'}, "
+        "input_type=dict]"
+    )
     error_info = {
-        "error_code": "422",
-        "error_class": "ValidationError",
+        "error_code": "401",
+        "error_class": "ProxyException",
         "llm_provider": "",
         "traceback": "",
-        "error_message": (
-            "1 validation error for ChatCompletionRequest\n"
-            "messages\n"
-            "  Field required "
-            "[type=missing, input_value={'prompt': 'leaked-via-pydantic-msg'}, "
-            "input_type=dict]"
-        ),
+        "error_message": wrapped_message,
     }
+    auth_error: Final = ProxyException(message=wrapped_message, type=ProxyErrorTypes.auth_error, param=None, code=401)
 
-    sanitized = sanitize_error_information_for_spend_logs(error_info)
+    sanitized = sanitize_error_information_for_spend_logs(error_info, original_exception=auth_error)
 
     assert sanitized is not None
     assert "leaked-via-pydantic-msg" not in sanitized["error_message"]
     assert REDACTED_BY_LITELM_STRING in sanitized["error_message"]
+
+
+@patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
+def test_sanitize_error_information_keeps_an_attempt_without_an_error_empty_when_not_storing_prompts(
+    mock_should_store,
+):
+    mock_should_store.return_value = False
+
+    sanitized: Final = sanitize_error_information_for_spend_logs(
+        StandardLoggingPayloadSetup.get_error_information(original_exception=None)
+    )
+
+    assert sanitized is not None
+    assert (sanitized["error_message"], sanitized["traceback"]) == ("", "")
 
 
 # ── _redact_logged_api_key unit tests ──────────────────────────────────────
@@ -3547,7 +3573,10 @@ def test_sanitize_error_information_redacts_pydantic_assignment_form(
             ProxyModelNotFoundError(route="/chat/completions", model_name=_RAW_MODEL_WITH_PROMPT),
             "/chat/completions: Invalid model name passed in. Call `/v1/models` to view available models for your key.",
         ),
-        (ValueError("provider timed out"), "provider timed out"),
+        (
+            litellm.BudgetExceededError(current_cost=2.0, max_budget=1.0),
+            "Budget has been exceeded! Current cost: 2.0, Max budget: 1.0",
+        ),
     ],
 )
 def test_sanitize_error_information_persists_no_raw_model_for_an_unknown_model_rejection(
