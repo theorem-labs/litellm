@@ -23,7 +23,12 @@ from litellm.llms.anthropic.pass_through.messages.utils import INCOMPLETE_STREAM
 from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import (
     AnthropicResponsesStreamWrapper,
 )
-from litellm.types.llms.openai import ResponseFailedEvent, ResponseIncompleteEvent, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    IncompleteDetails,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+)
 
 
 def _armed_logging_obj(on_stream_failure):
@@ -518,6 +523,84 @@ class TestRefusalStreamEvents:
         chunks = _process_all([event])
         message_delta = next(c for c in chunks if c["type"] == "message_delta")
         assert message_delta["delta"] == expected_delta, chunks
+
+    @pytest.mark.parametrize(
+        ("incomplete_reason", "output", "expected_stop"),
+        [
+            (
+                "content_filter",
+                [
+                    {
+                        "type": "message",
+                        "id": "msg_refused",
+                        "role": "assistant",
+                        "status": "incomplete",
+                        "content": [{"type": "refusal", "refusal": "SYNTH-REFUSAL-9b2"}],
+                    }
+                ],
+                ("refusal", {"type": "refusal", "category": None, "explanation": "SYNTH-REFUSAL-9b2"}),
+            ),
+            ("content_filter", [], ("refusal", {"type": "refusal", "category": None, "explanation": None})),
+            ("max_output_tokens", [], ("max_tokens", None)),
+        ],
+    )
+    def test_raw_incomplete_event_reads_like_its_typed_form(self, incomplete_reason, output, expected_stop):
+        raw_event = {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_incomplete",
+                "created_at": 0,
+                "status": "incomplete",
+                "incomplete_details": {"reason": incomplete_reason},
+                "output": output,
+                "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+            },
+        }
+        raw_chunks = _process_all([raw_event])
+        message_delta = next(c for c in raw_chunks if c["type"] == "message_delta")
+        assert (message_delta["delta"]["stop_reason"], message_delta["delta"].get("stop_details")) == expected_stop
+        assert message_delta["usage"]["output_tokens"] == 7, raw_chunks
+        assert raw_chunks == _process_all([ResponseIncompleteEvent.model_validate(raw_event)])
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            pytest.param(
+                ResponseIncompleteEvent.model_construct(
+                    type="response.incomplete",
+                    response=ResponsesAPIResponse.model_construct(
+                        id="resp_incomplete",
+                        created_at=0,
+                        status="incomplete",
+                        incomplete_details={"reason": "content_filter"},
+                        output=[],
+                    ),
+                ),
+                id="typed-response-raw-details",
+            ),
+            pytest.param(
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_incomplete",
+                        "created_at": 0,
+                        "status": "incomplete",
+                        "incomplete_details": IncompleteDetails(reason="content_filter"),
+                        "output": [],
+                    },
+                },
+                id="raw-response-typed-details",
+            ),
+        ],
+    )
+    def test_incomplete_content_filter_is_a_refusal_whatever_the_payload_shapes(self, event):
+        chunks = _process_all([event])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert message_delta["delta"] == {
+            "stop_reason": "refusal",
+            "stop_sequence": None,
+            "stop_details": {"type": "refusal", "category": None, "explanation": None},
+        }, chunks
 
 
 def _collect(stream) -> list:

@@ -13,6 +13,7 @@ from litellm.llms.anthropic.common_utils import (
     sanitize_tool_use_ids_in_anthropic_messages,
     strip_empty_content_blocks_from_anthropic_messages,
     validated_object_list,
+    validated_object_mapping,
 )
 from litellm.llms.anthropic.pass_through.utils import is_reasoning_auto_summary_enabled
 from litellm.types.llms.anthropic import (
@@ -75,6 +76,12 @@ def _mapping_str_field(container: object, key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _payload_field(payload: object, key: str) -> object | None:
+    """One field of a typed or raw-dictionary provider payload."""
+    fields: Final = validated_object_mapping(payload)
+    return fields.get(key) if fields is not None else getattr(payload, key, None)
+
+
 def openai_chat_refusal_text(message_or_delta: object) -> str | None:
     """
     Refusal text carried by an OpenAI Chat Completions message or streaming delta,
@@ -122,9 +129,9 @@ def responses_output_refusal_text(output: Iterable[object]) -> str | None:
 
 
 def responses_incomplete_stop_reason(response: object) -> Literal["max_tokens", "refusal"]:
-    """The Anthropic ``stop_reason`` of an OpenAI Responses response that ended ``incomplete``."""
-    incomplete_details: Final = getattr(response, "incomplete_details", None)
-    return "refusal" if getattr(incomplete_details, "reason", None) == "content_filter" else "max_tokens"
+    """The Anthropic ``stop_reason`` of an OpenAI Responses response, typed or raw, that ended ``incomplete``."""
+    incomplete_reason: Final = _payload_field(_payload_field(response, "incomplete_details"), "reason")
+    return "refusal" if incomplete_reason == "content_filter" else "max_tokens"
 
 
 def safeguard_refusal_error(model: str, stop_details: Mapping[str, object]) -> "ContentPolicyViolationError":

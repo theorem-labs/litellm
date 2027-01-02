@@ -62,7 +62,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
     @staticmethod
     def translate_responses_api_usage_to_anthropic_usage(
-        raw_usage: ResponseAPIUsage | None,
+        raw_usage: ResponseAPIUsage | Mapping[str, object] | None,
     ) -> AnthropicUsage:
         """Map Responses API usage onto Anthropic usage, where ``input_tokens``
         excludes the cache-read and cache-write tokens reported alongside it.
