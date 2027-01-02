@@ -25,6 +25,7 @@ from collections import defaultdict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Generator,
     Iterable,
@@ -487,6 +488,24 @@ def model_info_is_active_for_environment(model_info: Mapping[str, object] | None
 
 _PreRoutingStrategyT = TypeVar("_PreRoutingStrategyT")
 _CallbackT = TypeVar("_CallbackT")
+_RetryResultT: Final = TypeVar("_RetryResultT")
+
+
+async def _await_keeping_its_own_cause(retry: Awaitable[_RetryResultT], handled_before: BaseException) -> _RetryResultT:
+    """
+    Await a retry that runs while the caller still handles ``handled_before``. asyncio throws a socket error into the
+    awaiting coroutines, and CPython sets the error's context to the handled error as it enters the caller's frame,
+    which cuts the retry's own timeout out of its chain. So the retry's own context becomes its cause here, before the
+    error gets there
+    """
+    try:
+        return await retry
+    except Exception as e:
+        own_context: Final = e.__context__
+        if e.__cause__ is not None or own_context is None or own_context is handled_before:
+            raise
+        raise e from own_context
+
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset({"model", "api_base", "api_key", "api_version"})
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
@@ -8307,7 +8326,9 @@ class Router:
                     _metadata["attempted_retries"] = current_attempt + 1
                     _metadata["max_retries"] = num_retries
                     # if the function call is successful, no exception will be raised and we'll break out of the loop
-                    response = await self.make_call(original_function, *args, **kwargs)
+                    response = await _await_keeping_its_own_cause(
+                        self.make_call(original_function, *args, **kwargs), first_failure
+                    )
                     if coroutine_checker.is_async_callable(response):  # async errors are often returned as coroutines
                         response = await response
 

@@ -16178,6 +16178,68 @@ async def test_anthropic_messages_stream_retries_are_counted_for_num_retries_per
     assert call.kwargs["litellm_metadata"]["request_retry_count"] == 2
 
 
+_HEADERS_THEN_NO_BODY: Final = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n"
+_ANSWERED_408: Final = (
+    b"HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+)
+
+
+def _provider_replying_in_turn(
+    replies: tuple[bytes, ...],
+) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]:
+    turns: Final = iter(replies)
+
+    async def reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head: Final = await reader.readuntil(b"\r\n\r\n")
+        body_length: Final = next(
+            (int(line.split(b":", 1)[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")),
+            0,
+        )
+        await reader.readexactly(body_length)
+        writer.write(next(turns))
+        await writer.drain()
+        await asyncio.sleep(1)
+        writer.close()
+
+    return reply
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_times_out_reading_the_answer_is_recorded_as_a_read_timeout() -> None:
+    """The router runs each retry while it handles the first attempt's error, and asyncio delivers a read timeout by
+    throwing it into the awaiting coroutines. The retry that answers 408 has no read timeout of its own"""
+    replies: Final = (_HEADERS_THEN_NO_BODY, _ANSWERED_408, _HEADERS_THEN_NO_BODY)
+    metadata: Final[dict[str, object]] = {}
+    async with await asyncio.start_server(_provider_replying_in_turn(replies), "127.0.0.1", 0) as provider:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "stalled",
+                    "litellm_params": {
+                        "model": "openai/gpt-4.1",
+                        "api_key": "fake",
+                        "api_base": f"http://127.0.0.1:{provider.sockets[0].getsockname()[1]}/v1",
+                        "timeout": 0.3,
+                        "max_retries": 0,
+                    },
+                }
+            ],
+            num_retries=2,
+            retry_after=0,
+        )
+        with pytest.raises(litellm.Timeout):
+            await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion's overloads take untyped kwargs
+                model="stalled", messages=[{"role": "user", "content": "ping"}], metadata=metadata
+            )
+
+    records: Final = _RETRY_RECORDS.validate_python(metadata["previous_models"])
+    assert [(record["attempted_retries"], record["read_timeout"]) for record in records] == [
+        (0, True),
+        (1, False),
+        (2, True),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_anthropic_messages_retries_run_out_before_the_fallback_chain_is_consulted():
     """Same-group retries come first; the fallback group is reached only once num_retries is spent."""
