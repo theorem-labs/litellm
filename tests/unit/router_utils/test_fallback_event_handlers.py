@@ -1891,13 +1891,17 @@ def test_committed_retry_budget_for_request_is_the_budget_a_retry_stamped(kwargs
     assert committed_retry_budget_for_request(kwargs) == expected
 
 
-def test_carry_over_routed_deployment_copies_model_info_into_the_snapshot():
+def test_carry_over_routed_deployment_copies_model_info_and_model_into_the_snapshot():
     live_kwargs = {"litellm_metadata": {"model_info": {"id": "dep-1"}, "deployment": "anthropic/glm-a"}}
     snapshot = {"litellm_metadata": {"model_group": "glm"}}
 
     carry_over_routed_deployment(live_kwargs=live_kwargs, snapshot=snapshot)
 
-    assert snapshot["litellm_metadata"] == {"model_group": "glm", "model_info": {"id": "dep-1"}}
+    assert snapshot["litellm_metadata"] == {
+        "model_group": "glm",
+        "model_info": {"id": "dep-1"},
+        "deployment": "anthropic/glm-a",
+    }
     assert snapshot["litellm_metadata"]["model_info"] is not live_kwargs["litellm_metadata"]["model_info"]
     assert routed_deployment_id(snapshot) == "dep-1"
 

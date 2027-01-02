@@ -3903,9 +3903,8 @@ class Router:
                 for item in model_response:
                     yield item
             except MidStreamFallbackError as e:
-                if fallbacks_disabled_for_request(initial_kwargs) or (
-                    not e.is_pre_first_chunk
-                    and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
+                if not e.is_pre_first_chunk and (
+                    e.generated_content or _stream_chunks_have_generated_content(model_response.chunks)
                 ):
                     if e.original_exception is not None:
                         raise e.original_exception from e
