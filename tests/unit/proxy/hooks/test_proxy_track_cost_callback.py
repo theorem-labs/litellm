@@ -4048,10 +4048,10 @@ def _chat_answer() -> httpx.Response:
     )
 
 
-def _deployment(group: str, deployment_id: str) -> dict[str, object]:
+def _deployment(group: str, deployment_id: str, model: str = "openai/gpt-4.1") -> dict[str, object]:
     return {
         "model_name": group,
-        "litellm_params": {"model": "openai/gpt-4.1", "api_key": "fake", "api_base": _RETRIED_API_BASE, "max_retries": 0},
+        "litellm_params": {"model": model, "api_key": "fake", "api_base": _RETRIED_API_BASE, "max_retries": 0},
         "model_info": {"id": deployment_id},
     }
 
@@ -4069,14 +4069,14 @@ def _falling_back_router(num_retries: int) -> litellm.Router:
     )
 
 
-async def _spend_rows(
+async def _written_spend_rows(
     router: litellm.Router, provider_replies: tuple[httpx.Response | httpx.TimeoutException, ...]
-) -> tuple[tuple[str, float], ...]:
-    """The ``(request id, cost)`` of every spend row a proxy request writes when ``router`` serves it and the
+) -> tuple[dict[str, object], ...]:
+    """The spend writer's arguments for every spend row a proxy request writes when ``router`` serves it and the
     provider gives ``provider_replies`` to its attempts in order."""
     import respx
 
-    from litellm.proxy.utils import _provider_billed_the_failure
+    from litellm.proxy.utils import _request_failure_fields_to_lift
 
     logging_obj: Final = LiteLLMLoggingObj(
         model="retried",
@@ -4102,7 +4102,9 @@ async def _spend_rows(
         proxy_logging.db_spend_update_writer.update_database = AsyncMock(return_value=True)
         proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
         provider.post(f"{_RETRIED_API_BASE}/chat/completions").mock(side_effect=provider_replies)
-        logger: Final = ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)
+        logger: Final = ProxyDBLogger(
+            spend_writer=lambda: proxy_logging.db_spend_update_writer, deployment_lookup=router.get_deployment
+        )
         metadata: Final = {"user_api_key": "hashed-key", "user_api_key_user_id": "u1"}
         try:
             answer: Final = await router.acompletion(
@@ -4112,9 +4114,13 @@ async def _spend_rows(
                 litellm_call_id=_RETRIED_CALL_ID,
                 litellm_logging_obj=logging_obj,
             )
-        except litellm.Timeout as failure:
-            request_data: Final = {"litellm_call_id": _RETRIED_CALL_ID, "litellm_logging_obj": logging_obj}
-            lifted: Final = _failure_fields_to_lift(request_data, provider_billed=_provider_billed_the_failure(failure))
+        except openai.APIError as failure:
+            request_data: Final = {
+                "litellm_call_id": _RETRIED_CALL_ID,
+                "litellm_logging_obj": logging_obj,
+                "metadata": metadata,
+            }
+            lifted: Final = _request_failure_fields_to_lift(request_data, failure)
             await logger.async_post_call_failure_hook(
                 request_data={**request_data, **lifted, "metadata": dict(metadata)},
                 original_exception=failure,
@@ -4122,10 +4128,18 @@ async def _spend_rows(
             )
         else:
             await logger.async_log_success_event(logging_obj.model_call_details, answer, datetime.now(), datetime.now())
-        return tuple(
-            (call.kwargs["kwargs"]["litellm_call_id"], call.kwargs["response_cost"])
-            for call in proxy_logging.db_spend_update_writer.update_database.await_args_list
-        )
+        return tuple(call.kwargs for call in proxy_logging.db_spend_update_writer.update_database.await_args_list)
+
+
+async def _spend_rows(
+    router: litellm.Router, provider_replies: tuple[httpx.Response | httpx.TimeoutException, ...]
+) -> tuple[tuple[str, float], ...]:
+    """The ``(request id, cost)`` of every spend row a proxy request writes when ``router`` serves it and the
+    provider gives ``provider_replies`` to its attempts in order."""
+    return tuple(
+        (row["kwargs"]["litellm_call_id"], row["response_cost"])
+        for row in await _written_spend_rows(router, provider_replies)
+    )
 
 
 def _request_ids(rows: tuple[tuple[str, float], ...]) -> list[str]:
@@ -4312,6 +4326,72 @@ async def test_a_fallback_to_the_same_deployment_that_answers_bills_each_earlier
     )
 
     assert _request_ids(rows) == sorted([_RETRIED_CALL_ID, *_attempt_rows(2)])
+
+
+def _written_payload(row: dict[str, object]) -> SpendLogsPayload:
+    return get_logging_payload(
+        kwargs=row["kwargs"],
+        response_obj=row["completion_response"],
+        start_time=row["start_time"],
+        end_time=row["end_time"],
+    )
+
+
+def _written_call(row: dict[str, object]) -> tuple[object, ...]:
+    """The deployment, retry count, error code, error class and error provider one written spend row names."""
+    payload: Final = _written_payload(row)
+    metadata: Final = json.loads(payload["metadata"])
+    error: Final = metadata["error_information"]
+    return (
+        payload["model_id"],
+        metadata["attempted_retries"],
+        error["error_code"],
+        error["error_class"],
+        error["llm_provider"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("backup_model", ["openai/gpt-4.1-mini", "deepseek/deepseek-chat"])
+@pytest.mark.parametrize(
+    ("last", "last_error"), [("read timeout", ("408", "Timeout")), ("500", ("500", "InternalServerError"))]
+)
+async def test_a_request_that_fails_after_a_fallback_writes_its_final_row_with_the_last_calls_own_error(
+    last: str, last_error: tuple[str, str], backup_model: str
+) -> None:
+    """The router retried group ``retried`` once and then fell back to ``backup``, which it also retried once, and
+    raised the ``retried`` group's error when the fallback failed too. The final row is the last call the request
+    made, so it carries that call's own error, and the error it raised stays on its own call's attempt row"""
+    last_reply: Final = (
+        httpx.Response(500, json={"error": {"message": "the fallback's retry failed"}})
+        if last == "500"
+        else httpx.ReadTimeout("the fallback's retry timed out")
+    )
+    router: Final = litellm.Router(
+        model_list=[_deployment("retried", "dep-retried"), _deployment("backup", "dep-backup", backup_model)],
+        fallbacks=[{"retried": ["backup"]}],
+        num_retries=1,
+        retry_after=0,
+    )
+    written: Final = await _written_spend_rows(
+        router, (*_read_timeouts("retried", 2), httpx.ReadTimeout("the fallback timed out"), last_reply)
+    )
+
+    backup_provider: Final = backup_model.split("/", 1)[0]
+    final_row: Final = _written_payload(written[0])
+    assert (final_row["request_id"], final_row["model"], final_row["custom_llm_provider"]) == (
+        _RETRIED_CALL_ID,
+        backup_model,
+        backup_provider,
+    )
+    assert _written_call(written[0]) == ("dep-backup", 1, *last_error, backup_provider)
+    assert (written[0]["response_cost"] > 0) is (last == "read timeout")
+    assert sorted(_written_call(row) for row in written[1:]) == [
+        ("dep-backup", 0, "408", "Timeout", backup_provider),
+        ("dep-retried", 0, "408", "Timeout", "openai"),
+        ("dep-retried", 1, "408", "Timeout", "openai"),
+    ]
 
 
 def _unpriced_router() -> litellm.Router:

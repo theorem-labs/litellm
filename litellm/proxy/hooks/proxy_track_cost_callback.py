@@ -68,6 +68,7 @@ from litellm.proxy.utils import (
     ProxyUpdateSpend,
     carried_billed_attempts,
     earlier_read_timeouts,
+    lifted_final_failure,
     lifted_routing,
 )
 from litellm.types.router import Deployment
@@ -511,10 +512,14 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata["status"] = "failure"
-        _metadata["error_information"] = _spend_log_error_information(original_exception, traceback_str)
+        request_fields: Final = cast("Mapping[str, object]", request_data)  # cast-ok: request dict, read only
+        final_failure: Final = lifted_final_failure(request_fields, original_exception)
+        _metadata["error_information"] = _spend_log_error_information(
+            final_failure, traceback_str if final_failure is original_exception else None
+        )
 
         _metadata = await ProxyDBLogger._enrich_failure_metadata_unless_db_stalled(  # rebind-ok: pre-existing rebinding on a rename-only line
-            metadata=_metadata, original_exception=original_exception
+            metadata=_metadata, original_exception=final_failure
         )
 
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_data, request_route)
@@ -597,7 +602,7 @@ class _ProxyDBLogger(CustomLogger):
             spend_rows=_failure_spend_rows(
                 cast("Mapping[str, object]", request_data),  # cast-ok: request dict, copied per row below
                 recovered_response_cost,
-                original_exception,
+                final_failure,
                 None,
                 self._deployment_lookup,
             ),

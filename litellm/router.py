@@ -7891,6 +7891,9 @@ class Router:
         except (openai.APIError, RouterRateLimitError, RouterRateLimitErrorBasic) as failover_error:
             if is_admission_refusal(failover_error):
                 raise
+            request_logging: Final = kwargs.get("litellm_logging_obj")
+            if isinstance(request_logging, LiteLLMLogging):
+                request_logging.keep_fallback_chain_failure(exception, failover_error)
             # Expected model-level failure on the retried deployment. All
             # litellm provider errors derive from openai.APIError; if every
             # remaining deployment in the group is in cooldown the router
@@ -8164,6 +8167,9 @@ class Router:
                 raise
             parent_otel_span: Final = get_parent_otel_span_from_kwargs(kwargs)
             fallback_failure_exception_str = truncate_fallback_error_detail(redact_string(str(new_exception)))
+            request_logging: Final = kwargs.get("litellm_logging_obj")
+            if isinstance(request_logging, LiteLLMLogging):
+                request_logging.keep_fallback_chain_failure(original_exception, new_exception)
             cooldown_info: Final = await async_get_cooldown_deployments_with_debug_info(
                 litellm_router_instance=self,
                 parent_otel_span=parent_otel_span,
@@ -9075,6 +9081,9 @@ class Router:
         from litellm.litellm_core_utils.get_litellm_params import get_base_model_from_litellm_call_metadata
         from litellm.types.router import RetryAttemptRecord
 
+        request_logging: Final = request.get("litellm_logging_obj")
+        if isinstance(request_logging, LiteLLMLogging):
+            request_logging.note_failed_call(e)
         bucket: Final = request.get(get_metadata_variable_name_from_kwargs(request))
         request_metadata: Final = _breadcrumb_fields(bucket)
         if request_metadata is None or not isinstance(bucket, dict):

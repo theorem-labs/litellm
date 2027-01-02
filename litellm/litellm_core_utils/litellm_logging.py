@@ -610,6 +610,14 @@ class ParkedStreamFailure:
     log_failure: Callable[[], None]
 
 
+@dataclass(frozen=True, slots=True)
+class FallbackChainFailure:
+    """The error a router raised after every fallback failed, and the error the request's last call failed with"""
+
+    raised: Exception
+    last_call: Exception
+
+
 def failed_attempts_spend(model_call_details: Mapping[str, object]) -> tuple[FailedAttemptSpend, ...]:
     """The usage each earlier attempt of the request was billed for before it failed and the router moved on."""
     carried: Final = model_call_details.get(FAILED_ATTEMPTS_SPEND_KEY)
@@ -864,6 +872,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self._fallback_chain_failure: FallbackChainFailure | None = None
+        self._last_sent_call_failure: Exception | None = None
         self.failure_logging: FailureLogging = "every_call"
         self._attempt_failures_logged: tuple[tuple[FailureEvent, BaseException], ...] = ()
         self._attempt_failure: Exception | None = None
@@ -2680,6 +2690,30 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def mark_async_success_log_enqueued(self) -> None:
         self._async_success_enqueued = True
+
+    def note_failed_call(self, failure: Exception) -> None:
+        """Note the error of a call the router sent to a provider. A router error raised before any call was sent,
+        a cooldown or a fallback target with no deployment, names no provider and is not noted"""
+        provider: Final = getattr(failure, "llm_provider", None)
+        if isinstance(provider, str) and provider != "":
+            self._last_sent_call_failure = failure
+
+    def keep_fallback_chain_failure(self, raised: Exception, fallback_failure: Exception) -> None:
+        """Keep the error the request's last sent call failed with when the router raises ``raised`` after a
+        fallback failed with ``fallback_failure``, which may itself be a nested fallback's raised error"""
+        last_sent: Final = self._last_sent_call_failure
+        self._fallback_chain_failure = FallbackChainFailure(
+            raised=raised, last_call=last_sent if last_sent is not None else self.last_call_failure(fallback_failure)
+        )
+
+    def last_call_failure(self, raised: Exception) -> Exception:
+        """The error the request's last call failed with, when the router raised ``raised`` after its fallbacks
+        failed too, or raised the provider error a mid-stream fallback error wraps, else ``raised``"""
+        kept: Final = self._fallback_chain_failure
+        if kept is None:
+            return raised
+        wrapped: Final = getattr(kept.raised, "original_exception", None)
+        return kept.last_call if raised is kept.raised or raised is wrapped else raised
 
     def claim_async_success_log(self) -> bool:
         """One async success log per request. The innermost @client wrapper always exits first,

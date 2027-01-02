@@ -1764,6 +1764,26 @@ def _failure_fields_to_lift(
     return MappingProxyType({**_lifted, "response_cost": None} if _unpriced else _lifted)
 
 
+def _request_failure_fields_to_lift(request_data: Mapping[str, object], raised: Exception) -> Mapping[str, object]:
+    """``_failure_fields_to_lift`` judged by the error the request's last call failed with, plus that error as
+    ``final_attempt_failure`` when the router raised another call's error after its fallbacks failed too"""
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    last_call: Final = logging_obj.last_call_failure(raised) if isinstance(logging_obj, Logging) else raised
+    lifted: Final = _failure_fields_to_lift(
+        request_data,
+        provider_billed=_provider_billed_the_failure(last_call),
+        provider_refused=_provider_refused_the_request(last_call),
+    )
+    return lifted if last_call is raised else MappingProxyType({**lifted, "final_attempt_failure": last_call})
+
+
+def lifted_final_failure(request_data: Mapping[str, object], raised: Exception) -> Exception:
+    """The error the request's last call failed with, as ``_request_failure_fields_to_lift`` put it on
+    request_data, else the error the request raised"""
+    last_call: Final = request_data.get("final_attempt_failure")
+    return last_call if isinstance(last_call, Exception) else raised
+
+
 def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float | None] | None:
     usage: Final = request_data.get("combined_usage_object")
     if not isinstance(usage, Usage):
@@ -3963,17 +3983,16 @@ class ProxyLogging:
             )
 
         request_data.update(
-            await offload_token_count(_failure_fields_to_lift)(
-                request_data,
-                provider_billed=_provider_billed_the_failure(original_exception),
-                provider_refused=_provider_refused_the_request(original_exception),
-            )
+            await offload_token_count(_request_failure_fields_to_lift)(request_data, original_exception)
         )
 
         if isinstance(logging_obj, Logging):
+            final_failure: Final = lifted_final_failure(request_data, original_exception)
             await logging_obj.log_request_failure(
-                original_exception,
-                _request_failure_traceback(original_exception, traceback_str),
+                final_failure,
+                _request_failure_traceback(
+                    final_failure, traceback_str if final_failure is original_exception else None
+                ),
                 _billed_usage(request_data),
             )
 

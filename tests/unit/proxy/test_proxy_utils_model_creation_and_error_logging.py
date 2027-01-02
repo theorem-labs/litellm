@@ -4267,6 +4267,11 @@ def _responses_stream(status: str, **fields: object) -> httpx.Response:
     )
 
 
+def _recorded_error(error: dict[str, object]) -> tuple[object, ...]:
+    """The status or structured code, class, provider and message one failure record names"""
+    return (error["error_code"], error["error_class"], error["llm_provider"], error["error_message"])
+
+
 def _deployments_on_their_own_hosts(count: int) -> list[dict[str, object]]:
     return [
         _deployment("fixture-group", f"dep-{n}", f"https://host{n}.provider.test/v1") for n in range(1, count + 1)
@@ -4541,6 +4546,7 @@ class TestOneFailureEventPerProxyRequest:
         def __init__(self) -> None:
             super().__init__()
             self.failures: list[tuple[object, object, object, object]] = []
+            self.failure_errors: list[tuple[object, ...]] = []
             self.failure_costs: list[object] = []
             self.successes = 0
 
@@ -4553,6 +4559,7 @@ class TestOneFailureEventPerProxyRequest:
             self.failures.append(
                 (error["error_class"], error["error_message"], payload["total_tokens"], payload["response_cost"])
             )
+            self.failure_errors.append(_recorded_error(error))
             self.failure_costs.append(kwargs.get("response_cost", "response_cost missing"))
 
     async def _run(
@@ -4576,6 +4583,7 @@ class TestOneFailureEventPerProxyRequest:
         from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
         rows: list[tuple[object, object, object, object]] = []
+        row_errors: list[tuple[object, ...]] = []
 
         async def write_row(**values):
             row = get_logging_payload(
@@ -4584,6 +4592,7 @@ class TestOneFailureEventPerProxyRequest:
             metadata = row["metadata"]
             error = (json.loads(metadata) if isinstance(metadata, str) else metadata)["error_information"]
             rows.append((error["error_class"], error["error_message"], row["total_tokens"], values["response_cost"]))
+            row_errors.append(_recorded_error(error))
 
         capture = self._Capture()
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -4636,7 +4645,9 @@ class TestOneFailureEventPerProxyRequest:
             from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
             await GLOBAL_LOGGING_WORKER.flush()
-        return SimpleNamespace(reply=reply, events=capture, rows=rows, router=router, hosts=hosts)
+        return SimpleNamespace(
+            reply=reply, events=capture, rows=rows, row_errors=row_errors, router=router, hosts=hosts
+        )
 
     @pytest.mark.asyncio
     async def test_a_retried_request_logs_one_failure_with_the_error_its_row_records(self, monkeypatch):
@@ -4666,6 +4677,163 @@ class TestOneFailureEventPerProxyRequest:
         (row,) = run.rows
         assert "final error" in row[1]
         assert run.events.failures == [row]
+
+    async def _failed_fallback(self, monkeypatch, answers, deployments=None, **router_settings):
+        return await self._run(
+            monkeypatch,
+            answers,
+            deployments or [_deployment("fixture-a", "dep-a"), _deployment("fixture-b", "dep-b")],
+            fallbacks=[{"fixture-a": ["fixture-b"]}],
+            disable_cooldowns=True,
+            **{"num_retries": 0, **router_settings},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("final_reply", "recorded_code"),
+        [
+            (_provider_error(403, "final error"), "403"),
+            (_provider_error(502, "final error"), "502"),
+            (_provider_error(422, "final error"), "422"),
+            (
+                httpx.Response(400, json={"error": {"code": "cyber_policy", "message": "final error refused"}}),
+                "cyber_policy",
+            ),
+        ],
+    )
+    async def test_a_failed_fallback_records_the_last_calls_own_status_and_structured_code(
+        self, monkeypatch, final_reply, recorded_code
+    ):
+        run = await self._failed_fallback(monkeypatch, [_provider_error(500, "first error"), final_reply])
+
+        (row,) = run.row_errors
+        assert row[0] == recorded_code
+        assert "final error" in row[3]
+        assert "first error" not in row[3]
+        assert run.events.failure_errors == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_chain_of_failed_fallbacks_past_the_kept_retry_records_records_the_last_calls_own_error(
+        self, monkeypatch
+    ):
+        from litellm.router import RETRY_BREADCRUMB_LIMIT
+
+        calls = 3 * RETRY_BREADCRUMB_LIMIT
+        run = await self._run(
+            monkeypatch,
+            [*(_provider_error(500, f"first error {n}") for n in range(calls - 1)), _provider_error(502, "final error")],
+            [_deployment(f"fixture-{group}", f"dep-{group}") for group in ("a", "b", "c")],
+            fallbacks=[{"fixture-a": ["fixture-b"]}, {"fixture-b": ["fixture-c"]}],
+            num_retries=RETRY_BREADCRUMB_LIMIT - 1,
+            retry_after=0,
+            disable_cooldowns=True,
+        )
+
+        assert len(run.hosts) == calls
+        (row,) = run.row_errors
+        assert (row[0], "final error" in row[3]) == ("502", True)
+        assert run.events.failure_errors == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_failure_raised_after_a_logged_fallback_success_records_that_failure(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from litellm.integrations.custom_logger import CustomLogger
+
+        class _RejectsTheAnswer(CustomLogger):
+            async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+                raise HTTPException(status_code=418, detail="rejected after the answer")
+
+        run = await self._run(
+            monkeypatch,
+            [
+                _provider_error(500, "first error"),
+                _provider_error(500, "second error"),
+                _provider_error(500, "nested fallback error"),
+                _provider_reply(),
+            ],
+            [_deployment(f"fixture-{group}", "dep-shared") for group in ("a", "b", "c", "d")],
+            extra_callbacks=(_RejectsTheAnswer(),),
+            fallbacks=[{"fixture-a": ["fixture-b", "fixture-c"]}, {"fixture-b": ["fixture-d"]}],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert run.reply.status_code == 418
+        assert [(row[0], "rejected after the answer" in row[3]) for row in run.row_errors] == [("418", True)]
+        assert run.events.failure_errors == run.row_errors
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_that_times_out_reading_bills_its_prompt_after_a_provider_rate_limit(self, monkeypatch):
+        run = await self._failed_fallback(
+            monkeypatch, [_provider_error(429, "first error"), httpx.ReadTimeout("final error read timed out")]
+        )
+
+        (row,) = run.rows
+        assert row[0] == "Timeout"
+        assert row[3] > 0
+        assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "final_reply", "recorded_code"),
+        [
+            ("/v1/chat/completions", _provider_error(502, "final error"), "502"),
+            ("/v1/responses", _provider_error(502, "final error"), "502"),
+            ("/v1/messages", _provider_error(502, "final error"), "502"),
+            (
+                "/v1/chat/completions",
+                httpx.Response(400, json={"error": {"code": "cyber_policy", "message": "final error refused"}}),
+                "cyber_policy",
+            ),
+        ],
+    )
+    async def test_a_stream_that_drops_before_content_and_whose_fallback_fails_records_the_fallbacks_own_error(
+        self, monkeypatch, path, final_reply, recorded_code
+    ):
+        run = await self._failed_fallback(
+            monkeypatch, [_stream_dropped_before_content(path), final_reply], path=path, stream=True
+        )
+
+        (event,) = run.events.failure_errors
+        assert (event[0], "final error" in event[3]) == (recorded_code, True)
+        assert event in run.row_errors
+
+    @pytest.mark.asyncio
+    async def test_a_weighted_failover_that_times_out_reading_records_and_bills_its_own_timeout(self, monkeypatch):
+        heavy, light = _deployment("fixture-a", "dep-heavy"), _deployment("fixture-a", "dep-light")
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(429, "first error"), httpx.ReadTimeout("final error read timed out")],
+            [
+                {**heavy, "litellm_params": {**heavy["litellm_params"], "weight": 999999999}},
+                {**light, "litellm_params": {**light["litellm_params"], "weight": 1}},
+            ],
+            enable_weighted_failover=True,
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert len(run.hosts) == 2
+        (row,) = run.rows
+        assert (row[0], row[3] > 0) == ("Timeout", True)
+        assert run.events.failures == [row]
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_target_that_never_dispatches_keeps_the_last_sent_calls_error(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(502, "final error")],
+            [_deployment("fixture-a", "dep-a"), _deployment("fixture-b", "dep-b")],
+            fallbacks=[{"fixture-a": ["fixture-b", "fixture-absent"]}],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        assert len(run.hosts) == 2
+        (row,) = run.row_errors
+        assert (row[0], "final error" in row[3]) == ("502", True)
+        assert run.events.failure_errors == [row]
 
     @pytest.mark.asyncio
     async def test_a_request_that_succeeds_on_retry_logs_no_failure(self, monkeypatch):
