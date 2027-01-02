@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.llms.anthropic.pass_through.messages.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
     refusal_stop_details,
+    responses_incomplete_stop_reason,
     responses_output_refusal_text,
 )
 from litellm.responses.streaming_iterator import (
@@ -401,9 +402,7 @@ class AnthropicResponsesStreamWrapper:
             "response.completed",
             "response.incomplete",
         ):
-            response_obj: Final = getattr(event, "response", None) or (
-                event.get("response") if isinstance(event, dict) else None
-            )
+            response_obj: Final = self._field(event, "response")
             output: Final = (getattr(response_obj, "output", None) or ()) if response_obj is not None else ()
             refusal_text: Final = responses_output_refusal_text(output) or (self._refusal_text or None)
             status: Final = getattr(response_obj, "status", None) if response_obj is not None else None
@@ -413,7 +412,7 @@ class AnthropicResponsesStreamWrapper:
                 for item in output
             )
             stop_reason: Final = (
-                "max_tokens"
+                responses_incomplete_stop_reason(response_obj)
                 if status == "incomplete"
                 else "refusal"
                 if refusal_text is not None

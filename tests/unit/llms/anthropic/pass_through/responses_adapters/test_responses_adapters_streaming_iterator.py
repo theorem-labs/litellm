@@ -23,7 +23,7 @@ from litellm.llms.anthropic.pass_through.messages.utils import INCOMPLETE_STREAM
 from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import (
     AnthropicResponsesStreamWrapper,
 )
-from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
+from litellm.types.llms.openai import ResponseFailedEvent, ResponseIncompleteEvent, ResponsesAPIResponse
 
 
 def _armed_logging_obj(on_stream_failure):
@@ -487,6 +487,37 @@ class TestRefusalStreamEvents:
         message_delta = next(c for c in chunks if c["type"] == "message_delta")
         assert message_delta["delta"]["stop_reason"] == "max_tokens"
         assert "stop_details" not in message_delta["delta"]
+
+    @pytest.mark.parametrize(
+        ("incomplete_reason", "expected_delta"),
+        [
+            (
+                "content_filter",
+                {
+                    "stop_reason": "refusal",
+                    "stop_sequence": None,
+                    "stop_details": {"type": "refusal", "category": None, "explanation": None},
+                },
+            ),
+            ("max_output_tokens", {"stop_reason": "max_tokens", "stop_sequence": None}),
+        ],
+    )
+    def test_incomplete_stream_stop_reason_follows_the_incomplete_reason(self, incomplete_reason, expected_delta):
+        event = ResponseIncompleteEvent.model_validate(
+            {
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_incomplete",
+                    "created_at": 0,
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": incomplete_reason},
+                    "output": [],
+                },
+            }
+        )
+        chunks = _process_all([event])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert message_delta["delta"] == expected_delta, chunks
 
 
 def _collect(stream) -> list:

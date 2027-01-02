@@ -1,6 +1,6 @@
 from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache, reduce
-from typing import TYPE_CHECKING, Any, Final, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_type_hints
 
 from pydantic import JsonValue
 
@@ -119,6 +119,12 @@ def responses_output_refusal_text(output: Iterable[object]) -> str | None:
         (text for item in output if (text := _responses_message_refusal_text(item)) is not None),
         None,
     )
+
+
+def responses_incomplete_stop_reason(response: object) -> Literal["max_tokens", "refusal"]:
+    """The Anthropic ``stop_reason`` of an OpenAI Responses response that ended ``incomplete``."""
+    incomplete_details: Final = getattr(response, "incomplete_details", None)
+    return "refusal" if getattr(incomplete_details, "reason", None) == "content_filter" else "max_tokens"
 
 
 def safeguard_refusal_error(model: str, stop_details: Mapping[str, object]) -> "ContentPolicyViolationError":

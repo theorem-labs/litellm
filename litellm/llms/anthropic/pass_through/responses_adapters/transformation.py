@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
 )
 from litellm.llms.anthropic.pass_through.messages.utils import (
     refusal_stop_details,
+    responses_incomplete_stop_reason,
     responses_output_refusal_text,
 )
 from litellm.llms.anthropic.pass_through.utils import (
@@ -729,7 +730,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                     )
                     stop_reason = "tool_use"
         if response.status == "incomplete":
-            stop_reason = "max_tokens"
+            stop_reason = responses_incomplete_stop_reason(response)
         elif refusal_text is not None:
             stop_reason = "refusal"
 

@@ -28,7 +28,7 @@ from litellm.types.llms.anthropic import (
     AllAnthropicToolsValues,
     AnthropicMessagesRequest,
 )
-from litellm.types.llms.openai import ResponseAPIUsage
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 
 
 def _make_request(**overrides) -> AnthropicMessagesRequest:
@@ -1434,6 +1434,34 @@ class TestTranslateResponse:
         )
         result: Any = _ADAPTER.translate_response(response)
         assert result["stop_reason"] == "max_tokens"
+
+    @pytest.mark.parametrize(
+        ("incomplete_reason", "expected_stop"),
+        [
+            ("content_filter", ("refusal", {"type": "refusal", "category": None, "explanation": None})),
+            ("max_output_tokens", ("max_tokens", None)),
+        ],
+    )
+    def test_incomplete_response_stop_reason_follows_the_incomplete_reason(self, incomplete_reason, expected_stop):
+        response = ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_incomplete",
+                "created_at": 0,
+                "status": "incomplete",
+                "incomplete_details": {"reason": incomplete_reason},
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_partial",
+                        "role": "assistant",
+                        "status": "incomplete",
+                        "content": [{"type": "output_text", "text": "partial", "annotations": []}],
+                    }
+                ],
+            }
+        )
+        result: Any = _ADAPTER.translate_response(response)
+        assert (result["stop_reason"], result.get("stop_details")) == expected_stop, result
 
     def test_reasoning_item_becomes_thinking_block(self):
         """ResponseReasoningItem summaries -> Anthropic thinking content blocks."""
