@@ -625,6 +625,8 @@ def _with_router_resolved_session_model(session: object, model_name: str) -> Map
 # hitting this cap forces an early commit instead.
 MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS: Final = 200
 
+MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES: Final = 64 * 1024
+
 
 def _anthropic_stream_forwards_ping_live(chunk: object, has_generated_content: bool) -> bool:
     """A `ping` keepalive reaches the client live whenever the stream has not committed: it carries no
@@ -812,10 +814,15 @@ def _anthropic_stream_parse_window(
 
 
 def _unfinished_sse_line(parse_window: object) -> bytes:
-    """The bytes after the window's last line break, which start a line a later read ends."""
+    """The bytes after the window's last line break, which start a line a later read ends. A line longer than
+    MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES is dropped instead, so a stream that never ends a line cannot grow what
+    each read re-parses: an error frame is a short line, and the reads after a longer one are parsed as they come."""
     if not isinstance(parse_window, (bytes, bytearray)):
         return b""
-    return bytes(parse_window[max(parse_window.rfind(b"\n"), parse_window.rfind(b"\r")) + 1 :])
+    line_start: Final = max(parse_window.rfind(b"\n"), parse_window.rfind(b"\r")) + 1
+    if len(parse_window) - line_start > MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES:
+        return b""
+    return bytes(parse_window[line_start:])
 
 
 @dataclass(frozen=True, slots=True)

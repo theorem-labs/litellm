@@ -2412,6 +2412,44 @@ async def test_an_error_frame_split_across_transport_reads_is_still_the_ending(
 
 
 @pytest.mark.asyncio
+async def test_a_committed_stream_carries_a_bounded_unfinished_line_and_still_hears_a_split_error_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream the router can no longer retry sends one content line longer than the router's carry limit across many
+    transport reads, then an error frame whose data line two reads split. What the router carries from one read into
+    the next stays within the limit, and the split frame still ends the stream."""
+    from litellm import router as router_module
+
+    parse_window: Final = router_module._anthropic_stream_parse_window
+    carried: Final[list[int]] = []  # mutable-ok: the spy records the line each read had carried in
+
+    def recording_parse_window(
+        chunk: object, buffered_chunks: tuple[object, ...], unfinished_line: bytes, has_generated_content: bool
+    ) -> object:
+        carried.append(len(unfinished_line))
+        return parse_window(chunk, buffered_chunks, unfinished_line, has_generated_content)
+
+    monkeypatch.setattr(router_module, "_anthropic_stream_parse_window", recording_parse_window)
+    limit: Final = router_module.MAX_UNFINISHED_ANTHROPIC_SSE_LINE_BYTES
+    long_delta: Final = _anthropic_sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "y" * (4 * limit)}},
+    )
+    reads: Final = tuple(long_delta[start : start + 4096] for start in range(0, len(long_delta), 4096))
+
+    call: Final = await _stream_through_proxy(
+        monkeypatch,
+        {"hdo": [(_MESSAGE_OPENING + _CONTENT_STARTED, *reads, _API_ERROR_HEAD, _API_ERROR_TAIL)]},
+        num_retries=0,
+    )
+
+    assert len(carried) >= len(reads), "each transport read reached the router's parse"
+    assert 0 < max(carried) <= limit, "the router carries unfinished lines, and never more than its limit"
+    assert [(row.status, row.error_code) for row in call.rows] == [("failure", "500")]
+    assert call.heard == (("failure", "hdo", 500),), "the split error frame after the long line still ends the stream"
+
+
+@pytest.mark.asyncio
 async def test_an_error_frame_the_stream_went_past_to_message_stop_stays_a_success(monkeypatch: pytest.MonkeyPatch):
     call: Final = await _stream_through_proxy(
         monkeypatch, {"hdo": [_MESSAGE_OPENING + _API_ERROR_FRAME + _WHOLE_MESSAGE]}, num_retries=0
