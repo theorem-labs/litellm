@@ -1710,14 +1710,14 @@ def record_retry_attempt(kwargs: Mapping[str, object], attempted_retries: int, m
     bucket[_MID_STREAM_RETRY_BUDGET_KEY] = max_retries
 
 
-def _routed_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+def routed_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     bucket: Final = _request_metadata_bucket(kwargs)
     model_info: Final = bucket.get("model_info") if bucket is not None else None
     return model_info if isinstance(model_info, Mapping) else None
 
 
 def routed_deployment_id(kwargs: Mapping[str, object]) -> str | None:
-    model_info: Final = _routed_model_info(kwargs)
+    model_info: Final = routed_model_info(kwargs)
     deployment_id: Final = model_info.get("id") if model_info is not None else None
     return deployment_id if isinstance(deployment_id, str) else None
 
@@ -1729,7 +1729,7 @@ def carry_over_routed_deployment(live_kwargs: Mapping[str, object], snapshot: Ma
     records which deployment failed.
     """
     snapshot_bucket: Final = snapshot.get(get_metadata_variable_name_from_kwargs(snapshot))
-    model_info: Final = _routed_model_info(live_kwargs)
+    model_info: Final = routed_model_info(live_kwargs)
     if not isinstance(snapshot_bucket, dict) or model_info is None:
         return
     snapshot_bucket["model_info"] = dict(model_info)

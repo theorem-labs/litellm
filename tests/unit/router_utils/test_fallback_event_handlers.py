@@ -2264,6 +2264,61 @@ async def test_generic_only_row_recovers_safeguard_refusal(stream):
     assert len(fake.calls) == 2
     assert "claude-opus-5" in fake.calls[1]
 
+NULL_CATEGORY_REFUSAL_RESPONSE: dict[str, Any] = {
+    **REFUSAL_RESPONSE,
+    "stop_details": {"type": "refusal", "category": None, "explanation": None},
+}
+
+NULL_CATEGORY_REFUSAL_STREAM_FRAMES: tuple[bytes, ...] = (
+    _sse(
+        "message_start", {"type": "message_start", "message": {**NULL_CATEGORY_REFUSAL_RESPONSE, "stop_reason": None}}
+    ),
+    _sse(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "refusal", "stop_details": NULL_CATEGORY_REFUSAL_RESPONSE["stop_details"]},
+            "usage": {"output_tokens": 1},
+        },
+    ),
+    _sse("message_stop", {"type": "message_stop"}),
+)
+
+MESSAGES_OPT_IN_FABLE_TIER = {
+    "model_name": "fable-tier",
+    "litellm_params": {
+        "model": "openai/claude-fable-5",
+        "api_key": "sk-test",
+        "api_base": "https://fable.example.test",
+    },
+    "model_info": {"supported_endpoints": ["/v1/messages"]},
+}
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    "rows",
+    [{"fallbacks": [{"fable-tier": ["opus-target"]}]}, {"default_fallbacks": ["opus-target"]}],
+    ids=["generic-row", "default-fallbacks"],
+)
+@pytest.mark.parametrize(
+    "primary", [FABLE_TIER, MESSAGES_OPT_IN_FABLE_TIER], ids=["anthropic-provider", "messages-opt-in"]
+)
+async def test_native_refusal_without_a_category_falls_back_on_generic_rows(stream, rows, primary):
+    fake = FakeAnthropicUpstream(
+        refusal_body=NULL_CATEGORY_REFUSAL_RESPONSE, refusal_frames=NULL_CATEGORY_REFUSAL_STREAM_FRAMES
+    )
+    router = Router(model_list=[primary, OPUS_TARGET], **rows)
+
+    with fake.install():
+        response = await router.aanthropic_messages(
+            model="fable-tier", max_tokens=16, stream=stream, messages=[{"role": "user", "content": "hi"}]
+        )
+        body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
+
+    assert (fake.calls, '"refusal"' in body, "hello" in body) == (["claude-fable-5", "claude-opus-5"], False, True)
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_configured_content_policy_list_stays_authoritative_over_generic_rows():
@@ -2287,14 +2342,9 @@ def test_refusal_fallback_available_arms_on_generic_rows_only_without_content_po
     router = Router(model_list=[FABLE_TIER, OPUS_TARGET], fallbacks=[{"tier-group": ["opus-target"]}])
     stamped = {"litellm_metadata": {PRE_ROUTING_SELECTED_MODEL_KEY: "tier-group"}}
 
-    assert router._refusal_fallback_available("router-group", stamped, REFUSAL_RESPONSE["stop_details"]) is True
-    assert router._refusal_fallback_available("router-group", {}, REFUSAL_RESPONSE["stop_details"]) is False
-    assert (
-        router._refusal_fallback_available(
-            "router-group", {"content_policy_fallbacks": [{"other": ["x"]}]}, REFUSAL_RESPONSE["stop_details"]
-        )
-        is False
-    )
+    assert router._refusal_fallback_available("router-group", stamped) is True
+    assert router._refusal_fallback_available("router-group", {}) is False
+    assert router._refusal_fallback_available("router-group", {"content_policy_fallbacks": [{"other": ["x"]}]}) is False
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_chat_content_filter_gate_unchanged_by_generic_rows():
@@ -2364,16 +2414,21 @@ class FakeContentFilteringResponsesUpstream:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize(
-    ("row", "expected"),
+    ("rows", "falls_back"),
     [
-        ("fallbacks", (["/v1/responses"], True, False)),
-        ("content_policy_fallbacks", (["/v1/responses", "/v1/messages"], False, True)),
+        ({"fallbacks": [{"gpt-group": ["opus-target"]}]}, False),
+        ({"fallbacks": [{"*": ["opus-target"]}]}, True),
+        ({"default_fallbacks": ["opus-target"]}, True),
+        ({"content_policy_fallbacks": [{"gpt-group": ["opus-target"]}]}, True),
     ],
-    ids=["generic-row", "content-policy-row"],
+    ids=["group-generic-row", "star-row", "default-fallbacks", "content-policy-row"],
 )
-async def test_translated_content_filter_refusal_falls_back_only_on_content_policy_rows(stream, row, expected):
+async def test_translated_content_filter_refusal_falls_back_where_a_chat_content_filter_does(stream, rows, falls_back):
+    from litellm.types.utils import Choices, ModelResponse
+
     fake = FakeContentFilteringResponsesUpstream()
-    router = Router(model_list=[GPT_GROUP, OPUS_TARGET], **{row: [{"gpt-group": ["opus-target"]}]})
+    router = Router(model_list=[GPT_GROUP, OPUS_TARGET], **rows)
+    chat_content_filter = ModelResponse(choices=[Choices(finish_reason="content_filter")])
 
     with fake.install():
         response = await router.aanthropic_messages(
@@ -2381,7 +2436,14 @@ async def test_translated_content_filter_refusal_falls_back_only_on_content_poli
         )
         body = (await _collect(response)).decode() if stream else json.dumps(response, default=str)
 
-    assert (fake.paths, '"stop_reason": "refusal"' in body, "hello" in body) == expected
+    assert router._should_raise_content_policy_error(model="gpt-group", response=chat_content_filter, kwargs={}) is (
+        falls_back
+    )
+    assert (fake.paths, '"stop_reason": "refusal"' in body, "hello" in body) == (
+        ["/v1/responses", "/v1/messages"] if falls_back else ["/v1/responses"],
+        not falls_back,
+        falls_back,
+    )
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
