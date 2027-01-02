@@ -264,25 +264,6 @@ class PassThroughStreamingHandler:
                 return None
 
     @staticmethod
-    def _forward_unclaimed_error_frame(
-        litellm_logging_obj: LiteLLMLoggingObj, endpoint_type: EndpointType, raw_bytes: Sequence[bytes], model: str
-    ) -> None:
-        from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
-        from litellm.llms.anthropic.pass_through.messages.streaming_iterator import parse_anthropic_error_event
-
-        if endpoint_type != EndpointType.ANTHROPIC:
-            return
-        stream_bytes: Final = b"".join(raw_bytes)
-        error_event: Final = parse_anthropic_error_event(stream_bytes) if b'"error"' in stream_bytes else None
-        if error_event is None or litellm_logging_obj.failure_logging != "every_call":
-            return
-        error_type, message, status_code = error_event
-        litellm_logging_obj.defer_failure_logging_to_request_end()
-        litellm_logging_obj.forward_stream_failure(
-            anthropic_error_frame_exception(error_type, message, status_code, model)
-        )
-
-    @staticmethod
     def _record_partial_usage_for_failure(
         litellm_logging_obj: LiteLLMLoggingObj,
         endpoint_type: EndpointType,
@@ -507,10 +488,6 @@ class PassThroughStreamingHandler:
                 if pending:
                     relayed_to_client = True
                     yield pending
-            if response.status_code < 400:
-                PassThroughStreamingHandler._forward_unclaimed_error_frame(
-                    litellm_logging_obj, endpoint_type, raw_bytes, model_name or ""
-                )
             # Stream completed cleanly.  When the proxy armed deferred
             # dispatch (post-call guardrails active), park the logging
             # coroutine on logging_obj instead of enqueueing now, so
@@ -580,9 +557,6 @@ class PassThroughStreamingHandler:
                 and not superseded
             ):
                 logging_scheduled = True
-                PassThroughStreamingHandler._forward_unclaimed_error_frame(
-                    litellm_logging_obj, endpoint_type, raw_bytes, model_name or ""
-                )
                 PassThroughStreamingHandler._enqueue_end_of_stream_logging(
                     litellm_logging_obj=litellm_logging_obj,
                     stream=stream,

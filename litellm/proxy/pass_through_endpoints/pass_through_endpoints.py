@@ -1057,33 +1057,27 @@ async def _relay_reporting_failures(
     upstream_status: int,
     user_api_key_dict: UserAPIKeyAuth,
     request_payload: dict,  # mutable-ok: post_call_failure_hook lifts fields onto request_data in place
-    logging_obj: LiteLLMLoggingObj,
 ) -> AsyncGenerator[bytes, None]:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    async def report_failure(exc: Exception, traceback_str: str | None = None) -> None:
-        try:
-            await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=exc,
-                request_data=request_payload,
-                traceback_str=traceback_str,
-            )
-        except Exception:  # noqa: BLE001 - a failing logging callback must never mask the upstream error
-            verbose_proxy_logger.warning(
-                "pass_through_endpoint: post_call_failure_hook raised for a mid-stream upstream error",
-                exc_info=True,
-            )
-
-    if upstream_status < 400:
-        logging_obj.on_detached_stream_failure = report_failure  # rebind-ok: the hook lives on the logging object
     try:
         async for chunk in stream:
             yield chunk
     except Exception as e:
         if upstream_status >= 400:
             raise
-        await report_failure(e, traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG))
+        try:
+            await proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_payload,
+                traceback_str=traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG),
+            )
+        except Exception:  # noqa: BLE001 - a failing logging callback must never mask the upstream error
+            verbose_proxy_logger.warning(
+                "pass_through_endpoint: post_call_failure_hook raised for a mid-stream upstream error",
+                exc_info=True,
+            )
         raise
 
 
@@ -1567,7 +1561,6 @@ async def pass_through_request(
                                 logging_obj=logging_obj,
                                 custom_llm_provider=custom_llm_provider,
                             ),
-                            logging_obj=logging_obj,
                         ),
                         managed_id_provider=_managed_id_provider,
                         request=request,
@@ -1660,7 +1653,6 @@ async def pass_through_request(
                                 logging_obj=logging_obj,
                                 custom_llm_provider=custom_llm_provider,
                             ),
-                            logging_obj=logging_obj,
                         ),
                         managed_id_provider=_managed_id_provider,
                         request=request,
