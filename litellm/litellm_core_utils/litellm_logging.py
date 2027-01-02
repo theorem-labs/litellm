@@ -2623,13 +2623,22 @@ class Logging(LiteLLMLoggingBaseClass):
         self._attempt_failures_logged = (*self._attempt_failures_logged, (event_type, exception))
 
     async def log_request_failure(
-        self, exception: Exception, traceback_exception: str, billed: tuple[Usage, float | None] | None
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        billed: tuple[Usage, float | None] | None,
+        client_error: Mapping[str, object] | None = None,
     ) -> None:
         """The request's one failure event: the exception the request failed with, and the usage and cost its
-        spend row bills, rebuilt over whatever the first failed attempt logged."""
+        spend row bills, rebuilt over whatever the first failed attempt logged. ``client_error`` is the error the
+        client received, when ``exception`` is another call's"""
         if self.failure_logging != "deferred_to_request_end":
             return
         self.failure_logging = "request_end"
+        litellm_params: Final = self.model_call_details.get("litellm_params")
+        if client_error is not None and isinstance(litellm_params, dict):
+            metadata: Final = litellm_params.get("metadata")
+            litellm_params["metadata"] = {**(metadata if isinstance(metadata, dict) else {}), "client_error": client_error}
         if billed is not None:
             self.record_partial_usage_for_failure(*billed)
         self.model_call_details.pop("standard_logging_object", None)

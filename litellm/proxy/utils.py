@@ -1765,8 +1765,11 @@ def _failure_fields_to_lift(
 
 
 def _request_failure_fields_to_lift(request_data: Mapping[str, object], raised: Exception) -> Mapping[str, object]:
-    """``_failure_fields_to_lift`` judged by the error the request's last call failed with, plus that error as
-    ``final_attempt_failure`` when the router raised another call's error after its fallbacks failed too"""
+    """``_failure_fields_to_lift`` judged by the error the request's last call failed with, plus that error's spend-log
+    error information as ``final_attempt_error_information`` when the router raised another call's error after its
+    fallbacks failed too, with the error the client received as ``final_attempt_client_error``"""
+    from litellm.proxy.hooks.proxy_track_cost_callback import client_error_information, spend_log_error_information
+
     logging_obj: Final = request_data.get("litellm_logging_obj")
     last_call: Final = logging_obj.last_call_failure(raised) if isinstance(logging_obj, Logging) else raised
     lifted: Final = _failure_fields_to_lift(
@@ -1774,14 +1777,27 @@ def _request_failure_fields_to_lift(request_data: Mapping[str, object], raised: 
         provider_billed=_provider_billed_the_failure(last_call),
         provider_refused=_provider_refused_the_request(last_call),
     )
-    return lifted if last_call is raised else MappingProxyType({**lifted, "final_attempt_failure": last_call})
+    if last_call is raised:
+        return lifted
+    return MappingProxyType(
+        {
+            **lifted,
+            "final_attempt_error_information": spend_log_error_information(last_call),
+            "final_attempt_client_error": client_error_information(raised),
+        }
+    )
 
 
-def lifted_final_failure(request_data: Mapping[str, object], raised: Exception) -> Exception:
-    """The error the request's last call failed with, as ``_request_failure_fields_to_lift`` put it on
-    request_data, else the error the request raised"""
-    last_call: Final = request_data.get("final_attempt_failure")
-    return last_call if isinstance(last_call, Exception) else raised
+def lifted_final_error_information(request_data: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The spend-log error information of the request's last call, as ``_request_failure_fields_to_lift`` put it on
+    request_data when the request raised another call's error"""
+    return _as_str_mapping(request_data.get("final_attempt_error_information")) or None
+
+
+def lifted_client_error(request_data: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The error the client received, as ``_request_failure_fields_to_lift`` put it on request_data when the
+    request's failure record names another call's error"""
+    return _as_str_mapping(request_data.get("final_attempt_client_error")) or None
 
 
 def _billed_usage(request_data: Mapping[str, object]) -> tuple[Usage, float | None] | None:
@@ -3987,13 +4003,14 @@ class ProxyLogging:
         )
 
         if isinstance(logging_obj, Logging):
-            final_failure: Final = lifted_final_failure(request_data, original_exception)
+            final_failure: Final = logging_obj.last_call_failure(original_exception)
             await logging_obj.log_request_failure(
                 final_failure,
                 _request_failure_traceback(
                     final_failure, traceback_str if final_failure is original_exception else None
                 ),
                 _billed_usage(request_data),
+                lifted_client_error(request_data),
             )
 
         # Remove before callbacks iterate — not serialisable

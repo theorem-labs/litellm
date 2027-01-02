@@ -4267,6 +4267,16 @@ def _responses_stream(status: str, **fields: object) -> httpx.Response:
     )
 
 
+def _exception_paths(value: object, path: str = "") -> tuple[str, ...]:
+    """Where an exception object sits in ``value``, a request dict"""
+    if isinstance(value, BaseException):
+        return (path,)
+    items: Final = (
+        value.items() if isinstance(value, Mapping) else enumerate(value) if isinstance(value, (list, tuple)) else ()
+    )
+    return sum((_exception_paths(item, f"{path}.{key}") for key, item in items), ())
+
+
 def _recorded_error(error: dict[str, object]) -> tuple[object, ...]:
     """The status or structured code, class, provider and message one failure record names"""
     return (error["error_code"], error["error_class"], error["llm_provider"], error["error_message"])
@@ -4549,6 +4559,7 @@ class TestOneFailureEventPerProxyRequest:
             self.failure_errors: list[tuple[object, ...]] = []
             self.failure_costs: list[object] = []
             self.failure_deployments: list[object] = []
+            self.failure_client_errors: list[object] = []
             self.successes = 0
 
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
@@ -4563,6 +4574,7 @@ class TestOneFailureEventPerProxyRequest:
             self.failure_errors.append(_recorded_error(error))
             self.failure_costs.append(kwargs.get("response_cost", "response_cost missing"))
             self.failure_deployments.append(payload["model_id"])
+            self.failure_client_errors.append(payload["metadata"].get("client_error"))
 
     async def _run(
         self,
@@ -4587,13 +4599,16 @@ class TestOneFailureEventPerProxyRequest:
         rows: list[tuple[object, object, object, object]] = []
         row_errors: list[tuple[object, ...]] = []
         row_deployments: list[object] = []
+        row_client_errors: list[object] = []
 
         async def write_row(**values):
             row = get_logging_payload(
                 values["kwargs"], values["completion_response"], values["start_time"], values["end_time"]
             )
             metadata = row["metadata"]
-            error = (json.loads(metadata) if isinstance(metadata, str) else metadata)["error_information"]
+            row_metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+            error = row_metadata["error_information"]
+            row_client_errors.append(row_metadata.get("client_error"))
             rows.append((error["error_class"], error["error_message"], row["total_tokens"], values["response_cost"]))
             row_errors.append(_recorded_error(error))
             row_deployments.append(row["model_id"])
@@ -4655,6 +4670,7 @@ class TestOneFailureEventPerProxyRequest:
             rows=rows,
             row_errors=row_errors,
             row_deployments=row_deployments,
+            row_client_errors=row_client_errors,
             router=router,
             hosts=hosts,
         )
@@ -4893,6 +4909,56 @@ class TestOneFailureEventPerProxyRequest:
         assert row[0] == recorded_code
         assert run.events.failure_errors == [row]
         assert run.row_deployments == run.events.failure_deployments == [recorded_deployment]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_fallback_hands_custom_failure_hooks_a_request_without_exception_objects(self, monkeypatch):
+        class _RequestSeen(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.exception_paths: list[tuple[str, ...]] = []
+
+            async def async_post_call_failure_hook(
+                self, request_data, original_exception, user_api_key_dict, traceback_str=None
+            ):
+                self.exception_paths.append(_exception_paths(request_data))
+
+        seen = _RequestSeen()
+        run = await self._failed_fallback(
+            monkeypatch,
+            [_provider_error(500, "first error"), _provider_error(502, "final error")],
+            extra_callbacks=(seen,),
+        )
+
+        (row,) = run.row_errors
+        assert (row[0], "final error" in row[3]) == ("502", True)
+        assert run.events.failure_errors == [row]
+        assert seen.exception_paths == [()]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_fallback_records_the_error_the_client_received_as_its_client_error(self, monkeypatch):
+        run = await self._failed_fallback(
+            monkeypatch, [_provider_error(500, "first error"), _provider_error(502, "final error")]
+        )
+
+        assert "first error" in run.reply.json()["error"]["message"]
+        (client_error,) = run.row_client_errors
+        assert run.events.failure_client_errors == [client_error]
+        assert (client_error["status_code"], client_error["error_code"]) == (500, "500")
+        assert "first error" in client_error["error_message"]
+
+    @pytest.mark.asyncio
+    async def test_a_failure_whose_last_call_raised_the_clients_error_records_no_client_error(self, monkeypatch):
+        run = await self._run(
+            monkeypatch,
+            _provider_error(502, "only error"),
+            [_deployment("fixture-a", "dep-a")],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+
+        (row,) = run.row_errors
+        assert (row[0], "only error" in row[3]) == ("502", True)
+        assert run.row_client_errors == run.events.failure_client_errors == [None]
 
     @pytest.mark.asyncio
     async def test_a_request_that_succeeds_on_retry_logs_no_failure(self, monkeypatch):

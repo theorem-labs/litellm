@@ -68,12 +68,14 @@ from litellm.proxy.utils import (
     ProxyUpdateSpend,
     carried_billed_attempts,
     earlier_read_timeouts,
-    lifted_final_failure,
+    lifted_client_error,
+    lifted_final_error_information,
     lifted_routing,
 )
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     CallTypes,
+    ClientErrorInformation,
     LiteLLMBatch,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
@@ -175,7 +177,7 @@ def _str_keyed_fields(value: object) -> Mapping[str, object]:
     return value if _is_str_keyed_mapping(value) else {}
 
 
-def _spend_log_error_information(
+def spend_log_error_information(
     failure: Exception | None, traceback_str: str | None = None
 ) -> StandardLoggingPayloadErrorInformation | None:
     """The error information a spend row stores for ``failure``: sanitized, and without the traceback key
@@ -195,11 +197,24 @@ def _spend_log_error_information(
     return sanitize_error_information_for_spend_logs(error_information, original_exception=failure)
 
 
+def client_error_information(raised: Exception) -> ClientErrorInformation:
+    """The class, status, code and message of the error the client received, as a spend row's error information
+    names them"""
+    error: Final = spend_log_error_information(raised) or StandardLoggingPayloadErrorInformation()
+    status: Final = getattr(raised, "status_code", None)
+    return ClientErrorInformation(
+        error_class=error.get("error_class"),
+        status_code=status if type(status) is int else None,
+        error_code=error.get("error_code"),
+        error_message=error.get("error_message"),
+    )
+
+
 def _failed_attempt_row(row: Mapping[str, object], failure: Exception | None) -> Mapping[str, object]:
     """The row kwargs of an earlier billed attempt, marked failed with its own error."""
     litellm_params: Final = _str_keyed_fields(row.get("litellm_params"))
     failure_fields: Final = MappingProxyType(
-        {"status": "failure", "error_information": _spend_log_error_information(failure)}
+        {"status": "failure", "error_information": spend_log_error_information(failure)}
     )
     buckets: Final = {
         bucket: {**_str_keyed_fields(litellm_params.get(bucket)), **failure_fields}
@@ -513,13 +528,16 @@ class _ProxyDBLogger(CustomLogger):
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata["status"] = "failure"
         request_fields: Final = cast("Mapping[str, object]", request_data)  # cast-ok: request dict, read only
-        final_failure: Final = lifted_final_failure(request_fields, original_exception)
-        _metadata["error_information"] = _spend_log_error_information(
-            final_failure, traceback_str if final_failure is original_exception else None
+        final_error: Final = lifted_final_error_information(request_fields)
+        _metadata["error_information"] = (
+            spend_log_error_information(original_exception, traceback_str) if final_error is None else final_error
         )
+        client_error: Final = lifted_client_error(request_fields)
+        if client_error is not None:
+            _metadata["client_error"] = client_error
 
         _metadata = await ProxyDBLogger._enrich_failure_metadata_unless_db_stalled(  # rebind-ok: pre-existing rebinding on a rename-only line
-            metadata=_metadata, original_exception=final_failure
+            metadata=_metadata, original_exception=original_exception
         )
 
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_data, request_route)
@@ -602,7 +620,7 @@ class _ProxyDBLogger(CustomLogger):
             spend_rows=_failure_spend_rows(
                 cast("Mapping[str, object]", request_data),  # cast-ok: request dict, copied per row below
                 recovered_response_cost,
-                final_failure,
+                original_exception,
                 None,
                 self._deployment_lookup,
             ),
