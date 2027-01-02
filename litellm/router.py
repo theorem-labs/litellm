@@ -123,6 +123,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
     mask_sensitive_structure,
 )
+from litellm.litellm_core_utils.streaming_handler import relays_output
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo, anthropic_error_frame_exception
 from litellm.llms.base_llm.passthrough.transformation import replace_path_segment
@@ -526,23 +527,7 @@ _RUNTIME_TOGGLEABLE_PRE_CALL_CHECKS: Final[Mapping[str, type[CustomLogger]]] = M
 
 
 def _stream_chunks_have_generated_content(chunks: Sequence[ModelResponseStream]) -> bool:
-    for chunk in chunks:
-        if not chunk.choices:
-            continue
-        delta = chunk.choices[0].delta
-        if (
-            delta.get("content")
-            or delta.get("tool_calls")
-            or delta.get("function_call")
-            or delta.get("reasoning_content")
-            or delta.get("thinking_blocks")
-            or delta.get("reasoning_items")
-            or delta.get("audio")
-            or delta.get("images")
-            or delta.get("annotations")
-        ):
-            return True
-    return False
+    return any(map(relays_output, chunks))
 
 
 _NO_SESSION_KWARGS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType({})

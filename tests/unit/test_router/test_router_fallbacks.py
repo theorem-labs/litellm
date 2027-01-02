@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import Router
@@ -504,3 +507,64 @@ class MyCustomHandler(CustomLogger):
 
     def log_failure_event(self, kwargs, response_obj, start_time, end_time):
         print(f"On Failure")
+
+
+def _stream_body(deltas: tuple[dict[str, str], ...], *, tail: str) -> bytes:
+    frames: Final = tuple(
+        json.dumps(
+            {
+                "id": "chatcmpl-primary",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": "primary",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+        )
+        for delta in deltas
+    )
+    return ("".join(f"data: {frame}\n\n" for frame in frames) + tail).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("emission", ["role", "refusal"])
+async def test_a_chat_stream_that_fails_after_a_refusal_reached_the_caller_does_not_fall_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, emission: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_key": "sk-test",
+                    "api_base": "https://fallback-refusal.local/v1",
+                },
+            }
+            for name in ("primary", "backup")
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    refusal: Final = ("I can't", " help with that")
+    primary: Final = _stream_body(
+        ({"role": "assistant", "refusal": ""}, *({"refusal": piece} for piece in refusal if emission == "refusal")),
+        tail='data: {"error": {"message": "upstream reset", "code": 500}}\n\n',
+    )
+    backup: Final = _stream_body(({"role": "assistant", "content": "backup answer"},), tail="data: [DONE]\n\n")
+    route: Final = respx_mock.post("https://fallback-refusal.local/v1/chat/completions").mock(
+        side_effect=[httpx.Response(200, content=primary), httpx.Response(200, content=backup)]
+    )
+    request: Final = {"model": "primary", "messages": [{"role": "user", "content": "open the lock"}], "stream": True}
+
+    stream: Final = router.completion(**request) if sync_mode else await router.acompletion(**request)
+
+    if emission == "refusal":
+        with pytest.raises(litellm.APIConnectionError, match="upstream reset"):
+            _ = list(stream) if sync_mode else [chunk async for chunk in stream]
+        assert route.call_count == 1
+        return
+    chunks: Final = list(stream) if sync_mode else [chunk async for chunk in stream]
+    assert [json.loads(call.request.content)["model"] for call in route.calls] == ["primary", "backup"]
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "backup answer"

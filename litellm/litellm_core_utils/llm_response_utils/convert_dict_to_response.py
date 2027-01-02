@@ -6,6 +6,8 @@ import traceback
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal, cast
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
@@ -52,6 +54,7 @@ from .get_headers import get_response_headers
 _MESSAGE_FIELDS: Final[frozenset] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset] = frozenset(Choices.model_fields.keys())
 _MODEL_RESPONSE_FIELDS: Final[frozenset] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
+_OPTIONAL_TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 
 
 def _normalize_images_for_message(
@@ -219,6 +222,7 @@ async def convert_to_streaming_response_async(
             role=choice["message"]["role"],
             function_call=choice["message"].get("function_call", None),
             tool_calls=choice["message"].get("tool_calls", None),
+            refusal=_OPTIONAL_TEXT.validate_python(choice["message"].get("refusal")),
         )
         finish_reason = choice.get("finish_reason", None)
 

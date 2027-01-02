@@ -886,6 +886,7 @@ class CustomStreamWrapper:
                 and model_response.choices[0].delta.role is not None
             )
             or (getattr(model_response.choices[0].delta, "reasoning_items", None) is not None)
+            or getattr(model_response.choices[0].delta, "refusal", None)
         ):
             return True
         else:
@@ -2321,7 +2322,7 @@ class CustomStreamWrapper:
 
     def _relayed_output(self) -> bool:
         chunks: Final = cast("Sequence[object]", self.chunks)  # cast-ok: the wrapper's chunks list is untyped
-        return any(map(_relays_output, chunks))
+        return any(map(relays_output, chunks))
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         surfaced: Final = self._stream_fallback_error(e)
@@ -2498,10 +2499,11 @@ _RELAYED_DELTA_FIELDS: Final = (
     AUDIO_ATTRIBUTE,
     IMAGE_ATTRIBUTE,
     "annotations",
+    "refusal",
 )
 
 
-def _relays_output(chunk: object) -> bool:
+def relays_output(chunk: object) -> bool:
     """Whether a chunk carries output the client receives: the delta fields by which the Router refuses a fallback"""
     if not isinstance(chunk, ModelResponseStream) or not chunk.choices:
         return False

@@ -9040,6 +9040,7 @@ _NON_TEXT_DELTA_FIELDS: Final = (
     "audio",
     "images",
     "provider_specific_fields",
+    "refusal",
 )
 
 
@@ -9230,6 +9231,14 @@ def stream_chunk_builder(
                 all_annotations.extend(ac["choices"][0]["delta"]["annotations"])
             response["choices"][0]["message"]["annotations"] = all_annotations
 
+        refusal: Final = "".join(
+            text
+            for chunk in chunks
+            if chunk.get("choices") and isinstance(text := chunk["choices"][0]["delta"].get("refusal"), str)
+        )
+        if refusal:
+            response["choices"][0]["message"]["refusal"] = refusal
+
         audio_chunks: Final = [
             chunk
             for chunk in chunks
@@ -9293,7 +9302,7 @@ def stream_chunk_builder(
                 _choice = response.choices[0]
                 _choice.message.provider_specific_fields = combined_provider_fields
 
-        completion_output = get_content_from_model_response(response)
+        completion_output = get_content_from_model_response(response) + refusal
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 

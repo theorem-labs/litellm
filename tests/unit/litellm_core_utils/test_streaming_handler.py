@@ -7273,3 +7273,139 @@ def test_record_partial_usage_for_failure_leaves_the_cost_of_an_unpriced_model_u
 
     assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 31
     assert logging_obj.model_call_details["response_cost"] is None
+
+
+_REFUSAL_PIECES: Final = ("I'm", " sorry", ", but", " I can't", " help", " with", " that", ".")
+
+
+def _openai_stream_body(deltas: tuple[dict[str, str | None], ...]) -> str:
+    frames: Final = tuple(
+        json.dumps(
+            {
+                "id": "chatcmpl-refusal",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": "stop" if not delta else None}],
+            }
+        )
+        for delta in deltas
+    )
+    return "".join(f"data: {frame}\n\n" for frame in frames) + "data: [DONE]\n\n"
+
+
+async def _served_openai_stream(body: str, async_stream: bool, logging_obj: Logging) -> list[ModelResponseStream]:
+    from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
+    from openai.types.chat import ChatCompletionChunk
+
+    raw_response: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    client: Final = AsyncOpenAI(api_key="unused") if async_stream else OpenAI(api_key="unused")
+    stream: Final = (
+        AsyncStream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+        if isinstance(client, AsyncOpenAI)
+        else Stream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=stream, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    try:
+        return [chunk async for chunk in response] if async_stream else list(response)
+    finally:
+        if isinstance(client, AsyncOpenAI):
+            await client.close()
+        else:
+            client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", [False, True], ids=["sync", "async"])
+async def test_an_openai_stream_gives_the_caller_its_whole_refusal_and_logs_it(
+    async_stream: bool, logging_obj: Logging
+) -> None:
+    """OpenAI streams a refusal in delta.refusal, one piece per chunk after the first"""
+    body: Final = _openai_stream_body(
+        (
+            {"role": "assistant", "content": None, "refusal": ""},
+            *({"refusal": piece} for piece in _REFUSAL_PIECES),
+            {},
+        )
+    )
+
+    chunks: Final = await _served_openai_stream(body, async_stream, logging_obj)
+
+    served: Final = "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in chunks)
+    assert served == "".join(_REFUSAL_PIECES)
+    assert litellm.stream_chunk_builder(chunks=chunks).choices[0].message.refusal == served
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", [False, True], ids=["sync", "async"])
+async def test_an_empty_refusal_beside_a_text_stream_is_neither_served_nor_logged(
+    async_stream: bool, logging_obj: Logging
+) -> None:
+    pieces: Final = ("Here", " is", " the", " answer")
+    body: Final = _openai_stream_body(
+        (
+            {"role": "assistant", "content": "", "refusal": ""},
+            *({"content": piece} for piece in pieces[:2]),
+            {"refusal": ""},
+            *({"content": piece} for piece in pieces[2:]),
+            {},
+        )
+    )
+
+    chunks: Final = await _served_openai_stream(body, async_stream, logging_obj)
+
+    blank: Final = [
+        chunk
+        for chunk in chunks
+        if not (chunk.choices[0].delta.role or chunk.choices[0].delta.content or chunk.choices[0].finish_reason)
+    ]
+    assert blank == [], "a chunk that carries only an empty refusal reached the caller"
+    logged: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
+    assert (logged.content, getattr(logged, "refusal", None)) == ("".join(pieces), None)
+
+
+def test_record_partial_usage_for_failure_records_a_relayed_refusal_as_output() -> None:
+    """A cut after the caller got part of a refusal bills that attempt as one that relayed output, and counts the
+    refusal it relayed as completion"""
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-refusal",
+        function_id="1245",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    relayed: Final = "".join(_REFUSAL_PIECES[:3])
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-partial-refusal",
+            created=1742056047,
+            model="gpt-4o-mini",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=Delta(content=None, role="assistant", refusal=piece))],
+            usage=Usage(prompt_tokens=30) if index == 0 else None,
+        )
+        for index, piece in enumerate(_REFUSAL_PIECES[:3])
+    ]
+    wrapper.sent_first_chunk = True
+    wrapper.served_a_chunk = True
+
+    wrapper._record_partial_usage_for_failure()
+
+    stashed: Final = logging_obj.model_call_details["combined_usage_object"]
+    attempt: Final = stashed.failed_attempt()
+    reply: Final = litellm.token_counter(model="gpt-4o-mini", text=relayed, count_response_tokens=True)
+    assert attempt is not None and attempt.relayed_output is True
+    assert stashed.completion_tokens == reply

@@ -9,6 +9,8 @@ replay yields multiple word-shaped chunks instead of a single one-shot
 content frame, restoring per-token cadence on cache hits.
 """
 
+from typing import Final
+
 import pytest
 
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
@@ -280,3 +282,21 @@ def test_sync_non_enumerated_delta_fields_only_on_first_chunk():
     assert getattr(chunks[0].choices[0].delta, "annotations", None) == annotations
     for c in chunks[1:]:
         assert getattr(c.choices[0].delta, "annotations", None) is None
+
+
+async def _replayed(payload: dict[str, object], replay: str) -> list[ModelResponseStream]:
+    if replay == "async":
+        return await _collect_async(payload)
+    return list(convert_to_streaming_response(payload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay", ["sync", "async"])
+async def test_a_cached_refusal_replays_whole(replay: str) -> None:
+    refusal: Final = "I'm sorry, but I can't help with that."
+    payload: Final = _async_payload(content=None)
+    payload["choices"][0]["message"]["refusal"] = refusal
+
+    chunks: Final = await _replayed(payload, replay)
+
+    assert "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in chunks) == refusal
