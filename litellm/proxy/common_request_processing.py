@@ -287,6 +287,13 @@ _CLIENT_DISCONNECTED_ERROR_INFORMATION: Final[StandardLoggingPayloadErrorInforma
 }
 
 
+class ClientDisconnected(HTTPException):
+    """Named as the error class a disconnect records for the logging callbacks, so the spend row agrees."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL)
+
+
 def withheld_provider_output(response: object) -> bool:
     return getattr(response, "has_buffered_provider_output", False) is True
 
@@ -518,9 +525,7 @@ async def _log_disconnect_before_provider_output(
     try:
         await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
             user_api_key_dict=user_api_key_dict,
-            original_exception=HTTPException(
-                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
-            ),
+            original_exception=ClientDisconnected(),
             request_data={**request_data},
         )
     except Exception as e:  # noqa: BLE001  # the failure row is best-effort; never break stream teardown

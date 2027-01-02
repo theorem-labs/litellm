@@ -68,6 +68,7 @@ from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_g
 from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK, wrap_sse_stream_with_keepalive_pings
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
@@ -10142,9 +10143,43 @@ class TestDetachedStreamFailureHook:
             await first_chunk
 
         reported: Final = [call["original_exception"] for call in recorder.calls]
-        assert [(type(error), error.status_code) for error in reported] == [(HTTPException, 499)], reported
+        assert [(isinstance(error, HTTPException), error.status_code) for error in reported] == [(True, 499)], reported
         assert recorder.calls[0]["request_data"]["litellm_logging_obj"] is logging_obj
         assert failures_reported_when_budget_released == [1]
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_before_the_first_chunk_records_one_error_class_on_the_spend_row_and_the_callbacks(
+        self,
+    ):
+        recorder: Final = _FailureHookRecorder()
+        provider_is_working: Final = asyncio.Event()
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(**_kwargs):
+                provider_is_working.set()
+                await asyncio.Event().wait()
+                yield b"event: message_start\n\n"
+
+            return iterator_hook
+
+        logging_obj, stream = self._armed_stream(recorder, iterator_hook_for)
+        first_chunk: Final = asyncio.create_task(stream.__anext__())
+        await asyncio.wait_for(provider_is_working.wait(), timeout=5)
+        first_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_chunk
+
+        reported: Final = recorder.calls[0]["original_exception"]
+        logged_metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
+        assert logged_metadata.get("client_disconnected") is True
+        row_error: Final = StandardLoggingPayloadSetup.get_error_information(original_exception=reported)
+        logged_error: Final = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
+            logged_metadata, reported, None
+        )[0]
+        assert (row_error["error_class"], row_error["error_code"]) == (
+            logged_error["error_class"],
+            logged_error["error_code"],
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
