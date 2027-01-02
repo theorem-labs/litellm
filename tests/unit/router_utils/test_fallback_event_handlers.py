@@ -54,7 +54,7 @@ class FakeRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def count_retry(self, request, e):
+    def trace_retry(self, request, e):
         pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
@@ -65,7 +65,7 @@ class AlwaysFailRouter:
     fallback_access_check = None
     fallback_budget_check = None
 
-    def count_retry(self, request, e):
+    def trace_retry(self, request, e):
         pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
@@ -133,7 +133,7 @@ class RecordingRouter:
     def __init__(self):
         self.received_kwargs = None
 
-    def count_retry(self, request, e):
+    def trace_retry(self, request, e):
         pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
@@ -196,7 +196,7 @@ class AttemptRecordingRouter:
         self.attempted_model_groups = []
         self.received_kwargs = None
 
-    def count_retry(self, request, e):
+    def trace_retry(self, request, e):
         pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
@@ -582,7 +582,7 @@ class RecordingFailRouter:
     def __init__(self):
         self.attempted_models = []
 
-    def count_retry(self, request, e):
+    def trace_retry(self, request, e):
         pass
 
     async def async_function_with_fallbacks(self, *args, **kwargs):
@@ -1092,7 +1092,7 @@ class TestRunAsyncFallbackTriggersCooldown:
         def __init__(self):
             self.cooldown_time = 60.0
 
-        def count_retry(self, request, e):
+        def trace_retry(self, request, e):
             pass
 
         def get_model_info(self, id):
